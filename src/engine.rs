@@ -820,7 +820,7 @@ impl Engine {
                 item_id,
                 kind,
                 spec.to_string(),
-                not_before.unwrap_or(now),
+                not_before,
                 manifest.safe_to_repeat as i64,
                 manifest.time_limit_secs as i64,
                 jobs::result_path(&self.data_dir, &id).to_string_lossy(),
@@ -1188,7 +1188,7 @@ impl Engine {
                     }
                     continue;
                 }
-                match self.job_died(&job)? {
+                match self.job_died(&job, now)? {
                     Some(true) => t.retried.push(job.id.clone()),
                     Some(false) => t.dead.push(job.id.clone()),
                     None => {}
@@ -1287,14 +1287,15 @@ impl Engine {
     /// A running job's process is gone without a result. Starts it again once
     /// when it's safe to repeat (`Some(true)`), otherwise fails it
     /// (`Some(false)`). `None` when another process handled it.
-    fn job_died(&self, job: &Job) -> Result<Option<bool>> {
+    /// `now` is the tick's own time, so the retry is due within that same tick.
+    fn job_died(&self, job: &Job, now: i64) -> Result<Option<bool>> {
         if job.safe_to_repeat && job.attempt < MAX_STARTS {
             let changed = self.tx(|| {
                 let n = self.conn().execute(
                     "UPDATE jobs SET state = 'queued', pid = NULL, pid_start_time = NULL,
                         started_at = NULL, not_before = ?1
                      WHERE id = ?2 AND state = 'running'",
-                    params![ids::now_ms(), job.id],
+                    params![now, job.id],
                 )?;
                 if n > 0 {
                     self.event(
