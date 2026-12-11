@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""A fake `gh` for EO Mini's tests: just enough of GitHub's REST API, kept in
+a JSON file beside the repository's git folder (`<common dir>/fake-github.json`).
+
+Pull requests read their head commit from the fake remote (a bare repository
+whose path the state names), as GitHub does from the real one.
+"""
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+
+def common_dir():
+    out = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    if out.returncode != 0:
+        fail("not in a git repository")
+    return os.path.abspath(out.stdout.strip())
+
+
+def fail(msg, code=1):
+    sys.stderr.write(f"gh: {msg}\n")
+    sys.exit(code)
+
+
+STATE = os.path.join(common_dir(), "fake-github.json")
+
+
+def load():
+    if not os.path.exists(STATE):
+        fail("no fake GitHub here (HTTP 404)")
+    with open(STATE) as f:
+        return json.load(f)
+
+
+def save(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def remote_sha(st, branch):
+    out = subprocess.run(
+        ["git", "--git-dir", st["remote"], "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def view(st, pr):
+    if pr["state"] == "open":
+        sha = remote_sha(st, pr["head"])
+        if sha:
+            pr["head_sha"] = sha
+    owner = st["repo"].split("/")[0]
+    return {
+        "number": pr["number"],
+        "html_url": f"https://github.com/{st['repo']}/pull/{pr['number']}",
+        "state": pr["state"],
+        "draft": pr["draft"],
+        "merged": pr.get("merged", False),
+        "merged_at": "2026-01-01T00:00:00Z" if pr.get("merged") else None,
+        "title": pr["title"],
+        "body": pr["body"],
+        "user": {"login": pr.get("user", st["login"])},
+        "head": {"ref": pr["head"], "sha": pr.get("head_sha", ""), "label": f"{owner}:{pr['head']}"},
+        "base": {"ref": pr["base"]},
+    }
+
+
+def parse_fields(args):
+    method, fields, path, i = "GET", {}, None, 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-X", "--method"):
+            method = args[i + 1]; i += 2; continue
+        if a in ("-f", "--raw-field", "-F", "--field"):
+            k, _, v = args[i + 1].partition("=")
+            if a in ("-F", "--field"):
+                if v in ("true", "false"):
+                    v = v == "true"
+                elif v.isdigit():
+                    v = int(v)
+            fields[k] = v
+            i += 2
+            continue
+        if a in ("--jq", "-q", "-H", "--header"):
+            i += 2; continue
+        if a.startswith("-"):
+            i += 1; continue
+        path = a
+        i += 1
+    if fields and method == "GET":
+        method = "POST"
+    return method, path, fields
+
+
+def api(args):
+    st = load()
+    st.setdefault("calls", []).append(args)
+    method, path, fields = parse_fields(args)
+    url = urllib.parse.urlparse(path)
+    query = urllib.parse.parse_qs(url.query)
+    parts = url.path.strip("/").split("/")
+    if parts == ["user"]:
+        out = {"login": st["login"]}
+    elif parts[:1] == ["repos"] and "/".join(parts[1:3]) == st["repo"]:
+        rest = parts[3:]
+        out = repo_api(st, method, rest, query, fields)
+    else:
+        save(st)
+        fail(f"Not Found (HTTP 404): {path}")
+    save(st)
+    print(json.dumps(out))
+
+
+def find(st, n):
+    for pr in st["prs"]:
+        if pr["number"] == int(n):
+            return pr
+    save(st)
+    fail("Not Found (HTTP 404)")
+
+
+def repo_api(st, method, rest, query, fields):
+    if rest == []:
+        return {"full_name": st["repo"], "private": st.get("private", True),
+                "visibility": "private" if st.get("private", True) else "public"}
+    if rest == ["pulls"] and method == "GET":
+        head = query.get("head", [None])[0]
+        state = query.get("state", ["open"])[0]
+        out = []
+        for pr in st["prs"]:
+            v = view(st, pr)
+            if head and v["head"]["label"] != head:
+                continue
+            if state != "all" and pr["state"] != state:
+                continue
+            out.append(v)
+        return out
+    if rest == ["pulls"] and method == "POST":
+        if fields.get("draft") and not st.get("drafts", True):
+            save(st)
+            fail("Validation Failed: Draft pull requests are not supported in this repository. (HTTP 422)")
+        for pr in st["prs"]:
+            if pr["head"] == fields["head"] and pr["state"] == "open":
+                save(st)
+                fail("Validation Failed: A pull request already exists (HTTP 422)")
+        if not remote_sha(st, fields["head"]):
+            save(st)
+            fail("Validation Failed: head invalid (HTTP 422)")
+        n = st.get("next", 1)
+        st["next"] = n + 1
+        pr = {"number": n, "title": fields["title"], "body": fields.get("body", ""),
+              "head": fields["head"], "base": fields["base"], "state": "open",
+              "draft": bool(fields.get("draft", False)), "user": st["login"]}
+        st["prs"].append(pr)
+        return view(st, pr)
+    if len(rest) == 2 and rest[0] == "pulls":
+        pr = find(st, rest[1])
+        if method == "PATCH":
+            for k in ("title", "body", "state"):
+                if k in fields:
+                    pr[k] = fields[k]
+        return view(st, pr)
+    save(st)
+    fail(f"Not Found (HTTP 404): {'/'.join(rest)}")
+
+
+def pr_cmd(args):
+    st = load()
+    st.setdefault("calls", []).append(["pr"] + args)
+    sub, n = args[0], args[1]
+    pr = find(st, n)
+    if sub == "ready":
+        pr["draft"] = False
+    elif sub == "reopen":
+        if pr.get("merged"):
+            save(st)
+            fail("Pull request is already merged")
+        pr["state"] = "open"
+    else:
+        save(st)
+        fail(f"unknown pr command {sub}")
+    save(st)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        fail("no command")
+    if args[0] == "--version":
+        print("gh version 0.0.0-fake")
+        return
+    if args[0] == "api":
+        api(args[1:])
+    elif args[0] == "pr":
+        pr_cmd(args[1:])
+    else:
+        fail(f"the fake gh doesn't know `{args[0]}`")
+
+
+main()

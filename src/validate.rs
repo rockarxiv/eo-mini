@@ -988,6 +988,15 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             "`verify.size_limit_mb` must be at least 1".into(),
         );
     }
+    if let Some(r) = &c.github_repo
+        && crate::shipped::forge::Gh::new(r).is_err()
+    {
+        out.error(
+            None,
+            "bad-github-repo",
+            format!("`github_repo` is `{r}`; it names a GitHub repository as owner/name"),
+        );
+    }
     if !c.verify.sandbox {
         out.warn(
             None,

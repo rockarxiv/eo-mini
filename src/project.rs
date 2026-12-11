@@ -37,6 +37,10 @@ pub struct ProjectConfig {
     pub verify: VerifyConfig,
     #[serde(default, skip_serializing_if = "CommitsConfig::is_default")]
     pub commits: CommitsConfig,
+    /// The GitHub repository pull requests go to, as `owner/name`; taken from
+    /// `origin`'s URL when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
 }
 
 /// How EO Mini makes its own commits (plan §4).

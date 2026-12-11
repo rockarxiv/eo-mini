@@ -22,7 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
-use crate::shipped::{self, Input, ItemRef, RepoRef, SandboxInput, VerifyInput};
+use crate::shipped::{self, Input, ItemRef, RemoteInput, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
 use crate::validate;
@@ -76,12 +76,20 @@ pub struct Item {
     pub last_reviewed_commit: Option<String>,
     #[serde(skip)]
     pub allow_rule_edits: bool,
+    /// The item's pull request, once `publish` opened or found one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// The last verified commit EO Mini pushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_commit: Option<String>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits";
+    allow_rule_edits, pr_number, pr_url, pushed_commit";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -108,6 +116,9 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         last_verified_commit: r.get(20)?,
         last_reviewed_commit: r.get(21)?,
         allow_rule_edits: r.get::<_, i64>(22)? != 0,
+        pr_number: r.get(23)?,
+        pr_url: r.get(24)?,
+        pushed_commit: r.get(25)?,
     })
 }
 
@@ -414,10 +425,18 @@ impl Engine {
         if title.chars().count() > 200 || title.contains('\n') {
             bail!("the title must be one line of at most 200 characters; put the rest in the body");
         }
-        if !new.blocked_by.is_empty() {
-            bail!(
-                "blocked_by starts working in phase 2; create this item once the items it waits on are done"
-            );
+        let mut blockers: Vec<Item> = Vec::new();
+        for k in &new.blocked_by {
+            let k = k.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let b = self
+                .item(k)
+                .map_err(|_| anyhow!("blocked_by names {k}, which isn't an item here"))?;
+            if !blockers.iter().any(|x| x.id == b.id) {
+                blockers.push(b);
+            }
         }
         if let Some(rid) = new.request_id.as_deref().filter(|r| !r.is_empty()) {
             let found: Option<String> = self
@@ -561,6 +580,16 @@ impl Engine {
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
+            let waiting: Vec<&Item> = blockers
+                .iter()
+                .filter(|b| !(b.state == "done" && b.outcome.as_deref() == Some("success")))
+                .collect();
+            for b in &blockers {
+                self.conn().execute(
+                    "INSERT INTO item_blockers (item_id, blocker_id) VALUES (?1, ?2)",
+                    params![id, b.id],
+                )?;
+            }
             self.event(
                 Some(id),
                 "item_created",
@@ -572,7 +601,19 @@ impl Engine {
                     "driver": new.driver_id,
                 }),
             )?;
-            self.enter(id, None, &first, "created", "first_run", json!({}))?;
+            if waiting.is_empty() {
+                self.enter(id, None, &first, "created", "first_run", json!({}))?;
+            } else {
+                self.conn().execute(
+                    "UPDATE items SET state = 'blocked' WHERE id = ?1",
+                    [id],
+                )?;
+                self.event(
+                    Some(id),
+                    "item_blocked",
+                    json!({ "blocked_by": waiting.iter().map(|b| b.key.clone()).collect::<Vec<_>>() }),
+                )?;
+            }
             Ok(key)
         })?;
 
@@ -887,7 +928,7 @@ impl Engine {
             .unwrap_or("EO Mini: the worker's change")
             .to_string();
         let fresh = self.item_by_id(item.id)?;
-        let job = self.queue_verify_with(&fresh, new_order, step, &message, true)?;
+        let job = self.queue_verify_with(&fresh, Some(new_order), step, &message, true, None)?;
         self.event(
             Some(item.id),
             "rechecking",
@@ -945,11 +986,21 @@ impl Engine {
 
         match step.kind() {
             Some(Kind::Script) => {
+                // `publish` found it; the person allowed it, and the script's
+                // own scan reads the allowed list when it runs again.
+                if result == "allow_finding" {
+                    self.recheck_allowed(&item, &step, payload["decision"].as_str())?;
+                }
                 let run = step.run.as_deref().unwrap_or_default();
                 let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
                     bail!("{run} isn't a script this eom can run");
                 };
-                let input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
+                let mut input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
+                let mut remote = self.remote_input(&item, &ir.rules)?;
+                if name == "publish" {
+                    remote.nonce = Some(self.outbox_nonce(item_id, "publish", &step.id)?);
+                }
+                input.remote = Some(remote);
                 self.queue_job(
                     Some(item_id),
                     "script",
@@ -1108,7 +1159,95 @@ impl Engine {
             expect_tip: None,
             verify: None,
             secrets: Default::default(),
+            remote: None,
         })
+    }
+
+    /// The remote, the base branch on it and the item's PR, for the scripts
+    /// that sync and publish (plan §5).
+    fn remote_input(&self, item: &Item, rules: &Rules) -> Result<RemoteInput> {
+        let config = rules.config()?;
+        let has_origin = self.project.repo.config("remote.origin.url").is_some();
+        let github_repo = config
+            .github_repo
+            .clone()
+            .or_else(|| crate::github::origin_slug(&self.project.repo));
+        let agent_config: Vec<String> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT payload FROM entries WHERE item_id = ?1 AND payload LIKE '%agent_config%' ORDER BY id",
+            )?;
+            let rows = stmt.query_map([item.id], |r| r.get::<_, String>(0))?;
+            let mut all: Vec<String> = Vec::new();
+            for p in rows {
+                let v: Value = serde_json::from_str(&p?).unwrap_or(Value::Null);
+                for f in v["verification"]["agent_config"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(f) = f.as_str()
+                        && !all.iter().any(|a| a == f)
+                    {
+                        all.push(f.to_string());
+                    }
+                }
+            }
+            all
+        };
+        let mut allowed = self.allowed_fingerprints(item.id)?;
+        for f in rules.allowed_fingerprints() {
+            if !allowed.contains(&f) {
+                allowed.push(f);
+            }
+        }
+        Ok(RemoteInput {
+            name: if has_origin {
+                "origin".into()
+            } else {
+                String::new()
+            },
+            base_branch: config.base_branch.clone(),
+            github_repo,
+            last_verified: item.last_verified_commit.clone(),
+            pushed: item.pushed_commit.clone(),
+            pr_number: item.pr_number,
+            body: item.body.clone(),
+            project_id: config.project_id.clone(),
+            nonce: None,
+            allowed_findings: allowed,
+            size_limit_mb: Some(config.verify.size_limit_mb),
+            agent_config,
+            sign: config.commits.sign,
+        })
+    }
+
+    /// The nonce of the item's pending outside effect for this step, made in
+    /// the step-change transaction and reused by every retry (plan §7).
+    fn outbox_nonce(&self, item_id: i64, kind: &str, step: &str) -> Result<String> {
+        let found: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT marker_nonce FROM outbox WHERE item_id = ?1 AND kind = ?2 AND state = 'pending' ORDER BY id DESC LIMIT 1",
+                params![item_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(n) = found {
+            return Ok(n);
+        }
+        let nonce = ids::random_id("n_", 12);
+        self.conn().execute(
+            "INSERT INTO outbox (item_id, kind, payload, marker_nonce, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![
+                item_id,
+                kind,
+                json!({ "step": step }).to_string(),
+                nonce,
+                self.now()
+            ],
+        )?;
+        Ok(nonce)
     }
 
     /// Where an item's verify checkout lives, and the file that records its
@@ -1127,18 +1266,21 @@ impl Engine {
         step: &Step,
         message: &str,
     ) -> Result<String> {
-        self.queue_verify_with(item, order_id, step, message, false)
+        self.queue_verify_with(item, Some(order_id), step, message, false, None)
     }
 
     /// Queues the commit and verify job; with `recheck`, it commits nothing
     /// and checks the commit the worktree holds (after an allowed finding).
+    /// `then` is the result to route by once the checks pass, for a script
+    /// step's commit (a `sync` merge), which has no worker's order.
     fn queue_verify_with(
         &self,
         item: &Item,
-        order_id: i64,
+        order_id: Option<i64>,
         step: &Step,
         message: &str,
         recheck: bool,
+        then: Option<&str>,
     ) -> Result<String> {
         let ir = self.item_rules(item)?;
         let config = ir.rules.config()?;
@@ -1187,10 +1329,18 @@ impl Engine {
             params![checkout.to_string_lossy(), self.now(), item.id],
         )?;
         let id = self.queue_job(Some(item.id), "verify", "verify", 1, &step.id, &input, None)?;
-        self.conn().execute(
-            "UPDATE jobs SET order_id = ?1 WHERE id = ?2",
-            params![order_id, id],
-        )?;
+        if let Some(order_id) = order_id {
+            self.conn().execute(
+                "UPDATE jobs SET order_id = ?1 WHERE id = ?2",
+                params![order_id, id],
+            )?;
+        }
+        if let Some(then) = then {
+            self.conn().execute(
+                "UPDATE jobs SET spec = json_set(spec, '$.then', ?1) WHERE id = ?2",
+                params![then, id],
+            )?;
+        }
         Ok(id)
     }
 
@@ -1658,8 +1808,118 @@ impl Engine {
                 }
             }
         }
+        self.unblock()?;
         t.started = self.start_due(now)?;
         Ok(t)
+    }
+
+    /// Starts blocked items whose blockers all ended (plan §5). An item whose
+    /// blockers all succeeded takes its rules from the base branch as it is
+    /// now and enters its first step; one with an abandoned blocker goes to
+    /// the person, where `retry` starts it anyway.
+    fn unblock(&self) -> Result<()> {
+        let blocked: Vec<i64> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT i.id FROM items i WHERE i.state = 'blocked' AND NOT EXISTS (
+                    SELECT 1 FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
+                    WHERE b.item_id = i.id AND bi.state != 'done')",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in blocked {
+            self.tx(|| {
+                let item = self.item_by_id(id)?;
+                if item.state != "blocked" {
+                    return Ok(());
+                }
+                let abandoned: Vec<String> = {
+                    let mut stmt = self.conn().prepare(
+                        "SELECT bi.key FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
+                         WHERE b.item_id = ?1 AND bi.outcome != 'success' ORDER BY bi.id",
+                    )?;
+                    let rows = stmt.query_map([id], |r| r.get(0))?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                // The rules come from the base branch as it is now.
+                let base = &self.project.config.base_branch;
+                let note = match git::try_run(
+                    &self.main_toplevel(),
+                    &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{base}^{{commit}}")],
+                ) {
+                    Some(commit) => match self.retake_rules(&item, &commit) {
+                        Ok(()) => None,
+                        Err(e) => Some(format!("{e:#}")),
+                    },
+                    None => Some(format!("the base branch {base} is gone")),
+                };
+                self.conn().execute(
+                    "UPDATE items SET state = 'open', updated_at = ?1 WHERE id = ?2",
+                    params![self.now(), id],
+                )?;
+                let ir = self.item_rules(&self.item_by_id(id)?)?;
+                self.event(
+                    Some(id),
+                    "item_unblocked",
+                    json!({ "abandoned_blockers": abandoned, "rules_note": note }),
+                )?;
+                if abandoned.is_empty() {
+                    let first = ir.pipeline.steps[0].id.clone();
+                    self.enter(id, None, &first, "unblocked", "first_run", json!({}))
+                } else {
+                    let person = ir
+                        .pipeline
+                        .step("needs-attention")
+                        .filter(|s| s.kind() == Some(Kind::Person))
+                        .or_else(|| {
+                            ir.pipeline
+                                .steps
+                                .iter()
+                                .find(|s| s.kind() == Some(Kind::Person))
+                        })
+                        .map(|s| s.id.clone());
+                    match person {
+                        Some(p) => self.enter(
+                            id,
+                            None,
+                            &p,
+                            "blocker_abandoned",
+                            "handoff",
+                            json!({ "why": format!(
+                                "it was waiting on {}, which ended without success; retry starts it anyway",
+                                abandoned.join(", ")
+                            ) }),
+                        ),
+                        None => {
+                            let first = ir.pipeline.steps[0].id.clone();
+                            self.enter(id, None, &first, "unblocked", "first_run", json!({}))
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Takes a blocked item's rules again from `commit`, the base branch as
+    /// it is when the item starts (plan §4). Runs inside a transaction.
+    fn retake_rules(&self, item: &Item, commit: &str) -> Result<()> {
+        let mut rules = snapshot::take(&self.project.repo, &self.project.eom_dir, Some(commit))?;
+        let Some(src) = rules.pipelines.get(&item.pipeline).cloned() else {
+            bail!(
+                "the base branch no longer has the pipeline {}, so the item keeps the rules it was made with",
+                item.pipeline
+            );
+        };
+        let pipeline = Pipeline::parse(&src)?;
+        check_runnable(&item.pipeline, &pipeline)?;
+        rules.record_scripts(&pipeline);
+        let snapshot_id = snapshot::save(self.conn(), &rules)?;
+        self.conn().execute(
+            "UPDATE items SET snapshot_id = ?1, base_commit = ?2 WHERE id = ?3",
+            params![snapshot_id, commit, item.id],
+        )?;
+        Ok(())
     }
 
     /// Records a job's result and routes its item. Returns false when another
@@ -1725,17 +1985,131 @@ impl Engine {
             {
                 let item = self.item_by_id(item_id)?;
                 if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
-                    self.route(
-                        item_id,
-                        &step,
-                        &result,
-                        "handoff",
-                        json!({ "job": job.id, "comment": comment, "entry": entry }),
-                    )?;
+                    self.finish_script(job, &item, &script, &step, &result, comment, &entry)?;
                 }
             }
             Ok(true)
         })
+    }
+
+    /// Records what a script step found out about the item (its worktree's
+    /// base, its PR, what was pushed), then routes it; a script step with
+    /// `verify:` whose script made a new commit has it checked first.
+    /// Runs inside a transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_script(
+        &self,
+        job: &Job,
+        item: &Item,
+        script: &str,
+        step: &str,
+        result: &str,
+        comment: Option<String>,
+        entry: &Value,
+    ) -> Result<()> {
+        let now = self.now();
+        if script == "worktree"
+            && result == "created"
+            && let Some(base) = entry["base_commit"].as_str()
+            && item.base_commit.as_deref() != Some(base)
+        {
+            self.conn().execute(
+                "UPDATE items SET base_commit = ?1, updated_at = ?2 WHERE id = ?3",
+                params![base, now, item.id],
+            )?;
+        }
+        if script == "publish" {
+            if let Some(n) = entry["pr_number"].as_i64() {
+                self.conn().execute(
+                    "UPDATE items SET pr_number = ?1, pr_url = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![n, entry["pr_url"].as_str(), now, item.id],
+                )?;
+            }
+            if matches!(
+                result,
+                "opened" | "pushed" | "pushed_draft" | "unchanged" | "unchanged_draft"
+            ) {
+                self.conn().execute(
+                    "UPDATE items SET pushed_commit = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![entry["commit"].as_str(), now, item.id],
+                )?;
+                self.conn().execute(
+                    "UPDATE outbox SET state = 'sent', sent_at = ?1, attempts = attempts + 1
+                     WHERE item_id = ?2 AND kind = 'publish' AND state = 'pending'",
+                    params![now, item.id],
+                )?;
+                if entry["pushed"].as_bool() == Some(true) {
+                    self.event(
+                        Some(item.id),
+                        "pushed",
+                        json!({ "commit": entry["commit"], "branch": entry["branch"], "pr": entry["pr_number"] }),
+                    )?;
+                }
+                if result == "opened" {
+                    self.event(
+                        Some(item.id),
+                        "pr_opened",
+                        json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] }),
+                    )?;
+                }
+            }
+        }
+        let findings: Vec<crate::scan::Finding> = entry
+            .get("secret_findings")
+            .and_then(|f| serde_json::from_value(f.clone()).ok())
+            .unwrap_or_default();
+        if !findings.is_empty() {
+            self.record_findings(item.id, None, entry["commit"].as_str(), &findings)?;
+        }
+        let rules = self.item_rules(item)?;
+        let with_checks = rules
+            .pipeline
+            .step(step)
+            .filter(|s| s.verify.as_ref().is_some_and(|v| !v.is_empty()))
+            .cloned();
+        let new_commit = entry["commit"]
+            .as_str()
+            .filter(|c| item.last_verified_commit.as_deref() != Some(*c));
+        if result != pipeline::FAILED
+            && let Some(s) = with_checks
+            && let Some(commit) = new_commit
+        {
+            let job_id = self.queue_verify_with(item, None, &s, "", true, Some(result))?;
+            self.conn().execute(
+                "UPDATE jobs SET spec = json_set(spec, '$.script_entry', json(?1)) WHERE id = ?2",
+                params![entry.to_string(), job_id],
+            )?;
+            self.event(
+                Some(item.id),
+                "verifying_script_commit",
+                json!({ "commit": commit, "step": step, "job": job_id, "then": result }),
+            )?;
+            return Ok(());
+        }
+        let kind = match result {
+            "conflict" => "conflict",
+            "blocked" => "publish_blocked",
+            _ => "handoff",
+        };
+        let pr = entry["pr_number"]
+            .as_i64()
+            .map(|n| format!("PR #{n}"))
+            .unwrap_or_else(|| "The PR".into());
+        let why = match result {
+            "blocked" => entry["why"].as_str().map(str::to_string),
+            "pr_closed" => Some(format!(
+                "{pr} was closed on GitHub. EO Mini never reopens or replaces it on its own"
+            )),
+            "pr_merged_unpushed" => Some(format!(
+                "{pr} was merged on GitHub while newer verified work waited to be pushed"
+            )),
+            _ => None,
+        };
+        let mut payload = json!({ "job": job.id, "comment": comment, "entry": entry });
+        if let Some(w) = why {
+            payload["why"] = json!(w);
+        }
+        self.route(item.id, step, result, kind, payload)
     }
 
     /// Routes the order a commit and verify job was for: by the worker's
@@ -1773,7 +2147,16 @@ impl Engine {
                     .unwrap_or(Value::Null),
                 r.clone().unwrap_or_default(),
             ),
-            None => (String::new(), Value::Null, String::new()),
+            // A script step's commit: route by the script's own result.
+            // Its entry is the script's, kept with the job.
+            None => (
+                String::new(),
+                job.spec
+                    .get("script_entry")
+                    .map(|e| json!({ "entry": e }))
+                    .unwrap_or(Value::Null),
+                job.spec["then"].as_str().unwrap_or_default().to_string(),
+            ),
         };
         match result {
             "verified" => {
@@ -1972,11 +2355,7 @@ fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     for s in &pipeline.steps {
         match s.kind() {
             Some(Kind::Watch) => bail!(
-                "pipeline `{name}` has a watch step (`{}`), which EO Mini runs from phase 2",
-                s.id
-            ),
-            Some(Kind::Script) if s.verify.as_ref().is_some_and(|v| !v.is_empty()) => bail!(
-                "pipeline `{name}` verifies a script step's work at `{}`, which EO Mini does from phase 2",
+                "pipeline `{name}` has a watch step (`{}`), which this eom can't run yet",
                 s.id
             ),
             Some(Kind::Script) => {
@@ -1989,7 +2368,7 @@ fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
                         s.id
                     ),
                     _ => bail!(
-                        "pipeline `{name}` runs the project script `{run}` at `{}`; project scripts run from phase 2",
+                        "pipeline `{name}` runs the project script `{run}` at `{}`; project scripts come in a later phase",
                         s.id
                     ),
                 }

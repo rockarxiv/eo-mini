@@ -1,0 +1,549 @@
+//! Slice 2.3: publishing. The proof from docs/slices.md: an item opens a
+//! draft PR on GitHub. Against a fake GitHub (a bare repository and the fake
+//! `gh`): later laps push to the same PR, a collaborator's push and the base
+//! branch are merged in first, a conflict goes back to the worker, a secret
+//! the base branch brought in doesn't block, a merged or closed PR ends the
+//! lap, and blocked items wait for their blockers.
+
+mod common;
+
+use serde_json::{Value, json};
+
+use common::github::Github;
+use common::work::*;
+use common::*;
+use eom::engine::{Engine, NewItem};
+
+/// A pipeline with delivery.yaml's sync and publish, and person steps where
+/// phase 2's later slices put the PR watch.
+const PR: &str = "name: PR
+max_cycles: 6
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: implement, failed: needs-attention }
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    verify: [commit, staged-files, secret-scan, no-rule-edits, agent-config-edits, tests]
+    max_attempts: 3
+    routes: { done: review, no_change: review, verify_failed: implement, failed: needs-attention,
+              needs_input: needs-attention, attempts_exhausted: needs-attention }
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    routes: { approved: sync, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+  - id: sync
+    kind: script
+    run: eom:sync@1
+    verify: [tests]
+    routes: { synced: publish, conflict: implement, verify_failed: implement,
+              failed: needs-attention, cycles_exhausted: needs-attention }
+  - id: publish
+    kind: script
+    run: eom:publish@1
+    routes: { opened: look, pushed_draft: look, unchanged_draft: look, pushed: look, unchanged: look,
+              remote_changed: sync, pr_merged: merged, pr_merged_unpushed: needs-attention,
+              pr_closed: needs-attention, blocked: needs-attention, failed: needs-attention,
+              cycles_exhausted: needs-attention }
+  - id: look
+    kind: person
+    question: \"The PR is up. Publish again, rework, or finish?\"
+    results: [again, rework, finish, abandon]
+    routes: { again: sync, rework: implement, finish: merged, abandon: abandoned }
+  - id: needs-attention
+    kind: person
+    results: [retry, rework, allow_finding, finish, abandon]
+    routes: { retry: $return, rework: implement, allow_finding: $return, finish: merged, abandon: abandoned }
+  - id: merged
+    kind: done
+    outcome: success
+    cleanup: [worktree]
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+    cleanup: [worktree, branch]
+";
+
+fn token() -> String {
+    format!("ghp_{}{}", "Zx81QmTr5Lk2Wv9Pn4Hs7", "Gd3Jb6Yc0Fa1Ue8Ri2Ko")
+}
+
+fn project() -> (Repo, Github) {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.github_repo = Some(common::github::SLUG.into());
+    });
+    std::fs::write(repo.dir.join("eom/pipelines/pr.yaml"), PR).unwrap();
+    std::fs::write(repo.dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "PR pipeline"]);
+    let gh = Github::attach(&repo);
+    (repo, gh)
+}
+
+fn create_pr_item(engine: &Engine, driver: &Driver, title: &str, blocked_by: &[&str]) -> String {
+    engine
+        .create_item(&NewItem {
+            title: title.into(),
+            body: format!("{title}, please."),
+            pipeline: Some("pr".into()),
+            blocked_by: blocked_by.iter().map(|s| s.to_string()).collect(),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key
+}
+
+/// Implements `files` and has the reviewer approve, so the item goes on to
+/// sync and publish.
+fn implement_and_approve(
+    engine: &Engine,
+    driver: &Driver,
+    repo: &Repo,
+    key: &str,
+    files: &[(&str, &str)],
+    message: &str,
+) {
+    let tok = lease(engine, driver, key, "implement");
+    let wt = repo.worktree(key);
+    for (path, body) in files {
+        std::fs::write(wt.join(path), body).unwrap();
+    }
+    done(engine, &tok, message);
+    wait_for_step(engine, key, "review");
+    approve(engine, driver, key);
+}
+
+fn approve(engine: &Engine, driver: &Driver, key: &str) {
+    let tok = lease(engine, driver, key, "review");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "approved", "summary": "Looks right." }),
+        )
+        .unwrap();
+}
+
+/// The item's latest entry: its kind, result and payload.
+fn latest(engine: &Engine, key: &str) -> (String, String, Value) {
+    engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT kind, result, payload FROM entries WHERE item_id = (SELECT id FROM items WHERE key = ?1)
+             ORDER BY id DESC LIMIT 1",
+            [key],
+            |r| {
+                let p: String = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&p).unwrap()))
+            },
+        )
+        .unwrap()
+}
+
+fn events(engine: &Engine, key: &str) -> Vec<String> {
+    let mut stmt = engine
+        .store
+        .conn()
+        .prepare(
+            "SELECT kind FROM events WHERE item_id = (SELECT id FROM items WHERE key = ?1) ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([key], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn decide(engine: &Engine, key: &str, result: &str) {
+    let d = decision(engine, key);
+    engine.decide(&d, result, None, "cli").unwrap();
+}
+
+#[test]
+fn an_item_opens_a_draft_pr_and_later_laps_push_to_it() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+
+    // A draft PR, opened from the item's branch at the verified commit.
+    let item = engine.item(&key).unwrap();
+    let verified = item.last_verified_commit.clone().unwrap();
+    assert_eq!(gh.tip(&branch).as_deref(), Some(verified.as_str()));
+    assert_eq!(item.pushed_commit.as_deref(), Some(verified.as_str()));
+    assert_eq!(item.pr_number, Some(1));
+    assert_eq!(
+        item.pr_url.as_deref(),
+        Some("https://github.com/acme/app/pull/1")
+    );
+    let pr = gh.pr(1);
+    assert_eq!(pr["draft"], true, "{pr}");
+    assert_eq!(pr["head"], branch.as_str(), "{pr}");
+    assert_eq!(pr["base"], "main", "{pr}");
+    assert_eq!(pr["title"], "Add a greeting", "{pr}");
+    let body = pr["body"].as_str().unwrap();
+    assert!(body.contains("Add a greeting, please."), "{body}");
+    assert!(body.contains("<!-- eom:"), "{body}");
+    let ev = events(&engine, &key);
+    assert!(ev.contains(&"pr_opened".to_string()), "{ev:?}");
+    // The outside effect's record is settled.
+    let sent: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM outbox WHERE kind = 'publish' AND state = 'sent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent, 1);
+
+    // Another lap pushes to the same PR, which stays a draft.
+    decide(&engine, &key, "rework");
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello, world\n")],
+        "Say more",
+    );
+    wait_for_step(&engine, &key, "look");
+    let item = engine.item(&key).unwrap();
+    let verified2 = item.last_verified_commit.clone().unwrap();
+    assert_ne!(verified, verified2);
+    assert_eq!(gh.tip(&branch).as_deref(), Some(verified2.as_str()));
+    assert_eq!(gh.prs().len(), 1, "no second PR");
+    let (kind, result, payload) = latest(&engine, &key);
+    assert_eq!(kind, "handoff", "{payload}");
+    assert_eq!(result, "pushed_draft", "{payload}");
+
+    // Nothing new: the PR is left alone.
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "unchanged_draft", "{payload}");
+
+    // Out of draft on GitHub, a new lap reports a plain push.
+    gh.set_pr(1, |p| p["draft"] = json!(false));
+    decide(&engine, &key, "rework");
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hi\n")],
+        "Shorter",
+    );
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "pushed", "{payload}");
+}
+
+#[test]
+fn a_collaborators_push_and_the_base_branch_are_merged_in_first() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+
+    // Someone pushes to the PR branch, and main moves on, with a file that
+    // looks like it holds a secret: the base branch's, not the item's.
+    let theirs = gh.push_commit(&branch, &[("notes.txt", "from a colleague\n")], "Add notes");
+    let base = gh.push_commit(
+        "main",
+        &[("fixtures/token.txt", &format!("TOKEN={}\n", token()))],
+        "Add a fixture",
+    );
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "look");
+
+    let item = engine.item(&key).unwrap();
+    let verified = item.last_verified_commit.clone().unwrap();
+    let wt = repo.worktree(&key);
+    git(&wt, &["merge-base", "--is-ancestor", &theirs, &verified]);
+    git(&wt, &["merge-base", "--is-ancestor", &base, &verified]);
+    assert_eq!(gh.tip(&branch).as_deref(), Some(verified.as_str()));
+    let synced: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT payload FROM entries WHERE result = 'synced' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let synced: Value = serde_json::from_str(&synced).unwrap();
+    assert_eq!(
+        synced["entry"]["merged"].as_array().unwrap().len(),
+        2,
+        "{synced}"
+    );
+}
+
+#[test]
+fn a_base_conflict_goes_back_to_the_worker() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Change the readme", &[]);
+    wait_for_step(&engine, &key, "implement");
+    gh.push_commit("main", &[("README.md", "app, theirs\n")], "Their readme");
+
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("README.md", "app, ours\n")],
+        "Our readme",
+    );
+    wait_for_step(&engine, &key, "implement");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "conflict", "{payload}");
+    assert_eq!(payload["entry"]["files"], json!(["README.md"]), "{payload}");
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    let why = b["why_here"].as_str().unwrap();
+    assert!(why.contains("README.md"), "{why}");
+    let wt = repo.worktree(&key);
+    let text = std::fs::read_to_string(wt.join("README.md")).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+    std::fs::write(wt.join("README.md"), "app, ours and theirs\n").unwrap();
+    done(&engine, &tok, "Merge main");
+    wait_for_step(&engine, &key, "review");
+    approve(&engine, &driver, &key);
+    wait_for_step(&engine, &key, "look");
+
+    let verified = engine.item(&key).unwrap().last_verified_commit.unwrap();
+    let parents = git(&wt, &["rev-list", "--parents", "-n", "1", &verified]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "a merge commit: {parents}"
+    );
+    assert_eq!(
+        gh.tip(&format!("eom/{key}")).as_deref(),
+        Some(verified.as_str())
+    );
+}
+
+#[test]
+fn a_secret_in_the_items_own_commits_blocks_the_push() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a client", &[]);
+    wait_for_step(&engine, &key, "implement");
+    // The worker's check found it and the person allowed it for this item,
+    // but here publish's own scan sees it first: a person edited it in by hand
+    // after verify, simulated by committing in the worktree between laps.
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("client.txt", "ok\n")],
+        "Add a client",
+    );
+    wait_for_step(&engine, &key, "look");
+    let wt = repo.worktree(&key);
+    std::fs::write(wt.join("client.txt"), format!("TOKEN={}\n", token())).unwrap();
+    git(&wt, &["commit", "-q", "-am", "By hand"]);
+    // Pretend that commit was verified, as a recheck the person allowed
+    // would, so publish's scan is what stands in the way.
+    let commit = git(&wt, &["rev-parse", "HEAD"]);
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET last_verified_commit = ?1 WHERE key = ?2",
+            [&commit, &key],
+        )
+        .unwrap();
+    let before = gh.tip(&format!("eom/{key}"));
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "needs-attention");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "publish_blocked", "{payload}");
+    assert!(!payload.to_string().contains(&token()), "{payload}");
+    assert_eq!(
+        payload["entry"]["secret_findings"][0]["path"], "client.txt",
+        "{payload}"
+    );
+    assert_eq!(gh.tip(&format!("eom/{key}")), before, "nothing pushed");
+
+    // The person says it isn't a real secret: publish runs again and pushes.
+    decide(&engine, &key, "allow_finding");
+    wait_for_step(&engine, &key, "look");
+    assert_eq!(
+        gh.tip(&format!("eom/{key}")).as_deref(),
+        Some(commit.as_str())
+    );
+}
+
+#[test]
+fn a_merged_or_closed_pr_ends_the_lap() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let a = create_pr_item(&engine, &driver, "First", &[]);
+    wait_for_step(&engine, &a, "implement");
+    implement_and_approve(&engine, &driver, &repo, &a, &[("a.txt", "a\n")], "First");
+    wait_for_step(&engine, &a, "look");
+    let verified = engine.item(&a).unwrap().last_verified_commit.unwrap();
+
+    // Merged on GitHub at the verified commit: the item ends as merged.
+    gh.set_pr(1, |p| {
+        p["state"] = json!("closed");
+        p["merged"] = json!(true);
+        p["head_sha"] = json!(verified);
+    });
+    decide(&engine, &a, "again");
+    wait_for_step(&engine, &a, "merged");
+    let ev = events(&engine, &a);
+    assert!(ev.iter().any(|e| e == "item_ended"), "{ev:?}");
+
+    // Closed without merging: the person decides.
+    let b = create_pr_item(&engine, &driver, "Second", &[]);
+    wait_for_step(&engine, &b, "implement");
+    implement_and_approve(&engine, &driver, &repo, &b, &[("b.txt", "b\n")], "Second");
+    wait_for_step(&engine, &b, "look");
+    let n = engine.item(&b).unwrap().pr_number.unwrap();
+    assert_eq!(n, 2);
+    gh.set_pr(n, |p| p["state"] = json!("closed"));
+    decide(&engine, &b, "rework");
+    wait_for_step(&engine, &b, "implement");
+    implement_and_approve(&engine, &driver, &repo, &b, &[("b.txt", "bb\n")], "More");
+    wait_for_step(&engine, &b, "needs-attention");
+    let (_, result, payload) = latest(&engine, &b);
+    assert_eq!(result, "pr_closed", "{payload}");
+    assert_eq!(gh.prs().len(), 2, "never reopened or replaced");
+}
+
+#[test]
+fn without_draft_support_a_regular_pr_is_opened() {
+    let (repo, gh) = project();
+    gh.set("drafts", json!(false));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    assert_eq!(gh.pr(1)["draft"], false);
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "opened", "{payload}");
+    assert_eq!(payload["entry"]["draft"], false, "{payload}");
+}
+
+#[test]
+fn a_blocked_item_waits_for_its_blocker() {
+    let (repo, _gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let a = engine
+        .create_item(&NewItem {
+            title: "First".into(),
+            pipeline: Some("hold".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    let created = engine
+        .create_item(&NewItem {
+            title: "After the first".into(),
+            pipeline: Some("hold".into()),
+            blocked_by: vec![a.clone()],
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap();
+    let b = created.key;
+    assert_eq!(engine.item(&b).unwrap().state, "blocked");
+    assert!(
+        engine
+            .create_item(&NewItem {
+                title: "Nope".into(),
+                blocked_by: vec!["APP-99".into()],
+                ..NewItem::default()
+            })
+            .is_err()
+    );
+
+    wait_for_step(&engine, &a, "look");
+    let _ = engine.tick();
+    assert_eq!(engine.item(&b).unwrap().state, "blocked");
+    decide(&engine, &a, "keep");
+    wait_for_jobs(&engine, &a);
+    wait_for_step(&engine, &b, "look");
+    assert_eq!(engine.item(&b).unwrap().state, "open");
+
+    // A blocker that's abandoned sends the waiting item to the person.
+    let c = engine
+        .create_item(&NewItem {
+            title: "Third".into(),
+            pipeline: Some("hold".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    let d = engine
+        .create_item(&NewItem {
+            title: "After the third".into(),
+            pipeline: Some("hold".into()),
+            blocked_by: vec![c.clone()],
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(&engine, &c, "look");
+    decide(&engine, &c, "abandon");
+    wait_for_jobs(&engine, &c);
+    wait_for_step(&engine, &d, "needs-attention");
+    let (_, result, payload) = latest(&engine, &d);
+    assert_eq!(result, "blocker_abandoned", "{payload}");
+}

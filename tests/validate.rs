@@ -147,6 +147,16 @@ fn minimal_is_clean() {
 }
 
 #[test]
+fn delivery_with_approve_push_is_clean() {
+    let src = templates::delivery_with_approve_push();
+    let v: Value = serde_yaml_ng::from_str(&src).unwrap();
+    clean(&check(&v));
+    assert!(src.contains("synced: approve-push"), "{src}");
+    assert!(src.contains("- id: approve-push"), "{src}");
+    assert!(src.contains("approved: publish"), "{src}");
+}
+
+#[test]
 fn delivery_is_clean() {
     clean(&check(&delivery()));
 }
@@ -566,6 +576,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         setup_cmd: None,
         verify: Default::default(),
         commits: Default::default(),
+        github_repo: None,
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
     has(&f, "tests-without-command", Some("implement"));
@@ -676,6 +687,20 @@ fn project_settings() {
     )
     .1;
     has(&f, "bad-path", None);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ngithub_repo: https://github.com/acme/app\n",
+    )
+    .1;
+    has(&f, "bad-github-repo", None);
+    clean(
+        &validate::validate_project_config(
+            "project.yaml",
+            "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ngithub_repo: acme/app\n",
+        )
+        .1,
+    );
 
     let f = validate::validate_project_config(
         "project.yaml",
