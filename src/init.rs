@@ -2,8 +2,9 @@
 //!
 //! It writes `eom/project.yaml`, `eom/pipelines/minimal.yaml` and the default
 //! actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`,
-//! creates the project's store, and says that phase 1 commits run without
-//! hooks or signing. It never overwrites a file that's already there, and it
+//! the project's git hooks and commit signing, fills in the verify sandbox's
+//! caches, creates the project's store, and runs the setup and tests once
+//! under the sandbox. It never overwrites a file that's already there, and it
 //! commits nothing.
 
 use std::fs;
@@ -32,6 +33,12 @@ pub struct InitOptions {
     pub no_verify_copy: bool,
     /// Never ask; use what was given or detected.
     pub yes: bool,
+    /// Run setup and tests without the OS sandbox (`verify.sandbox: false`).
+    pub no_sandbox: bool,
+    /// Skip running the setup and tests once under the sandbox.
+    pub no_dry_run: bool,
+    /// Git hooks to run as a verify check, without asking.
+    pub run_hooks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +57,9 @@ pub struct InitReport {
     pub permission_rules: crate::claude::Rules,
     /// Whether the person said yes and the rules were written.
     pub permissions_written: bool,
+    /// The setup and tests run once under the verify sandbox (plan §4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<crate::shipped::verify::DryRun>,
 }
 
 /// What `eom init` could tell about the project from its files.
@@ -60,6 +70,11 @@ pub struct Detected {
     pub setup_cmd: Option<String>,
     pub keep: Vec<String>,
     pub setup_inputs: Vec<String>,
+    /// The build caches EO Mini keeps for the tool (`verify.caches`).
+    pub caches: Vec<String>,
+    /// What fills those caches before the tests run offline (`verify.setup`),
+    /// when the setup command doesn't.
+    pub verify_setup: Option<String>,
 }
 
 /// Looks at the files at the top of the repository for a build tool.
@@ -78,6 +93,8 @@ pub fn detect(top: &Path) -> Detected {
             setup_cmd: None,
             keep: vec!["target".into()],
             setup_inputs: existing(&["Cargo.lock"]),
+            caches: vec!["cargo".into()],
+            verify_setup: Some("cargo fetch".into()),
         };
     }
     if has("package.json") {
@@ -119,6 +136,8 @@ pub fn detect(top: &Path) -> Detected {
             setup_cmd: Some(setup.into()),
             keep: vec!["node_modules".into()],
             setup_inputs: vec![lock.to_string()],
+            caches: vec!["npm".into()],
+            verify_setup: None,
         };
     }
     if has("go.mod") {
@@ -128,6 +147,8 @@ pub fn detect(top: &Path) -> Detected {
             setup_cmd: None,
             keep: vec![],
             setup_inputs: existing(&["go.sum"]),
+            caches: vec!["go".into()],
+            verify_setup: Some("go mod download".into()),
         };
     }
     if has("pyproject.toml") || has("setup.py") || has("requirements.txt") {
@@ -152,6 +173,35 @@ pub fn detect(top: &Path) -> Detected {
             setup_cmd: setup.map(str::to_string),
             keep: vec![".venv".into()],
             setup_inputs: inputs,
+            caches: vec!["pip".into()],
+            verify_setup: None,
+        };
+    }
+    if has("build.gradle") || has("build.gradle.kts") {
+        let gradle = if has("gradlew") {
+            "./gradlew"
+        } else {
+            "gradle"
+        };
+        return Detected {
+            tool: Some("gradle"),
+            test_cmd: Some(format!("{gradle} test")),
+            setup_cmd: None,
+            keep: vec![".gradle".into(), "build".into()],
+            setup_inputs: existing(&["gradle.lockfile", "build.gradle", "build.gradle.kts"]),
+            caches: vec!["gradle".into()],
+            verify_setup: Some(format!("{gradle} dependencies")),
+        };
+    }
+    if has("pom.xml") {
+        return Detected {
+            tool: Some("maven"),
+            test_cmd: Some("mvn -o test".into()),
+            setup_cmd: None,
+            keep: vec!["target".into()],
+            setup_inputs: vec!["pom.xml".into()],
+            caches: vec!["maven".into()],
+            verify_setup: Some("mvn dependency:go-offline".into()),
         };
     }
     if let Ok(mk) = fs::read_to_string(top.join("Makefile"))
@@ -236,6 +286,14 @@ verify:
   keep: {keep}   # folders kept between runs in the verify checkout
   setup: {vsetup}   # setup for the verify checkout; setup_cmd when null
   setup_inputs: {inputs}   # when one of these changes, setup runs again
+  sandbox: {sandbox}   # run setup and tests inside the OS sandbox (bwrap on Linux, sandbox-exec on macOS)
+  network: {network}   # give the tests the network inside the sandbox (setup always has it)
+  caches: {caches}   # build caches EO Mini owns for this project, in its data folder: npm, cargo, go, pip, gradle, maven
+  env: {env}   # more environment variables passed into the sandbox, by name
+  read: {read}   # folders in your home folder the sandbox may read (toolchains on PATH are found by themselves)
+  hooks: {hooks}   # git hooks run as a check inside the sandbox: pre-commit, commit-msg
+commits:
+  sign: {sign}   # sign the commits EO Mini makes (eom init checks it works without a prompt)
 ",
         id = c.project_id,
         prefix = c.key_prefix,
@@ -247,6 +305,13 @@ verify:
         keep = yaml_list(&c.verify.keep),
         vsetup = yaml_scalar(verify_setup),
         inputs = yaml_list(&c.verify.setup_inputs),
+        sandbox = c.verify.sandbox,
+        network = c.verify.network,
+        caches = yaml_list(&c.verify.caches),
+        env = yaml_list(&c.verify.env),
+        read = yaml_list(&c.verify.read),
+        hooks = yaml_list(&c.verify.hooks),
+        sign = c.commits.sign,
     )
 }
 
@@ -398,6 +463,8 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             ));
             Vec::new()
         };
+        let (hooks, sign, mut git_notes) = hooks_and_signing(&repo, opts, &prompt)?;
+        notes.append(&mut git_notes);
         let config = ProjectConfig {
             project_id: ids::random_id("p_", 16),
             key_prefix: opts
@@ -414,9 +481,14 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             verify: VerifyConfig {
                 copy,
                 keep: detected.keep.clone(),
-                setup: None,
+                setup: detected.verify_setup.clone(),
                 setup_inputs: detected.setup_inputs.clone(),
+                sandbox: !opts.no_sandbox,
+                caches: detected.caches.clone(),
+                hooks,
+                ..VerifyConfig::default()
             },
+            commits: project::CommitsConfig { sign },
         };
         fs::create_dir_all(&eom_dir)
             .with_context(|| format!("can't create {}", eom_dir.display()))?;
@@ -460,29 +532,49 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         store.set_meta("created_at", &ids::now_ms().to_string())?;
     }
 
-    // Phase 1 commits: no hooks, no signing (plan §16).
-    let hooks = repo.active_hooks();
-    let signing = repo
-        .config("commit.gpgsign")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let mut found = Vec::new();
-    if !hooks.is_empty() {
-        found.push(format!("git hooks ({})", hooks.join(", ")));
+    if kept.contains(&"eom/project.yaml".to_string()) {
+        // An existing project.yaml isn't rewritten; say what it lacks.
+        let hooks = repo.active_hooks();
+        if !hooks.is_empty() && config.verify.hooks.is_empty() {
+            notes.push(format!(
+                "This repository has git hooks ({}), which EO Mini's commits skip. To run pre-commit or commit-msg as a check inside the verify sandbox, list them under `verify.hooks` in eom/project.yaml.",
+                hooks.join(", ")
+            ));
+        }
+        if signing_wanted(&repo) && !config.commits.sign {
+            notes.push("This repository signs commits (commit.gpgsign), but EO Mini's commits are unsigned. Set `commits.sign: true` in eom/project.yaml if signing works without a prompt.".to_string());
+        }
     }
-    if signing {
-        found.push("commit signing (commit.gpgsign)".to_string());
+    if !config.verify.sandbox {
+        notes.push("The verify sandbox is off (`verify.sandbox: false`), so the setup and the tests run in your normal environment, on code an agent wrote. Turn it back on once this machine has bwrap or sandbox-exec.".to_string());
     }
-    let mut hook_note = "In this version, the commits EO Mini makes on an item's branch run without git hooks and without signing. They stay local; from phase 2, when commits are pushed, eom init asks about both.".to_string();
-    if !found.is_empty() {
-        hook_note.push_str(&format!(" This repository has {}.", found.join(" and ")));
-    }
-    notes.push(hook_note);
     if config.test_cmd.is_none() {
         notes.push("No test command is set, so the `tests` check runs nothing and passes. Set `test_cmd` in eom/project.yaml so it checks the work.".to_string());
     }
     notes.extend(tool_exclude_hints(detected.tool));
 
     let validation = validate::validate_project_dir(&eom_dir, &top);
+
+    // The dry run: the setup and the tests once, under the sandbox (plan §4).
+    let mut dry_run = None;
+    if config.verify.sandbox && !opts.no_dry_run {
+        let base = format!("refs/heads/{}^{{commit}}", config.base_branch);
+        match crate::git::Safe::repo(&repo.common_dir).try_run(&["rev-parse", "--verify", "--quiet", &base]) {
+            Some(commit) => {
+                let data_dir = store_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let r = crate::shipped::verify::dry_run(&top, &repo.common_dir, &data_dir, &config, &commit);
+                notes.push(dry_run_note(&r));
+                dry_run = Some(r);
+            }
+            None => notes.push(format!(
+                "Didn't try the setup and tests under the verify sandbox: {} has no commit yet. Run `eom doctor` once it has one.",
+                config.base_branch
+            )),
+        }
+    }
 
     // The Claude Code permission rules: shown, and written only on a yes (plan §9).
     let rules = crate::claude::proposed_rules(&top, config.test_cmd.as_deref());
@@ -531,5 +623,159 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         validation,
         permission_rules,
         permissions_written,
+        dry_run,
     })
+}
+
+fn dry_run_note(r: &crate::shipped::verify::DryRun) -> String {
+    if let Some(e) = &r.error {
+        return format!("The setup and tests couldn't run under the verify sandbox: {e}");
+    }
+    let mut parts = Vec::new();
+    let mut ok = true;
+    if let Some((passed, note)) = &r.setup {
+        ok &= *passed;
+        parts.push(format!("setup: {note}"));
+    }
+    if let Some((passed, note)) = &r.tests {
+        ok &= *passed;
+        parts.push(format!("tests: {note}"));
+    }
+    if parts.is_empty() {
+        return "The verify sandbox starts; there's no setup or test command to try in it."
+            .to_string();
+    }
+    if ok {
+        format!(
+            "The setup and tests pass under the verify sandbox ({}).",
+            parts.join("; ")
+        )
+    } else {
+        format!(
+            "Under the verify sandbox, on the base branch: {}. Fix this before starting items (eom/project.yaml's verify settings), or every verify will fail the same way.",
+            parts.join("; ")
+        )
+    }
+}
+
+/// Whether the repository asks for signed commits.
+fn signing_wanted(repo: &Repo) -> bool {
+    repo.config("commit.gpgsign")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Asks which git hooks to run as a verify check, and whether EO Mini's
+/// commits can be signed (plan §4). Returns `verify.hooks`, `commits.sign`
+/// and notes for the person.
+fn hooks_and_signing(
+    repo: &Repo,
+    opts: &InitOptions,
+    prompt: &Prompter,
+) -> Result<(Vec<String>, bool, Vec<String>)> {
+    let mut notes = Vec::new();
+    let found = repo.active_hooks();
+    let runnable: Vec<String> = found
+        .iter()
+        .filter(|h| matches!(h.as_str(), "pre-commit" | "commit-msg"))
+        .cloned()
+        .collect();
+    let hooks = if !opts.run_hooks.is_empty() {
+        opts.run_hooks.clone()
+    } else if runnable.is_empty() {
+        Vec::new()
+    } else if prompt.interactive {
+        if prompt.yes_no(&format!(
+            "EO Mini's own commits skip git hooks. Run this repository's {} hook(s) as a check inside the verify sandbox instead?",
+            runnable.join(" and ")
+        ))? {
+            runnable.clone()
+        } else {
+            Vec::new()
+        }
+    } else {
+        notes.push(format!(
+            "This repository has git hooks ({}). EO Mini's commits skip them; to run {} as a check inside the verify sandbox, list them under `verify.hooks` in eom/project.yaml.",
+            found.join(", "),
+            runnable.join(" and ")
+        ));
+        Vec::new()
+    };
+    if !found.is_empty() && runnable.len() < found.len() {
+        notes.push(format!(
+            "EO Mini's commits skip git hooks; of this repository's hooks ({}), it can run only pre-commit and commit-msg as a check.",
+            found.join(", ")
+        ));
+    }
+
+    let mut sign = false;
+    if signing_wanted(repo) {
+        match try_signing(repo) {
+            Ok(()) => {
+                sign = true;
+                notes.push("EO Mini signs its commits, as this repository asks (commit.gpgsign); a test signature worked without a prompt.".to_string());
+            }
+            Err(why) => {
+                let q = format!(
+                    "This repository signs commits, but a signature from a background process didn't work ({why}). Turn signing off for EO Mini's commits only?"
+                );
+                let off = !prompt.interactive || prompt.yes_no(&q)?;
+                if off {
+                    notes.push(format!(
+                        "EO Mini's commits are unsigned: a signature from a background process didn't work ({why}). Your own commits are unchanged. Set `commits.sign: true` in eom/project.yaml once signing works without a prompt."
+                    ));
+                } else {
+                    sign = true;
+                    notes.push(format!(
+                        "EO Mini will sign its commits, but a test signature didn't work ({why}), so its commits will fail until signing works from a background process without a prompt."
+                    ));
+                }
+            }
+        }
+        if let Some(note) = crate::github::signed_commits_note(repo) {
+            notes.push(note);
+        }
+    }
+    Ok((hooks, sign, notes))
+}
+
+/// Makes a signed commit object, unattached to any branch, from a process
+/// with no terminal, the way EO Mini's jobs commit.
+fn try_signing(repo: &Repo) -> std::result::Result<(), String> {
+    let safe = crate::git::Safe::repo(&repo.common_dir);
+    let tree = safe
+        .try_run(&["hash-object", "-t", "tree", "-w", "/dev/null"])
+        .ok_or_else(|| "git can't write an empty tree".to_string())?;
+    let mut cmd = safe.command(&["commit-tree", "-S", "-m", "EO Mini signing check", &tree]);
+    cmd.env_remove("GPG_TTY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("can't run git: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = e.read_to_string(&mut err);
+                }
+                let line = err
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("it failed");
+                return Err(line.trim().to_string());
+            }
+            Ok(None) if started.elapsed() > std::time::Duration::from_secs(20) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("it waited for a prompt".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }

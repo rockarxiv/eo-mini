@@ -35,6 +35,24 @@ pub struct ProjectConfig {
     pub setup_cmd: Option<String>,
     #[serde(default)]
     pub verify: VerifyConfig,
+    #[serde(default, skip_serializing_if = "CommitsConfig::is_default")]
+    pub commits: CommitsConfig,
+}
+
+/// How EO Mini makes its own commits (plan §4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitsConfig {
+    /// Sign EO Mini's commits. `eom init` turns it on only when a signed
+    /// commit can be made without a prompt.
+    #[serde(default)]
+    pub sign: bool,
+}
+
+impl CommitsConfig {
+    pub fn is_default(&self) -> bool {
+        self == &CommitsConfig::default()
+    }
 }
 
 fn default_pipeline() -> String {
@@ -42,7 +60,7 @@ fn default_pipeline() -> String {
 }
 
 /// The verify options in `project.yaml` (plan §7).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyConfig {
     /// Untracked files the tests need, copied from the main checkout and never committed.
@@ -57,6 +75,47 @@ pub struct VerifyConfig {
     /// When one of these changes, setup runs again.
     #[serde(default)]
     pub setup_inputs: Vec<String>,
+    /// Run setup and tests inside the OS sandbox (plan §4). Only the person
+    /// turns it off, for a machine that has no sandbox.
+    #[serde(default = "yes")]
+    pub sandbox: bool,
+    /// Give the tests the network inside the sandbox.
+    #[serde(default)]
+    pub network: bool,
+    /// The build caches EO Mini owns for this project (`npm`, `cargo`, `go`,
+    /// `pip`, `gradle`, `maven`).
+    #[serde(default)]
+    pub caches: Vec<String>,
+    /// Environment variables passed into the sandbox besides the usual ones.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Folders the sandbox shows read-only though they're in the home folder.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Git hooks run as a check inside the sandbox (`pre-commit`, `commit-msg`).
+    #[serde(default)]
+    pub hooks: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for VerifyConfig {
+    fn default() -> VerifyConfig {
+        VerifyConfig {
+            copy: Vec::new(),
+            keep: Vec::new(),
+            setup: None,
+            setup_inputs: Vec::new(),
+            sandbox: true,
+            network: false,
+            caches: Vec::new(),
+            env: Vec::new(),
+            read: Vec::new(),
+            hooks: Vec::new(),
+        }
+    }
 }
 
 impl ProjectConfig {

@@ -36,7 +36,7 @@ The item goes to `needs-attention` and the worktree stays. `eom log <KEY>` shows
 
 When a worker submits, EO Mini commits the worktree with the worker's message, then runs the step's checks on that commit (`verify:` in the pipeline). If one fails, the item goes back to the implementer with the failing output, and the commit stays in the worktree for it to build on. After the step's `max_attempts` it waits for you at `needs-attention`. `eom log <KEY>` shows each check and the end of the test output; the full output is in `<data folder>/projects/<project>/verify/<KEY>.tests.log`.
 
-The tests run in the item's verify checkout, `<data folder>/projects/<project>/verify/<KEY>`: a separate checkout of the commit, cleaned before each run except for the folders `verify.keep` lists (such as `node_modules`). Its setup (`verify.setup`, or `setup_cmd`) runs when the checkout is new and again whenever a file in `verify.setup_inputs` changes. To run the tests yourself the way EO Mini does, `cd` there and run your test command. In phase 1 it runs in your own environment, without a sandbox.
+The tests run in the item's verify checkout, `<data folder>/projects/<project>/verify/<KEY>`: a separate checkout of the commit, cleaned before each run except for the folders `verify.keep` lists (such as `node_modules`). Its setup (`verify.setup`, or `setup_cmd`) runs when the checkout is new and again whenever a file in `verify.setup_inputs` changes. To run the tests yourself the way EO Mini does, `cd` there and run your test command; EO Mini runs it inside the verify sandbox (below), so your own run has more access than its run does.
 
 If the setup fails there and the item didn't change a setup input, the item goes to `needs-attention` instead, because the fix is yours: correct the command in `eom/project.yaml` (committed on the base branch; items keep the settings they started with) or what it needs, then answer `retry`. Deleting the verify checkout folder makes the next run start fresh.
 
@@ -80,7 +80,15 @@ Without a monitor nothing is lost: `next` tells the session to wait with `eom jo
 
 After an update, Claude Code sessions keep running the old binary until they restart. Update the plugin too: `claude plugin marketplace update eo-mini`, then `claude plugin update eom@eo-mini`.
 
-## Tests run without a sandbox
+## The sandbox blocked the tests
 
-In this version, the project's test and setup commands run in the person's normal environment, with their network and files. Only the person's own requests reach the workers, so nothing from outside steers what runs. The OS sandbox for verify comes in phase 2.
+Setup and tests run inside an OS sandbox (`bwrap` on Linux, `sandbox-exec` on macOS). In it they can write only to the verify checkout, a temporary folder and EO Mini's own build caches for the project (`<data folder>/projects/<project>/caches`). Your home folder and EO Mini's data folder are hidden, the repository's `.git` folder is read-only, and the environment is cut down to an allowlist (`PATH`, locale, toolchain variables) plus the names in `verify.env`. Setup has the network; the tests don't, unless `verify.network: true`.
 
+When a test fails because of that (it couldn't resolve a host, or couldn't write somewhere), the item goes to `needs-attention` as `failed`, with a note saying which setting would help, instead of back to the worker. Fix `eom/project.yaml` on the base branch and answer `retry`:
+
+- the tests need the network: `verify.network: true`;
+- a build tool writes to a cache EO Mini doesn't set up: add it to `verify.caches`;
+- the tests need a folder in your home folder: add it to `verify.read` (read-only);
+- the tests need an environment variable: add its name to `verify.env`.
+
+`eom doctor` checks that the sandbox starts. If it can't (no `bwrap` on Linux, or user namespaces turned off), every verify fails until it's fixed. `verify.sandbox: false` turns it off and runs setup and tests in your normal environment; `eom validate` warns about that.

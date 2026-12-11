@@ -22,7 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
-use crate::shipped::{self, Input, ItemRef, RepoRef, VerifyInput};
+use crate::shipped::{self, Input, ItemRef, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
 use crate::validate;
@@ -958,6 +958,21 @@ impl Engine {
             keep: config.verify.keep.clone(),
             setup_inputs: config.verify.setup_inputs.clone(),
             allow_rule_edits: item.allow_rule_edits,
+            sandbox: SandboxInput {
+                enabled: config.verify.sandbox,
+                network: config.verify.network,
+                data_dir: self.data_dir.clone(),
+                caches: config.verify.caches.clone(),
+                env: config.verify.env.clone(),
+                read: config
+                    .verify
+                    .read
+                    .iter()
+                    .map(|r| crate::paths::expand_home(r))
+                    .collect(),
+            },
+            hooks: config.verify.hooks.clone(),
+            sign: config.commits.sign,
         });
         self.conn().execute(
             "UPDATE items SET verify_path = ?1, updated_at = ?2 WHERE id = ?3",

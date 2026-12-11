@@ -5,8 +5,10 @@
 //! `tests` check runs in the item's verify checkout: a linked worktree on a
 //! detached `HEAD` in EO Mini's data folder, moved to the commit with
 //! `checkout --force` and `clean -fdx` (keeping `verify.keep`), set up again
-//! only when it's new or a setup input changed. Phase 1 runs it in the
-//! person's own environment, without a sandbox.
+//! only when it's new or a setup input changed. From phase 2 the setup and
+//! the tests run in the verify sandbox (`crate::sandbox`): setup with the
+//! network, the tests without it unless `verify.network` says so. Hooks the
+//! project asked for run there too, after the tests pass.
 //!
 //! A check that fails answers `verify_failed`, for the worker; a problem in
 //! the job itself (a broken worktree, a setup the item didn't cause to fail)
@@ -21,8 +23,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::{Input, Output, VerifyInput, check_pointer, find_admin_dir, tail};
+use super::{Input, Output, SandboxInput, VerifyInput, check_pointer, find_admin_dir, tail};
 use crate::git::Safe;
+use crate::sandbox;
 
 /// New files above this size get a warning (phase 1 only warns).
 pub const SIZE_LIMIT: u64 = 1024 * 1024;
@@ -157,7 +160,11 @@ fn verify(input: &Input) -> Result<Output> {
         }
         wt.run(&[
             "-c",
-            "commit.gpgSign=false",
+            if v.sign {
+                "commit.gpgSign=true"
+            } else {
+                "commit.gpgSign=false"
+            },
             "commit",
             "--quiet",
             "--no-verify",
@@ -336,7 +343,28 @@ fn verify(input: &Input) -> Result<Output> {
             match run_tests(input, v, &commit, &previous)? {
                 Tests::Ran(check, setup) => {
                     setup_note = setup;
+                    let passed = check.ok;
                     checks.push(check);
+                    if passed && !v.hooks.is_empty() {
+                        checks.extend(run_hooks(input, v, &commit)?);
+                    }
+                }
+                Tests::Blocked { message, output } => {
+                    result_entry["checks"] = json!(
+                        checks
+                            .iter()
+                            .map(Check::to_json)
+                            .chain([json!({ "check": "tests", "ok": false, "note": message.clone(), "output": output.clone() })])
+                            .collect::<Vec<_>>()
+                    );
+                    result_entry["failed"] = json!(["tests"]);
+                    result_entry["sandbox"] = json!(true);
+                    let text = if output.is_empty() {
+                        message
+                    } else {
+                        format!("{message}\n{output}")
+                    };
+                    return Ok(Output::failed(text, result_entry));
                 }
                 Tests::SetupFailed {
                     item_changed_inputs,
@@ -573,6 +601,196 @@ enum Tests {
         message: String,
         output: String,
     },
+    /// The sandbox couldn't start, or blocked what the commands needed: for
+    /// the person, not the worker.
+    Blocked {
+        message: String,
+        output: String,
+    },
+}
+
+/// How the setup and test commands run: in the verify sandbox, or (for a job
+/// queued without it, or a project that turned it off) as they are.
+pub(crate) struct Runner<'a> {
+    pub checkout: PathBuf,
+    pub common_dir: PathBuf,
+    pub key: String,
+    pub sandbox: Option<(sandbox::Tool, &'a SandboxInput)>,
+}
+
+impl Runner<'_> {
+    pub(crate) fn new<'a>(
+        checkout: &Path,
+        common_dir: &Path,
+        key: &str,
+        sb: &'a SandboxInput,
+    ) -> Result<Runner<'a>> {
+        let sandbox = if sb.enabled {
+            Some((sandbox::tool()?, sb))
+        } else {
+            None
+        };
+        Ok(Runner {
+            checkout: checkout.to_path_buf(),
+            common_dir: common_dir.to_path_buf(),
+            key: key.to_string(),
+            sandbox,
+        })
+    }
+
+    fn command(&self, cmd: &str, network: bool) -> Result<Command> {
+        let extra = [
+            ("EOM_ITEM", self.key.clone()),
+            ("EOM_WORKTREE", self.checkout.to_string_lossy().to_string()),
+            ("EOM_VERIFY", "1".to_string()),
+        ];
+        Ok(match &self.sandbox {
+            Some((tool, sb)) => {
+                let dirs = sandbox::Dirs::new(&sb.data_dir, &self.key);
+                let spec = sandbox::spec(
+                    &self.checkout,
+                    &self.common_dir,
+                    &sb.data_dir,
+                    &dirs,
+                    &sandbox::Settings {
+                        caches: &sb.caches,
+                        env: &sb.env,
+                        read: &sb.read,
+                    },
+                    network,
+                    &extra,
+                );
+                sandbox::command(tool, &spec, cmd)?
+            }
+            None => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(cmd).current_dir(&self.checkout);
+                for (k, v) in &extra {
+                    c.env(k, v);
+                }
+                c
+            }
+        })
+    }
+
+    /// Checks that the sandbox starts, with a fresh temporary folder.
+    pub(crate) fn start(&self) -> Result<()> {
+        let Some((_, sb)) = &self.sandbox else {
+            return Ok(());
+        };
+        let tmp = sandbox::Dirs::new(&sb.data_dir, &self.key).tmp;
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).with_context(|| format!("can't empty {}", tmp.display()))?;
+        }
+        let out = self
+            .command("true", false)?
+            .stdin(Stdio::null())
+            .output()
+            .context("the verify sandbox can't start")?;
+        if !out.status.success() {
+            bail!(
+                "the verify sandbox can't start: {}. `eom doctor` checks it; set `verify.sandbox: false` in eom/project.yaml only if this machine can't have one",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs a command, its output (both streams) to `log`. Returns whether it
+    /// passed, how it exited, and the output.
+    pub(crate) fn run(
+        &self,
+        cmd: &str,
+        log: &Path,
+        network: bool,
+    ) -> Result<(bool, String, String)> {
+        if let Some(parent) = log.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file =
+            fs::File::create(log).with_context(|| format!("can't create {}", log.display()))?;
+        let status = self
+            .command(cmd, network)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file.try_clone()?))
+            .stderr(Stdio::from(file))
+            .status()
+            .with_context(|| format!("can't run `{cmd}`"))?;
+        let mut text = String::new();
+        if let Ok(mut f) = fs::File::open(log) {
+            let mut bytes = Vec::new();
+            let _ = f.read_to_end(&mut bytes);
+            text = String::from_utf8_lossy(&bytes).to_string();
+        }
+        let code = status
+            .code()
+            .map(|c| format!("exit status {c}"))
+            .unwrap_or_else(|| "a signal".to_string());
+        Ok((status.success(), code, text))
+    }
+
+    /// Why a failure looks like the sandbox's doing, if it does.
+    fn blocked(&self, output: &str, network: bool) -> Option<&'static str> {
+        self.sandbox
+            .as_ref()
+            .and_then(|_| sandbox::blocked_by(output, network))
+    }
+}
+
+/// Makes the verify checkout (a linked worktree on a detached `HEAD`) or moves
+/// it to `commit` and cleans it. Returns git for it and whether it's new.
+pub(crate) fn prepare_checkout(
+    common: &Path,
+    toplevel: &Path,
+    checkout: &Path,
+    commit: &str,
+    keep: &[String],
+    setup_state: &Path,
+    copy: &[String],
+) -> Result<(Safe, bool)> {
+    let repo = Safe::worktree(common, toplevel);
+    let mut admin = find_admin_dir(common, checkout);
+    if admin.is_none() && checkout.exists() {
+        // Left over from a checkout git no longer knows; it's EO Mini's own folder.
+        fs::remove_dir_all(checkout)
+            .with_context(|| format!("can't remove the stale {}", checkout.display()))?;
+    }
+    if admin.is_some() && !checkout.exists() {
+        let _ = repo.try_run(&["worktree", "prune"]);
+        admin = None;
+    }
+    let new = admin.is_none();
+    if new {
+        let _ = fs::remove_file(setup_state);
+        if let Some(parent) = checkout.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("can't create {}", parent.display()))?;
+        }
+        let path_s = checkout.to_string_lossy().to_string();
+        repo.run(&["worktree", "add", "--detach", &path_s, commit])
+            .context("can't create the verify checkout")?;
+        admin = find_admin_dir(common, checkout);
+    }
+    let admin = admin.ok_or_else(|| {
+        anyhow!(
+            "git made the verify checkout at {} but doesn't list it",
+            checkout.display()
+        )
+    })?;
+    let vc = Safe::worktree(&admin, checkout);
+    if !new {
+        vc.run(&["checkout", "--quiet", "--force", "--detach", commit])
+            .context("can't move the verify checkout to the commit")?;
+        let mut clean: Vec<String> = vec!["clean".into(), "-ffdxq".into()];
+        for k in keep {
+            clean.push("-e".into());
+            clean.push(k.clone());
+        }
+        let refs: Vec<&str> = clean.iter().map(String::as_str).collect();
+        vc.run(&refs).context("can't clean the verify checkout")?;
+    }
+    super::worktree::copy_into(toplevel, copy, checkout, true)?;
+    Ok((vc, new))
 }
 
 /// Moves the verify checkout to `commit`, sets it up when needed and runs the
@@ -583,51 +801,30 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         .clone()
         .ok_or_else(|| anyhow!("the job has no verify checkout"))?;
     let common = &input.repo.common_dir;
-    let repo = Safe::worktree(common, &input.repo.toplevel);
-    let mut admin = find_admin_dir(common, &checkout);
-    if admin.is_none() && checkout.exists() {
-        // Left over from a checkout git no longer knows; it's EO Mini's own folder.
-        fs::remove_dir_all(&checkout)
-            .with_context(|| format!("can't remove the stale {}", checkout.display()))?;
-    }
-    if admin.is_some() && !checkout.exists() {
-        let _ = repo.try_run(&["worktree", "prune"]);
-        admin = None;
-    }
-    let new = admin.is_none();
-    if new {
-        let _ = fs::remove_file(&v.setup_state);
-        if let Some(parent) = checkout.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("can't create {}", parent.display()))?;
+    let (vc, new) = prepare_checkout(
+        common,
+        &input.repo.toplevel,
+        &checkout,
+        commit,
+        &v.keep,
+        &v.setup_state,
+        &input.copy,
+    )?;
+    let runner = match Runner::new(&checkout, common, &input.item.key, &v.sandbox)
+        .and_then(|r| r.start().map(|_| r))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Tests::Blocked {
+                message: format!("{e:#}"),
+                output: String::new(),
+            });
         }
-        let path_s = checkout.to_string_lossy().to_string();
-        repo.run(&["worktree", "add", "--detach", &path_s, commit])
-            .context("can't create the verify checkout")?;
-        admin = find_admin_dir(common, &checkout);
-    }
-    let admin = admin.ok_or_else(|| {
-        anyhow!(
-            "git made the verify checkout at {} but doesn't list it",
-            checkout.display()
-        )
-    })?;
-    let vc = Safe::worktree(&admin, &checkout);
-    if !new {
-        vc.run(&["checkout", "--quiet", "--force", "--detach", commit])
-            .context("can't move the verify checkout to the commit")?;
-        let mut clean: Vec<String> = vec!["clean".into(), "-ffdxq".into()];
-        for k in &v.keep {
-            clean.push("-e".into());
-            clean.push(k.clone());
-        }
-        let refs: Vec<&str> = clean.iter().map(String::as_str).collect();
-        vc.run(&refs).context("can't clean the verify checkout")?;
-    }
-    super::worktree::copy_into(&input.repo.toplevel, &input.copy, &checkout, true)?;
+    };
 
     // Setup, tracked per checkout: when it's new, or a setup input differs
-    // from the one at this checkout's last successful setup.
+    // from the one at this checkout's last successful setup. Only then does
+    // it run, and with the network, since installing needs it.
     let mut setup_note = Value::Null;
     if let Some(cmd) = v.setup.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         let inputs: Vec<String> = if v.setup_inputs.is_empty() {
@@ -640,9 +837,17 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         let needed = new || last.as_deref().map(str::trim) != Some(print.as_str());
         if needed {
             let log = v.setup_state.with_extension("log");
-            let (ok, code, output) = run_logged(cmd, &checkout, input, &log)?;
+            let (ok, code, output) = runner.run(cmd, &log, true)?;
             if !ok {
                 let _ = fs::remove_file(&v.setup_state);
+                if let Some(why) = runner.blocked(&output, true) {
+                    return Ok(Tests::Blocked {
+                        message: format!(
+                            "the setup command `{cmd}` failed with {code} in the verify checkout: {why}. Output:"
+                        ),
+                        output: tail(&output, OUTPUT_TAIL),
+                    });
+                }
                 let changed = inputs.iter().any(|i| {
                     let at = |c: &str| {
                         vc.try_run(&["rev-parse", "--verify", "--quiet", &format!("{c}:{i}")])
@@ -667,7 +872,8 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                 });
             }
             fs::write(&v.setup_state, &print).context("can't record the setup")?;
-            setup_note = json!({ "command": cmd, "ran": true, "new_checkout": new });
+            setup_note =
+                json!({ "command": cmd, "ran": true, "new_checkout": new, "network": true });
         } else {
             setup_note = json!({ "command": cmd, "ran": false });
         }
@@ -692,7 +898,17 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
     let log = v
         .setup_state
         .with_file_name(format!("{}.tests.log", input.item.key));
-    let (ok, code, output) = run_logged(test, &checkout, input, &log)?;
+    let network = v.sandbox.network;
+    let (ok, code, output) = runner.run(test, &log, network)?;
+    if !ok && let Some(why) = runner.blocked(&output, network) {
+        return Ok(Tests::Blocked {
+            message: format!(
+                "`{test}` failed with {code} on commit {}, and it looks like the sandbox's doing, not the change's: {why}. Output:",
+                short(commit)
+            ),
+            output: tail(&output, OUTPUT_TAIL),
+        });
+    }
     Ok(Tests::Ran(
         Check {
             name: "tests".into(),
@@ -708,6 +924,89 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
     ))
 }
 
+/// Runs the git hooks the project asked for, inside the sandbox, in the
+/// verify checkout with the item's whole change staged (plan §4).
+fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>> {
+    let Some(checkout) = input.verify_checkout.clone() else {
+        return Ok(Vec::new());
+    };
+    let common = &input.repo.common_dir;
+    let Some(admin) = find_admin_dir(common, &checkout) else {
+        return Ok(Vec::new());
+    };
+    let vc = Safe::worktree(&admin, &checkout);
+    let base = input
+        .base_commit
+        .clone()
+        .unwrap_or_else(|| commit.to_string());
+    let runner = Runner::new(&checkout, common, &input.item.key, &v.sandbox)?;
+    let hooks_dir = match crate::git::repo_config(common, "core.hooksPath") {
+        Some(p) if Path::new(&p).is_relative() => checkout.join(p),
+        Some(p) => PathBuf::from(p),
+        None => common.join("hooks"),
+    };
+    let mut checks = Vec::new();
+    for hook in &v.hooks {
+        let name = format!("hook {hook}");
+        let file = hooks_dir.join(hook);
+        if !file.is_file() {
+            checks.push(Check {
+                name,
+                ok: true,
+                note: format!("{} doesn't exist, so it didn't run", file.display()),
+                output: None,
+            });
+            continue;
+        }
+        let args = match hook.as_str() {
+            "pre-commit" => String::new(),
+            "commit-msg" => {
+                let msg = sandbox::Dirs::new(&v.sandbox.data_dir, &input.item.key)
+                    .tmp
+                    .join("COMMIT_EDITMSG");
+                if let Some(d) = msg.parent() {
+                    fs::create_dir_all(d)?;
+                }
+                fs::write(&msg, &v.message)?;
+                format!(" {}", shell_quote(&msg.to_string_lossy()))
+            }
+            other => {
+                checks.push(Check {
+                    name,
+                    ok: true,
+                    note: format!("EO Mini runs only pre-commit and commit-msg hooks, not {other}"),
+                    output: None,
+                });
+                continue;
+            }
+        };
+        // Stage the item's change against its base, as a commit would see it.
+        vc.run(&["reset", "--quiet", "--soft", &base])?;
+        let log = v
+            .setup_state
+            .with_file_name(format!("{}.{hook}.log", input.item.key));
+        let script = format!("{}{args}", shell_quote(&file.to_string_lossy()));
+        let ran = runner.run(&script, &log, false);
+        vc.run(&["reset", "--quiet", "--soft", commit])?;
+        let (ok, code, output) = ran?;
+        checks.push(Check {
+            name,
+            ok,
+            note: if ok {
+                format!("the {hook} hook passed")
+            } else {
+                format!("the {hook} hook failed with {code}")
+            },
+            output: (!ok).then(|| tail(&output, OUTPUT_TAIL)),
+        });
+    }
+    Ok(checks)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// What setup depends on: the command and each input's blob at the commit.
 fn fingerprint(vc: &Safe, cmd: &str, commit: &str, inputs: &[String]) -> String {
     let mut s = format!("setup {cmd}\n");
@@ -720,41 +1019,121 @@ fn fingerprint(vc: &Safe, cmd: &str, commit: &str, inputs: &[String]) -> String 
     s.trim().to_string()
 }
 
-/// Runs a command with `sh -c` in `dir`, its output (both streams) to `log`.
-/// Returns whether it passed, how it exited, and the output.
-fn run_logged(
-    cmd: &str,
-    dir: &Path,
-    input: &Input,
-    log: &PathBuf,
-) -> Result<(bool, String, String)> {
-    if let Some(parent) = log.parent() {
-        fs::create_dir_all(parent)?;
+/// What `eom init`'s dry run found (plan §4): the setup and the tests, run
+/// once under the sandbox on the base branch.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DryRun {
+    pub setup: Option<(bool, String)>,
+    pub tests: Option<(bool, String)>,
+    /// Why it couldn't run at all.
+    pub error: Option<String>,
+}
+
+/// Runs the setup and the tests once in a temporary verify checkout of
+/// `commit`, the way a verify job would.
+pub fn dry_run(
+    toplevel: &Path,
+    common: &Path,
+    data_dir: &Path,
+    config: &crate::project::ProjectConfig,
+    commit: &str,
+) -> DryRun {
+    let checkout = data_dir.join("verify").join("_init");
+    let state = data_dir.join("verify").join("_init.setup");
+    let result = (|| -> Result<DryRun> {
+        let (_vc, _) = prepare_checkout(
+            common,
+            toplevel,
+            &checkout,
+            commit,
+            &config.verify.keep,
+            &state,
+            &config.verify.copy,
+        )?;
+        let sb = SandboxInput {
+            enabled: config.verify.sandbox,
+            network: config.verify.network,
+            data_dir: data_dir.to_path_buf(),
+            caches: config.verify.caches.clone(),
+            env: config.verify.env.clone(),
+            read: config
+                .verify
+                .read
+                .iter()
+                .map(|r| crate::paths::expand_home(r))
+                .collect(),
+        };
+        let runner = Runner::new(&checkout, common, "init", &sb)?;
+        runner.start()?;
+        let mut out = DryRun {
+            setup: None,
+            tests: None,
+            error: None,
+        };
+        let setup = config
+            .verify
+            .setup
+            .clone()
+            .or(config.setup_cmd.clone())
+            .filter(|c| !c.trim().is_empty());
+        if let Some(cmd) = setup {
+            let (ok, code, output) = runner.run(&cmd, &state.with_extension("log"), true)?;
+            let mut note = format!(
+                "`{cmd}` {}",
+                if ok {
+                    "passed".into()
+                } else {
+                    format!("failed with {code}")
+                }
+            );
+            if !ok {
+                if let Some(why) = runner.blocked(&output, true) {
+                    note.push_str(&format!(": {why}"));
+                }
+                note.push_str(&format!("\n{}", tail(&output, 1500)));
+            }
+            out.setup = Some((ok, note));
+            if !ok {
+                return Ok(out);
+            }
+        }
+        if let Some(test) = config.test_cmd.clone().filter(|c| !c.trim().is_empty()) {
+            let network = config.verify.network;
+            let log = state.with_file_name("_init.tests.log");
+            let (ok, code, output) = runner.run(&test, &log, network)?;
+            let mut note = format!(
+                "`{test}` {}",
+                if ok {
+                    "passed".into()
+                } else {
+                    format!("failed with {code}")
+                }
+            );
+            if !ok {
+                if let Some(why) = runner.blocked(&output, network) {
+                    note.push_str(&format!(": {why}"));
+                }
+                note.push_str(&format!("\n{}", tail(&output, 1500)));
+            }
+            out.tests = Some((ok, note));
+        }
+        Ok(out)
+    })();
+    // The dry run's checkout isn't kept.
+    let repo = Safe::worktree(common, toplevel);
+    let path = checkout.to_string_lossy().to_string();
+    let _ = repo.try_run(&["worktree", "remove", "--force", &path]);
+    let _ = fs::remove_dir_all(&checkout);
+    let _ = repo.try_run(&["worktree", "prune"]);
+    let _ = fs::remove_file(&state);
+    match result {
+        Ok(r) => r,
+        Err(e) => DryRun {
+            setup: None,
+            tests: None,
+            error: Some(format!("{e:#}")),
+        },
     }
-    let file = fs::File::create(log).with_context(|| format!("can't create {}", log.display()))?;
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(dir)
-        .env("EOM_ITEM", &input.item.key)
-        .env("EOM_WORKTREE", dir)
-        .env("EOM_VERIFY", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file.try_clone()?))
-        .stderr(Stdio::from(file))
-        .status()
-        .with_context(|| format!("can't run `{cmd}`"))?;
-    let mut text = String::new();
-    if let Ok(mut f) = fs::File::open(log) {
-        let mut bytes = Vec::new();
-        let _ = f.read_to_end(&mut bytes);
-        text = String::from_utf8_lossy(&bytes).to_string();
-    }
-    let code = status
-        .code()
-        .map(|c| format!("exit status {c}"))
-        .unwrap_or_else(|| "a signal".to_string());
-    Ok((status.success(), code, text))
 }
 
 #[cfg(test)]

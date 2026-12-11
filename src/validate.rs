@@ -913,6 +913,51 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             }
         }
     }
+    for cache in &c.verify.caches {
+        if !crate::sandbox::known_cache(cache) {
+            out.error(
+                None,
+                "unknown-cache",
+                format!(
+                    "`{cache}` in `verify.caches` isn't a cache EO Mini knows: {}",
+                    crate::sandbox::CACHES
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+    }
+    for hook in &c.verify.hooks {
+        if !matches!(hook.as_str(), "pre-commit" | "commit-msg") {
+            out.error(
+                None,
+                "unknown-hook",
+                format!("EO Mini runs only the pre-commit and commit-msg hooks, not `{hook}`, from `verify.hooks`"),
+            );
+        }
+    }
+    for name in &c.verify.env {
+        let ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !ok {
+            out.error(
+                None,
+                "bad-env",
+                format!("`{name}` in `verify.env` isn't an environment variable name"),
+            );
+        }
+    }
+    if !c.verify.sandbox {
+        out.warn(
+            None,
+            "no-sandbox",
+            "`verify.sandbox` is off, so setup and tests run in your normal environment, on code an agent wrote".into(),
+        );
+    }
     (Some(c), out.findings)
 }
 

@@ -81,3 +81,11 @@ pub fn recorded_binary() -> Result<Option<PathBuf>> {
         Err(e) => Err(e).with_context(|| format!("can't read {}", file.display())),
     }
 }
+
+/// A path from `project.yaml`, with a leading `~/` meaning the home folder.
+pub fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(p),
+    }
+}
