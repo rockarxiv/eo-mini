@@ -75,7 +75,8 @@ fn sync(input: &Input) -> Result<Output> {
         let name = &remote.name;
         let base = &remote.base_branch;
         let base_ref = format!("refs/remotes/{name}/{base}");
-        let branch_ref = format!("refs/remotes/{name}/{}", input.branch);
+        let pr_branch = remote.branch(input).to_string();
+        let branch_ref = format!("refs/remotes/{name}/{pr_branch}");
         fetch(&wt, name, base, &base_ref)?;
         fetched.push(base.clone());
         let has_branch = wt
@@ -84,12 +85,12 @@ fn sync(input: &Input) -> Result<Output> {
                 "--exit-code",
                 "--heads",
                 name,
-                &format!("refs/heads/{}", input.branch),
+                &format!("refs/heads/{pr_branch}"),
             ])
             .is_some();
         if has_branch {
-            fetch(&wt, name, &input.branch, &branch_ref)?;
-            fetched.push(input.branch.clone());
+            fetch(&wt, name, &pr_branch, &branch_ref)?;
+            fetched.push(pr_branch.clone());
             merge_from.push((branch_ref, "branch"));
         }
         merge_from.push((base_ref, "base"));

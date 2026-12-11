@@ -1,0 +1,90 @@
+//! The small PR scripts: `eom:ready-pr@1` marks the PR ready for review,
+//! `eom:reopen-pr@1` reopens a closed one, and `eom:pr-state@1` reads its
+//! state while the item waits at a person step (plan §5).
+
+use anyhow::{Result, bail};
+use serde_json::json;
+
+use super::forge::{Gh, Pr};
+use super::{Input, Output, RemoteInput};
+
+fn gh_and_number(input: &Input) -> Result<(Gh, i64, &RemoteInput)> {
+    let Some(remote) = input.remote.as_ref() else {
+        bail!("the job has no remote settings");
+    };
+    let Some(slug) = remote.github_repo.as_deref() else {
+        bail!(
+            "origin isn't a GitHub repository EO Mini recognises; set github_repo: owner/name in eom/project.yaml"
+        );
+    };
+    let Some(n) = remote.pr_number else {
+        bail!("the item has no pull request yet");
+    };
+    Ok((Gh::new(slug)?, n, remote))
+}
+
+/// `draft`, `open`, `closed` or `merged`.
+pub fn state_of(pr: &Pr) -> &'static str {
+    if pr.merged {
+        "merged"
+    } else if pr.state == "closed" {
+        "closed"
+    } else if pr.draft {
+        "draft"
+    } else {
+        "open"
+    }
+}
+
+fn entry(pr: &Pr) -> serde_json::Value {
+    json!({ "pr_number": pr.number, "pr_url": pr.url, "pr_state": state_of(pr), "pr_head": pr.head_sha })
+}
+
+pub fn ready(input: &Input) -> Output {
+    let go = || -> Result<Output> {
+        let (gh, n, _) = gh_and_number(input)?;
+        let pr = gh.pr(n)?;
+        match state_of(&pr) {
+            "merged" => bail!("PR #{n} is already merged"),
+            "closed" => bail!("PR #{n} is closed; reopen it first"),
+            "open" => return Ok(Output::ok("done", entry(&pr))),
+            _ => {}
+        }
+        gh.ready(n)?;
+        let pr = gh.pr(n)?;
+        if pr.draft {
+            bail!("GitHub still shows PR #{n} as a draft after `gh pr ready`");
+        }
+        Ok(Output::ok("done", entry(&pr)))
+    };
+    go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
+}
+
+pub fn reopen(input: &Input) -> Output {
+    let go = || -> Result<Output> {
+        let (gh, n, _) = gh_and_number(input)?;
+        let pr = gh.pr(n)?;
+        match state_of(&pr) {
+            "merged" => bail!("PR #{n} is merged, and a merged PR can't be reopened"),
+            "closed" => {}
+            _ => return Ok(Output::ok("done", entry(&pr))),
+        }
+        let pr = gh.reopen(n)?;
+        if pr.state != "open" {
+            bail!(
+                "GitHub didn't reopen PR #{n}; it may have been closed by its branch being deleted"
+            );
+        }
+        Ok(Output::ok("done", entry(&pr)))
+    };
+    go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
+}
+
+pub fn state(input: &Input) -> Output {
+    let go = || -> Result<Output> {
+        let (gh, n, _) = gh_and_number(input)?;
+        let pr = gh.pr(n)?;
+        Ok(Output::ok("checked", entry(&pr)))
+    };
+    go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
+}

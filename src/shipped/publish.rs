@@ -40,7 +40,7 @@ fn publish(input: &Input) -> Result<Output> {
     };
     let gh = Gh::new(slug)?;
     let repo = Safe::repo(&input.repo.common_dir);
-    let branch = &input.branch;
+    let branch = remote.branch(input);
 
     // The PR first: a merged or closed PR is the person's to decide on.
     let pr: Option<Pr> = match remote.pr_number {
@@ -175,7 +175,7 @@ fn pr_entry(pr: &Pr, verified: &str) -> Value {
         "pr_number": pr.number,
         "pr_url": pr.url,
         "draft": pr.draft,
-        "pr_state": if pr.merged { "merged" } else { pr.state.as_str() },
+        "pr_state": super::pr::state_of(pr),
         "pr_head": pr.head_sha,
         "verified": verified,
     })

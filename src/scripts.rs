@@ -17,6 +17,9 @@ pub enum Use {
     Cleanup,
     /// Runs on `submit` for an agent step with `verify:`; never named in a pipeline.
     Verify,
+    /// Reads the PR's state while an item waits at a person step; never
+    /// named in a pipeline.
+    Check,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +159,19 @@ pub static SHIPPED: &[Manifest] = &[
         used_as: Use::Step,
         summary: "Reopens a closed PR.",
         results: &["done"],
+        outside_text_results: &[],
+        safe_to_repeat: true,
+        time_limit_secs: 120,
+        needs: &["gh"],
+        secrets: &[],
+        runnable_from: "slice 2.4",
+    },
+    Manifest {
+        name: "pr-state",
+        version: 1,
+        used_as: Use::Check,
+        summary: "Reads the PR's state while the item waits for the person, so the right choices are offered.",
+        results: &["checked"],
         outside_text_results: &[],
         safe_to_repeat: true,
         time_limit_secs: 120,

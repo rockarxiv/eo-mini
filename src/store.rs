@@ -46,6 +46,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V4,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V5,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -244,6 +248,26 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// Slice 2.4: watch state, the PR as last seen, and the PR's branch (plan §10).
+const SCHEMA_V5: &str = r#"
+-- A watch step's state per item and step (plan §10): what the check script
+-- has reported, handed back on its next run. `since` is when give_up_after
+-- counts from: the item's last PR activity or person decision.
+CREATE TABLE watches (
+    item_id    INTEGER NOT NULL REFERENCES items(id),
+    step       TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT '{}',
+    since      INTEGER NOT NULL,
+    checked_at INTEGER,
+    failures   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, step)
+) STRICT;
+-- The PR as EO Mini last saw it: draft, open, closed or merged.
+ALTER TABLE items ADD COLUMN pr_state TEXT;
+-- The branch on the remote, when the person asked for a new PR (`new_pr`).
+ALTER TABLE items ADD COLUMN pr_branch TEXT;
 "#;
 
 /// Slice 2.3: the item's pull request and what EO Mini last pushed (plan §5).

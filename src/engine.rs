@@ -34,6 +34,13 @@ pub const UNRECORDED_GRACE_MS: i64 = 30_000;
 pub const CLEANUP_DELAY_MS: i64 = 180_000;
 /// A job that's safe to repeat is started again once after its process dies.
 pub const MAX_STARTS: i64 = 2;
+/// How often EO Mini reads the PR's state while a person decides (ms).
+pub const PR_CHECK_EVERY_MS: i64 = 600_000;
+/// A watch step's `every` and `give_up_after` when the step doesn't say (ms).
+pub const DEFAULT_WATCH_EVERY_MS: i64 = 600_000;
+pub const DEFAULT_GIVE_UP_MS: i64 = 14 * 24 * 3_600_000;
+/// How many failed checks in a row route a watch step by `failed`.
+pub const WATCH_FAILURES: i64 = 3;
 
 pub struct Engine {
     pub project: Project,
@@ -84,12 +91,18 @@ pub struct Item {
     /// The last verified commit EO Mini pushed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pushed_commit: Option<String>,
+    /// The PR as EO Mini last saw it: `draft`, `open`, `closed` or `merged`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+    /// The branch on the remote, when it isn't `eom/<KEY>` (after `new_pr`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_branch: Option<String>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits, pr_number, pr_url, pushed_commit";
+    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -119,6 +132,8 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         pr_number: r.get(23)?,
         pr_url: r.get(24)?,
         pushed_commit: r.get(25)?,
+        pr_state: r.get(26)?,
+        pr_branch: r.get(27)?,
     })
 }
 
@@ -984,6 +999,9 @@ impl Engine {
             json!({ "from": from, "to": to, "result": result }),
         )?;
 
+        // A new step: the last step's PR watch or check no longer applies.
+        self.cancel_queued(item_id, "watch")?;
+        self.cancel_queued(item_id, "check")?;
         match step.kind() {
             Some(Kind::Script) => {
                 // `publish` found it; the person allowed it, and the script's
@@ -994,6 +1012,11 @@ impl Engine {
                 let run = step.run.as_deref().unwrap_or_default();
                 let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
                     bail!("{run} isn't a script this eom can run");
+                };
+                let item = if result == "new_pr" {
+                    self.start_new_pr(&item)?
+                } else {
+                    item
                 };
                 let mut input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
                 let mut remote = self.remote_input(&item, &ir.rules)?;
@@ -1012,6 +1035,11 @@ impl Engine {
                 )?;
             }
             Some(Kind::Person) => {
+                // While the person decides, EO Mini keeps an eye on the PR, so
+                // a merge or close on GitHub changes what's offered (plan §5).
+                if item.pr_number.is_some() {
+                    self.queue_pr_check(&item, &ir.rules, &step.id, now + PR_CHECK_EVERY_MS)?;
+                }
                 let has_findings = self.open_findings(item_id)? > 0;
                 let results = applicable_results(
                     &step.results.clone().unwrap_or_default(),
@@ -1070,7 +1098,27 @@ impl Engine {
                 )?;
                 self.event(Some(item_id), "order_opened", json!({ "step": step.id }))?;
             }
-            Some(Kind::Watch) | None => {
+            Some(Kind::Watch) => {
+                // Going back to waiting keeps what the watch has reported;
+                // give_up_after counts from the last activity or decision.
+                let since = self.last_decision_at(item_id)?.unwrap_or(now).max(
+                    self.conn()
+                        .query_row(
+                            "SELECT since FROM watches WHERE item_id = ?1 AND step = ?2",
+                            params![item_id, step.id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(now),
+                );
+                self.conn().execute(
+                    "INSERT INTO watches (item_id, step, since) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (item_id, step) DO UPDATE SET since = ?3, failures = 0",
+                    params![item_id, step.id, since],
+                )?;
+                self.queue_watch(&item, &ir.rules, &step, Some(now))?;
+            }
+            None => {
                 bail!("{} steps aren't runnable in this eom yet", step.kind);
             }
         }
@@ -1218,7 +1266,94 @@ impl Engine {
             size_limit_mb: Some(config.verify.size_limit_mb),
             agent_config,
             sign: config.commits.sign,
+            pr_branch: item.pr_branch.clone(),
+            watch_state: Value::Null,
+            last_decision_at: self.last_decision_at(item.id)?,
         })
+    }
+
+    /// Runs the watch step's check script at `at`.
+    fn queue_watch(&self, item: &Item, rules: &Rules, step: &Step, at: Option<i64>) -> Result<()> {
+        let run = step.run.as_deref().unwrap_or_default();
+        let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
+            bail!("{run} isn't a script this eom can run");
+        };
+        let mut input = self.script_input(item, rules, Vec::new(), None)?;
+        let mut remote = self.remote_input(item, rules)?;
+        remote.watch_state = self
+            .conn()
+            .query_row(
+                "SELECT state FROM watches WHERE item_id = ?1 AND step = ?2",
+                params![item.id, step.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        input.remote = Some(remote);
+        self.cancel_queued(item.id, "watch")?;
+        self.queue_job(Some(item.id), "watch", &name, version, &step.id, &input, at)?;
+        Ok(())
+    }
+
+    /// Reads the PR's state at `at` while the item waits at person step `step`.
+    fn queue_pr_check(&self, item: &Item, rules: &Rules, step: &str, at: i64) -> Result<()> {
+        let mut input = self.script_input(item, rules, Vec::new(), None)?;
+        input.remote = Some(self.remote_input(item, rules)?);
+        self.cancel_queued(item.id, "check")?;
+        self.queue_job(
+            Some(item.id),
+            "check",
+            "pr-state",
+            1,
+            step,
+            &input,
+            Some(at),
+        )?;
+        Ok(())
+    }
+
+    /// Drops the item's queued jobs of `kind`: a newer one replaces them.
+    fn cancel_queued(&self, item_id: i64, kind: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET state = 'cancelled', result = 'cancelled', ended_at = ?1
+             WHERE item_id = ?2 AND kind = ?3 AND state = 'queued'",
+            params![self.now(), item_id, kind],
+        )?;
+        Ok(())
+    }
+
+    /// The person chose `new_pr`: the next push goes to a new branch on the
+    /// remote, which gets a PR of its own. The old PR is left as it is.
+    fn start_new_pr(&self, item: &Item) -> Result<Item> {
+        let base = format!("eom/{}", item.key);
+        let earlier: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM events WHERE item_id = ?1 AND kind = 'new_pr'",
+            params![item.id],
+            |r| r.get(0),
+        )?;
+        let n = earlier + 2;
+        let branch = format!("{base}-{n}");
+        self.conn().execute(
+            "UPDATE items SET pr_number = NULL, pr_url = NULL, pr_state = NULL, pushed_commit = NULL,
+                pr_branch = ?1, updated_at = ?2 WHERE id = ?3",
+            params![branch, self.now(), item.id],
+        )?;
+        self.event(
+            Some(item.id),
+            "new_pr",
+            json!({ "previous": item.pr_number, "branch": branch }),
+        )?;
+        self.item_by_id(item.id)
+    }
+
+    /// When the person last decided anything on the item (ms).
+    fn last_decision_at(&self, item_id: i64) -> Result<Option<i64>> {
+        Ok(self.conn().query_row(
+            "SELECT MAX(decided_at) FROM decisions WHERE item_id = ?1 AND state = 'decided'",
+            [item_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// The nonce of the item's pending outside effect for this step, made in
@@ -1932,7 +2067,9 @@ impl Engine {
         let (result, comment, entry) = match &res.output {
             Some(o) => {
                 let known = o.result == pipeline::FAILED
-                    || manifest.is_some_and(|m| m.results.contains(&o.result.as_str()));
+                    || manifest.is_some_and(|m| m.results.contains(&o.result.as_str()))
+                    || (o.result == pipeline::WAITING
+                        && manifest.is_some_and(|m| m.used_as == scripts::Use::Watch));
                 if known {
                     (o.result.clone(), o.comment.clone(), o.entry.clone())
                 } else {
@@ -1980,6 +2117,21 @@ impl Engine {
             {
                 self.finish_verify(job, item_id, &step, &result, comment.as_deref(), &entry)?;
             }
+            let watch_state = res
+                .output
+                .as_ref()
+                .map(|o| o.state.clone())
+                .unwrap_or(Value::Null);
+            if job.kind == "watch"
+                && let Some(item_id) = job.item_id
+            {
+                self.finish_watch(item_id, &step, &result, comment.clone(), &entry, &watch_state)?;
+            }
+            if job.kind == "check"
+                && let Some(item_id) = job.item_id
+            {
+                self.finish_check(item_id, &step, &result, &entry)?;
+            }
             if job.kind == "script"
                 && let Some(item_id) = job.item_id
             {
@@ -1990,6 +2142,201 @@ impl Engine {
             }
             Ok(true)
         })
+    }
+
+    /// Takes a watch step's check (plan §10): keeps the state the script
+    /// handed back, then either checks again later, gives up after
+    /// `give_up_after` without activity, or routes the item by what the
+    /// script reported. Runs inside a transaction.
+    fn finish_watch(
+        &self,
+        item_id: i64,
+        step: &str,
+        result: &str,
+        comment: Option<String>,
+        entry: &Value,
+        state: &Value,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        if item.state != "open" || item.step.as_deref() != Some(step) || item.parked {
+            return Ok(());
+        }
+        let ir = self.item_rules(&item)?;
+        let Some(s) = ir.pipeline.step(step).cloned() else {
+            return Ok(());
+        };
+        let now = self.now();
+        let every = s
+            .every
+            .as_deref()
+            .and_then(pipeline::parse_duration)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(DEFAULT_WATCH_EVERY_MS);
+        let give_up = s
+            .give_up_after
+            .as_deref()
+            .and_then(pipeline::parse_duration)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(DEFAULT_GIVE_UP_MS);
+        if !state.is_null() {
+            self.conn().execute(
+                "UPDATE watches SET state = ?1 WHERE item_id = ?2 AND step = ?3",
+                params![state.to_string(), item_id, step],
+            )?;
+        }
+        let activity = state["last_activity"].as_i64().unwrap_or(0);
+        self.conn().execute(
+            "UPDATE watches SET checked_at = ?1, since = MAX(since, ?2) WHERE item_id = ?3 AND step = ?4",
+            params![now, activity, item_id, step],
+        )?;
+        if let Some(pr_state) = entry["pr_state"].as_str()
+            && result != pipeline::FAILED
+        {
+            self.conn().execute(
+                "UPDATE items SET pr_state = ?1 WHERE id = ?2",
+                params![pr_state, item_id],
+            )?;
+        }
+        if let Some(news) = entry["news"].as_array().filter(|n| !n.is_empty()) {
+            self.event(
+                Some(item_id),
+                "pr_news",
+                json!({ "step": step, "news": news }),
+            )?;
+        }
+        if result == pipeline::FAILED {
+            let failures: i64 = self.conn().query_row(
+                "UPDATE watches SET failures = failures + 1 WHERE item_id = ?1 AND step = ?2
+                 RETURNING failures",
+                params![item_id, step],
+                |r| r.get(0),
+            )?;
+            if failures < WATCH_FAILURES {
+                let item = self.item_by_id(item_id)?;
+                return self.queue_watch(&item, &ir.rules, &s, Some(now + every));
+            }
+            return self.route(
+                item_id,
+                step,
+                pipeline::FAILED,
+                "handoff",
+                json!({
+                    "why": format!("checking the PR failed {failures} times in a row"),
+                    "comment": comment,
+                }),
+            );
+        }
+        self.conn().execute(
+            "UPDATE watches SET failures = 0 WHERE item_id = ?1 AND step = ?2",
+            params![item_id, step],
+        )?;
+        if result == pipeline::WAITING {
+            let since: i64 = self.conn().query_row(
+                "SELECT since FROM watches WHERE item_id = ?1 AND step = ?2",
+                params![item_id, step],
+                |r| r.get(0),
+            )?;
+            if now >= since + give_up {
+                return self.route(
+                    item_id,
+                    step,
+                    pipeline::TIMED_OUT,
+                    "handoff",
+                    json!({
+                        "why": format!(
+                            "nothing happened on the PR for {}",
+                            s.give_up_after.as_deref().unwrap_or("14d")
+                        ),
+                        "entry": entry,
+                    }),
+                );
+            }
+            let item = self.item_by_id(item_id)?;
+            return self.queue_watch(&item, &ir.rules, &s, Some(now + every));
+        }
+        if matches!(result, "merged" | "merged_unpushed") {
+            self.conn().execute(
+                "UPDATE items SET pr_state = 'merged' WHERE id = ?1",
+                params![item_id],
+            )?;
+        }
+        let kind = match result {
+            "checks_failed" => "checks_failed",
+            "changes_requested" | "author_commented" | "others_commented" => "pr_comments",
+            "conflict" => "conflict",
+            _ => "handoff",
+        };
+        let pr = entry["pr_number"]
+            .as_i64()
+            .map(|n| format!("PR #{n}"))
+            .unwrap_or_else(|| "The PR".into());
+        let mut payload = json!({ "comment": comment, "entry": entry });
+        let why = match result {
+            "closed" => Some(format!("{pr} was closed on GitHub")),
+            "merged_unpushed" => Some(format!(
+                "{pr} was merged on GitHub before EO Mini's newest verified work was pushed"
+            )),
+            "conflict" => Some(format!("{pr} has conflicts with its base branch")),
+            _ => None,
+        };
+        if let Some(w) = why {
+            payload["why"] = json!(w);
+        }
+        self.route(item_id, step, result, kind, payload)
+    }
+
+    /// Takes the PR check made while a person decides: when the PR was
+    /// merged or closed meanwhile, the decision offers what now applies.
+    /// Runs inside a transaction.
+    fn finish_check(&self, item_id: i64, step: &str, result: &str, entry: &Value) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        if item.state != "open" || item.step.as_deref() != Some(step) || item.pr_number.is_none() {
+            return Ok(());
+        }
+        let pending: Option<(String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT id, results, question FROM decisions
+                 WHERE item_id = ?1 AND step = ?2 AND state IN ('pending', 'relayed')
+                 ORDER BY created_at DESC LIMIT 1",
+                params![item_id, step],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, old, question)) = pending else {
+            return Ok(());
+        };
+        let ir = self.item_rules(&item)?;
+        if result != pipeline::FAILED
+            && let Some(pr_state) = entry["pr_state"].as_str()
+            && item.pr_state.as_deref() != Some(pr_state)
+        {
+            self.conn().execute(
+                "UPDATE items SET pr_state = ?1 WHERE id = ?2",
+                params![pr_state, item_id],
+            )?;
+            let item = self.item_by_id(item_id)?;
+            if let Some(s) = ir.pipeline.step(step) {
+                let has_findings = self.open_findings(item_id)? > 0;
+                let results =
+                    applicable_results(&s.results.clone().unwrap_or_default(), &item, has_findings);
+                let old: Vec<String> = serde_json::from_str(&old).unwrap_or_default();
+                if results != old {
+                    let question = question.replace(&old.join(", "), &results.join(", "));
+                    self.conn().execute(
+                        "UPDATE decisions SET results = ?1, question = ?2 WHERE id = ?3",
+                        params![json!(results).to_string(), question, id],
+                    )?;
+                    self.event(
+                        Some(item_id),
+                        "decision_changed",
+                        json!({ "decision": id, "pr_state": pr_state, "results": results }),
+                    )?;
+                }
+            }
+        }
+        let item = self.item_by_id(item_id)?;
+        self.queue_pr_check(&item, &ir.rules, step, self.now() + PR_CHECK_EVERY_MS)
     }
 
     /// Records what a script step found out about the item (its worktree's
@@ -2017,6 +2364,25 @@ impl Engine {
                 "UPDATE items SET base_commit = ?1, updated_at = ?2 WHERE id = ?3",
                 params![base, now, item.id],
             )?;
+        }
+        if matches!(script, "publish" | "ready-pr" | "reopen-pr") && result != pipeline::FAILED {
+            let pr_state = match result {
+                "pr_merged" | "pr_merged_unpushed" => Some("merged"),
+                "pr_closed" => Some("closed"),
+                _ => entry["pr_state"]
+                    .as_str()
+                    .or(match entry["draft"].as_bool() {
+                        Some(true) => Some("draft"),
+                        Some(false) => Some("open"),
+                        None => None,
+                    }),
+            };
+            if let Some(p) = pr_state {
+                self.conn().execute(
+                    "UPDATE items SET pr_state = ?1 WHERE id = ?2",
+                    params![p, item.id],
+                )?;
+            }
         }
         if script == "publish" {
             if let Some(n) = entry["pr_number"].as_i64() {
@@ -2354,11 +2720,7 @@ impl Engine {
 fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     for s in &pipeline.steps {
         match s.kind() {
-            Some(Kind::Watch) => bail!(
-                "pipeline `{name}` has a watch step (`{}`), which this eom can't run yet",
-                s.id
-            ),
-            Some(Kind::Script) => {
+            Some(Kind::Script) | Some(Kind::Watch) => {
                 let run = s.run.as_deref().unwrap_or_default();
                 match scripts::parse_run(run) {
                     Ok(ScriptRef::Shipped { name: n, version })
@@ -2440,7 +2802,8 @@ pub(crate) fn is_backward(p: &Pipeline, from: &str, to: &str) -> bool {
 
 /// The results of a person step that can apply to this item now (plan §5):
 /// `rework` only once a worktree exists, `allow_finding` only after a scan
-/// finding; results about pull requests not yet.
+/// finding, `reopen` only for a closed PR, `new_pr` only where there was a
+/// PR, `finish` only for a merged one.
 pub(crate) fn applicable_results(
     results: &[String],
     item: &Item,
@@ -2455,7 +2818,9 @@ pub(crate) fn applicable_results(
         .filter(|r| match r.as_str() {
             "rework" => has_worktree,
             "allow_finding" => has_findings,
-            "finish" | "reopen" | "new_pr" => false,
+            "reopen" => item.pr_state.as_deref() == Some("closed"),
+            "new_pr" => item.pr_number.is_some(),
+            "finish" => item.pr_state.as_deref() == Some("merged"),
             _ => true,
         })
         .cloned()

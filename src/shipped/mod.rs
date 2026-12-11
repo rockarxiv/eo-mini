@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod cleanup;
 pub mod forge;
+pub mod pr;
 pub mod publish;
 pub mod sync;
 pub mod verify;
+pub mod watch_pr;
 pub mod worktree;
 
 /// The item a script works on.
@@ -113,6 +115,23 @@ pub struct RemoteInput {
     /// Sign the merge commits `sync` makes.
     #[serde(default)]
     pub sign: bool,
+    /// The branch on the remote, when it isn't the local branch's name (a
+    /// new PR after the person chose `new_pr`).
+    #[serde(default)]
+    pub pr_branch: Option<String>,
+    /// For a watch: the state the script returned last time, and when the
+    /// person last decided anything on the item (ms).
+    #[serde(default)]
+    pub watch_state: serde_json::Value,
+    #[serde(default)]
+    pub last_decision_at: Option<i64>,
+}
+
+impl RemoteInput {
+    /// The item's branch on the remote.
+    pub fn branch<'a>(&'a self, input: &'a Input) -> &'a str {
+        self.pr_branch.as_deref().unwrap_or(&input.branch)
+    }
 }
 
 /// What the commit and verify job needs besides the item's worktree.
@@ -190,6 +209,9 @@ pub struct Output {
     pub comment: Option<String>,
     #[serde(default)]
     pub entry: serde_json::Value,
+    /// A watch script's state, handed back on its next run (plan §10).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub state: serde_json::Value,
 }
 
 impl Output {
@@ -198,6 +220,7 @@ impl Output {
             result: result.to_string(),
             comment: None,
             entry,
+            state: serde_json::Value::Null,
         }
     }
 
@@ -206,6 +229,7 @@ impl Output {
             result: crate::pipeline::FAILED.to_string(),
             comment: Some(comment.into()),
             entry,
+            state: serde_json::Value::Null,
         }
     }
 }
@@ -217,6 +241,10 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("cleanup", 1) => cleanup::run(input),
         ("verify", 1) => verify::run(input),
         ("sync", 1) => sync::run(input),
+        ("ready-pr", 1) => pr::ready(input),
+        ("reopen-pr", 1) => pr::reopen(input),
+        ("pr-state", 1) => pr::state(input),
+        ("watch-pr", 1) => watch_pr::run(input),
         ("publish", 1) => publish::run(input),
         _ => {
             if crate::scripts::shipped(name, version).is_some() {
@@ -234,6 +262,10 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("verify", 1),
     ("sync", 1),
     ("publish", 1),
+    ("ready-pr", 1),
+    ("reopen-pr", 1),
+    ("pr-state", 1),
+    ("watch-pr", 1),
 ];
 
 pub fn runnable(name: &str, version: u32) -> bool {

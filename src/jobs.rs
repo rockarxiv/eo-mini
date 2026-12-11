@@ -176,6 +176,7 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
                 exit_status: status,
                 // Before it reaches the event log or an entry (plan §4).
                 output: Some(Output {
+                    state: crate::scan::redact_json(&out.state, &secret_values),
                     result: out.result,
                     comment: out.comment.map(|c| crate::scan::redact(&c, &secret_values)),
                     entry: crate::scan::redact_json(&out.entry, &secret_values),
