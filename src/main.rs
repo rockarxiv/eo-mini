@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand};
 
 use eom::commands::{self, exit};
 use eom::contract::{self, CONTRACT_ENV};
-use eom::{actions, doctor, init, validate};
+use eom::engine::Engine;
+use eom::{actions, doctor, gc, ids, init, jobs, mcp, validate};
 
 #[derive(Parser)]
 #[command(
@@ -98,6 +99,59 @@ enum Command {
     Doctor {
         #[arg(long)]
         json: bool,
+    },
+    /// Serve the MCP tools on stdin and stdout (the plugin starts this).
+    Mcp,
+    /// Answer a decision that's waiting for you.
+    Decide {
+        /// The decision's id, as `eom status` shows it.
+        id: String,
+        /// One of the decision's results.
+        result: String,
+        /// Words to go with it, for the worker that picks the item up.
+        #[arg(long)]
+        answer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Work with EO Mini's jobs.
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+    /// Prune archives older than 30 days and other leftovers.
+    Gc {
+        /// Say what would be pruned, and prune nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one shipped script, reading its input on stdin (jobs use this).
+    #[command(hide = true)]
+    ScriptRun {
+        /// The script and its version, like worktree@1.
+        script: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCommand {
+    /// Wait for a job to end and say how it ended. Gives up after 50 seconds; call it again then.
+    Wait {
+        /// The job's id.
+        id: String,
+        #[arg(long, hide = true, default_value_t = jobs::WAIT_DEFAULT.as_secs())]
+        timeout_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a queued job to its end (EO Mini starts these itself).
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        store: PathBuf,
+        id: String,
     },
 }
 
@@ -279,7 +333,155 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+
+        Command::Mcp => match current_exe().and_then(|bin| mcp::serve(cwd, bin)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
+
+        Command::Decide {
+            id,
+            result,
+            answer,
+            json,
+        } => {
+            let engine = match current_exe()
+                .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
+            {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            match engine.decide(&id, &result, answer.as_deref(), "cli") {
+                Ok(d) => {
+                    if json {
+                        print_json(&d);
+                    } else {
+                        let step = d.step.as_deref().unwrap_or("-");
+                        println!(
+                            "Recorded {} for {}. It's now on {step}, waiting on {}.",
+                            d.result, d.item, d.waiting_on
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    ExitCode::from(exit::PROBLEMS as u8)
+                }
+            }
+        }
+
+        Command::Job {
+            command:
+                JobCommand::Wait {
+                    id,
+                    timeout_secs,
+                    json,
+                },
+        } => {
+            let data_dir = match commands::require_project(&cwd).and_then(|p| p.store_path()) {
+                Ok(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
+                Err(e) => return fail(e),
+            };
+            match jobs::wait(&data_dir, &id, std::time::Duration::from_secs(timeout_secs)) {
+                Ok(w) => {
+                    if json {
+                        let mut v = serde_json::to_value(&w).expect("serializing");
+                        v["message"] = serde_json::Value::String(w.message());
+                        print_json(&v);
+                    } else {
+                        println!("{}", w.message());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Job {
+            command: JobCommand::Run { store, id },
+        } => {
+            let bin = match current_exe() {
+                Ok(b) => b,
+                Err(e) => return fail(e),
+            };
+            let res = jobs::run(&store, &id, &bin);
+            if let Err(e) = &res {
+                eprintln!("eom: {e:#}");
+            }
+            // Record the result and start whatever is due next.
+            if let Ok(project) = commands::require_project(&cwd)
+                && let Ok(engine) = Engine::open(project, bin)
+                && let Err(e) = engine.tick()
+            {
+                eprintln!("eom: after job {id}: {e:#}");
+            }
+            match res {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(exit::UNUSABLE as u8),
+            }
+        }
+
+        Command::Gc { dry_run, json } => {
+            let project = match commands::require_project(&cwd) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let top = project
+                .repo
+                .main_toplevel
+                .clone()
+                .unwrap_or(project.repo.toplevel.clone());
+            let data_dir = project
+                .store_path()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            match gc::run(
+                &project.repo.common_dir,
+                &top,
+                data_dir.as_deref(),
+                ids::now_ms() / 1000,
+                dry_run,
+            ) {
+                Ok(r) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        let verb = if dry_run { "Would prune" } else { "Pruned" };
+                        for p in &r.pruned {
+                            println!("{verb} {p}");
+                        }
+                        println!(
+                            "{verb} {} archive(s) older than {} days; kept {}.",
+                            r.pruned.len(),
+                            gc::ARCHIVE_DAYS,
+                            r.kept
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::ScriptRun { script } => {
+            let mut input = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+                return fail(e.into());
+            }
+            match jobs::script_run(&script, &input) {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string(&out).expect("serializing"));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
     }
+}
+
+fn current_exe() -> anyhow::Result<PathBuf> {
+    Ok(std::env::current_exe()?)
 }
 
 /// The project's own actions that read cleanly, by file name.

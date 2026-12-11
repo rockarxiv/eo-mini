@@ -1,19 +1,28 @@
 //! EO Mini (working name): the control for a pipeline that an agent session drives.
 //!
 //! Slice 1 holds the foundations: the project store, `eom init`, the pipeline
-//! validator, and the read-only `status` and `log` commands. See docs/slices.md.
+//! validator, and the read-only `status` and `log` commands. Slice 2 adds items,
+//! the job runner, the worktree and cleanup scripts and `eom mcp`. See
+//! docs/slices.md.
 
 pub mod actions;
 pub mod commands;
 pub mod contract;
 pub mod doctor;
+pub mod engine;
+pub mod gc;
 pub mod git;
 pub mod ids;
 pub mod init;
+pub mod jobs;
+pub mod mcp;
 pub mod paths;
 pub mod pipeline;
+pub mod proc;
 pub mod project;
 pub mod scripts;
+pub mod shipped;
+pub mod snapshot;
 pub mod store;
 pub mod templates;
 pub mod validate;

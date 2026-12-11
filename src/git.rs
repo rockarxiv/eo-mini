@@ -174,3 +174,88 @@ impl Repo {
         self.common_dir.join("info").join("exclude")
     }
 }
+
+/// Git as EO Mini's own jobs run it (plan §4): the repository named
+/// explicitly with `--git-dir` and `--work-tree`, never through a worktree's
+/// `.git` pointer file, with hooks and the file-system monitor off.
+#[derive(Debug, Clone)]
+pub struct Safe {
+    git_dir: PathBuf,
+    work_tree: Option<PathBuf>,
+    envs: Vec<(String, String)>,
+}
+
+impl Safe {
+    /// The repository itself, by its common directory.
+    pub fn repo(common_dir: &Path) -> Safe {
+        Safe {
+            git_dir: common_dir.to_path_buf(),
+            work_tree: None,
+            envs: Vec::new(),
+        }
+    }
+
+    /// A linked worktree: its admin folder under `<common>/worktrees/` and its files.
+    pub fn worktree(admin_dir: &Path, work_tree: &Path) -> Safe {
+        Safe {
+            git_dir: admin_dir.to_path_buf(),
+            work_tree: Some(work_tree.to_path_buf()),
+            envs: Vec::new(),
+        }
+    }
+
+    /// The same, with an extra environment variable on every command.
+    pub fn with_env(mut self, key: &str, value: impl Into<String>) -> Safe {
+        self.envs.push((key.to_string(), value.into()));
+        self
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let dir = self
+            .work_tree
+            .clone()
+            .unwrap_or_else(|| self.git_dir.clone());
+        let mut c = command(&dir);
+        c.arg("--git-dir").arg(&self.git_dir);
+        if let Some(w) = &self.work_tree {
+            c.arg("--work-tree").arg(w);
+        }
+        c.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "advice.detachedHead=false",
+        ]);
+        c.args(args);
+        for (k, v) in &self.envs {
+            c.env(k, v);
+        }
+        c
+    }
+
+    /// Runs git and returns its trimmed stdout; fails on a non-zero exit.
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        let out = self
+            .command(args)
+            .output()
+            .with_context(|| "can't run git; is it installed?".to_string())?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
+    /// Runs git; `None` when it exits non-zero.
+    pub fn try_run(&self, args: &[&str]) -> Option<String> {
+        let out = self.command(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+}

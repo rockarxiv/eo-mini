@@ -1,0 +1,220 @@
+//! The rules an item runs on (plan §4, §7).
+//!
+//! When an item is created, EO Mini copies its rules (`project.yaml`, the
+//! pipelines, the actions, and the manifests of the shipped scripts it uses)
+//! from the committed `eom/` at the base branch commit its worktree starts
+//! from. Before `eom/` is first committed, it takes them from the working tree
+//! and says so. The item keeps that copy however `eom/` changes afterwards.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::actions::Action;
+use crate::git::Repo;
+use crate::ids;
+use crate::pipeline::Pipeline;
+use crate::project::ProjectConfig;
+use crate::scripts::{self, ScriptRef};
+
+/// Where a snapshot's files came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The committed `eom/` at the base commit.
+    Commit,
+    /// The working tree, because `eom/` wasn't committed at the base commit yet.
+    WorkingTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rules {
+    pub source: Source,
+    pub base_commit: Option<String>,
+    pub project_yaml: String,
+    /// File stem → text.
+    pub pipelines: BTreeMap<String, String>,
+    pub actions: BTreeMap<String, String>,
+    /// `name@version` → SHA-256 of the manifest built into this binary.
+    #[serde(default)]
+    pub scripts: BTreeMap<String, String>,
+}
+
+impl Rules {
+    pub fn config(&self) -> Result<ProjectConfig> {
+        ProjectConfig::parse(&self.project_yaml).context("the item's project.yaml can't be read")
+    }
+
+    pub fn pipeline(&self, name: &str) -> Result<Pipeline> {
+        let src = self
+            .pipelines
+            .get(name)
+            .ok_or_else(|| anyhow!("there's no pipeline `{name}` in eom/pipelines/"))?;
+        Pipeline::parse(src).with_context(|| format!("eom/pipelines/{name}.yaml can't be read"))
+    }
+
+    /// The shipped actions, overridden by the project's.
+    pub fn actions(&self) -> BTreeMap<String, Action> {
+        let mut out = crate::actions::builtin();
+        for (name, src) in &self.actions {
+            if let Ok(a) = Action::parse(src) {
+                out.insert(name.clone(), a);
+            }
+        }
+        out
+    }
+
+    /// Records the manifests of the shipped scripts `pipeline` uses.
+    pub fn record_scripts(&mut self, pipeline: &Pipeline) {
+        let mut runs: Vec<(String, u32)> = Vec::new();
+        for s in &pipeline.steps {
+            if let Some(r) = &s.run
+                && let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(r)
+            {
+                runs.push((name, version));
+            }
+            if s.cleanup.as_ref().is_some_and(|c| !c.is_empty()) {
+                runs.push(("cleanup".into(), 1));
+            }
+        }
+        for (name, version) in runs {
+            if let Some(m) = scripts::shipped(&name, version) {
+                let json = serde_json::to_string(m).unwrap_or_default();
+                self.scripts
+                    .insert(format!("{name}@{version}"), hex(&Sha256::digest(json)));
+            }
+        }
+    }
+
+    fn content(&self) -> String {
+        serde_json::to_string(self).expect("serializing a snapshot")
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads the rules from `eom/` at `commit`, or from the working tree when
+/// `eom/project.yaml` isn't in that commit.
+pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> {
+    let top = repo.main_toplevel.clone().unwrap_or(repo.toplevel.clone());
+    let rel = eom_dir
+        .strip_prefix(&top)
+        .or_else(|_| eom_dir.strip_prefix(&repo.toplevel))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| crate::project::EOM_DIR.to_string());
+
+    if let Some(c) = commit
+        && let Some(project_yaml) =
+            crate::git::try_run(&top, &["show", &format!("{c}:{rel}/project.yaml")])
+    {
+        let mut rules = Rules {
+            source: Source::Commit,
+            base_commit: Some(c.to_string()),
+            project_yaml,
+            pipelines: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+        };
+        for (sub, map) in [
+            ("pipelines", &mut rules.pipelines),
+            ("actions", &mut rules.actions),
+        ] {
+            let listing = crate::git::try_run(
+                &top,
+                &["ls-tree", "--name-only", &format!("{c}:{rel}/{sub}")],
+            )
+            .unwrap_or_default();
+            for name in listing.lines() {
+                let Some(stem) = name
+                    .strip_suffix(".yaml")
+                    .or_else(|| name.strip_suffix(".yml"))
+                else {
+                    continue;
+                };
+                let text = crate::git::run(&top, &["show", &format!("{c}:{rel}/{sub}/{name}")])?;
+                map.insert(stem.to_string(), text);
+            }
+        }
+        return Ok(rules);
+    }
+
+    let project_yaml = fs::read_to_string(eom_dir.join("project.yaml"))
+        .with_context(|| format!("can't read {}", eom_dir.join("project.yaml").display()))?;
+    let mut rules = Rules {
+        source: Source::WorkingTree,
+        base_commit: commit.map(str::to_string),
+        project_yaml,
+        pipelines: BTreeMap::new(),
+        actions: BTreeMap::new(),
+        scripts: BTreeMap::new(),
+    };
+    for (sub, map) in [
+        ("pipelines", &mut rules.pipelines),
+        ("actions", &mut rules.actions),
+    ] {
+        let Ok(rd) = fs::read_dir(eom_dir.join(sub)) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if !matches!(p.extension().and_then(|x| x.to_str()), Some("yaml" | "yml")) {
+                continue;
+            }
+            let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            map.insert(stem, fs::read_to_string(&p)?);
+        }
+    }
+    Ok(rules)
+}
+
+/// Stores a snapshot, once per distinct content, and returns its id.
+pub fn save(conn: &Connection, rules: &Rules) -> Result<i64> {
+    let content = rules.content();
+    let hash = hex(&Sha256::digest(content.as_bytes()));
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM snapshots WHERE content_hash = ?1",
+            [&hash],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO snapshots (base_commit, from_working_tree, content, content_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rules.base_commit,
+            (rules.source == Source::WorkingTree) as i64,
+            content,
+            hash,
+            ids::now_ms()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Loads a snapshot by id.
+pub fn load(conn: &Connection, id: i64) -> Result<Rules> {
+    let content: String = conn
+        .query_row("SELECT content FROM snapshots WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| anyhow!("snapshot {id} is missing from the store"))?;
+    let rules: Rules = serde_json::from_str(&content).context("a stored snapshot can't be read")?;
+    if rules.project_yaml.is_empty() {
+        bail!("snapshot {id} has no project.yaml");
+    }
+    Ok(rules)
+}

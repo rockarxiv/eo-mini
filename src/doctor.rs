@@ -142,10 +142,13 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "Run `eom init` again to create it.",
         )),
         Ok(path) => match Store::open_read_only(&path).and_then(|s| s.compat()) {
-            Ok(Compat::Current) => checks.push(ok(format!(
-                "Store at schema {SCHEMA_VERSION} ({})",
-                path.display()
-            ))),
+            Ok(Compat::Current) => {
+                checks.push(ok(format!(
+                    "Store at schema {SCHEMA_VERSION} ({})",
+                    path.display()
+                )));
+                job_checks(&path, checks);
+            }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(
                 format!("the store is at schema {from}; this eom needs {SCHEMA_VERSION}"),
                 "Run `eom migrate`.",
@@ -165,6 +168,33 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 "Check the data folder.",
             )),
         },
+    }
+
+    if !p.eom_dir.join("pipelines").join("try.yaml").is_file() {
+        checks.push(warn(
+            "eom/pipelines/try.yaml is missing, so there's no pipeline items can run on yet",
+            "Run `eom init` again to add it, then commit eom/.",
+        ));
+    }
+
+    let top = p
+        .repo
+        .main_toplevel
+        .clone()
+        .unwrap_or(p.repo.toplevel.clone());
+    let cutoff = crate::ids::now_ms() / 1000 - crate::gc::ARCHIVE_DAYS * 24 * 3600;
+    let old = crate::engine::archives(&p.repo.common_dir, &top)
+        .into_iter()
+        .filter(|(_, t)| *t < cutoff)
+        .count();
+    if old > 0 {
+        checks.push(warn(
+            format!(
+                "{old} archive(s) under refs/eom/archive/ are older than {} days",
+                crate::gc::ARCHIVE_DAYS
+            ),
+            "Run `eom gc` to prune them.",
+        ));
     }
 
     if init::exclude_present(&p.repo) {
@@ -191,6 +221,75 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "eom/ has uncommitted changes; new items use the committed rules",
             "Commit eom/ when the changes are ready.",
         ));
+    }
+}
+
+/// Jobs whose process is gone, worktrees left behind by ended items, and
+/// whether this process could start jobs at all.
+fn job_checks(store_path: &Path, checks: &mut Vec<Check>) {
+    let Some(data_dir) = store_path.parent() else {
+        return;
+    };
+    match crate::jobs::probe_writable(&crate::jobs::dir(data_dir)) {
+        Ok(()) => checks.push(ok("EO Mini can start jobs from here")),
+        Err(e) => checks.push(warn(
+            format!("{e:#}"),
+            "Nothing to fix if this is an agent's sandbox: `eom mcp` starts the jobs.",
+        )),
+    }
+    let Ok(store) = Store::open_read_only(store_path) else {
+        return;
+    };
+    let conn = store.conn();
+    let gone: Vec<String> = conn
+        .prepare("SELECT id, pid, pid_start_time FROM jobs WHERE state = 'running'")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map(|rows| {
+                rows.filter_map(|r| r.ok())
+                    .filter(|(_, pid, start)| {
+                        pid.is_some_and(|pid| !crate::proc::alive(pid as u32, *start))
+                    })
+                    .map(|(id, _, _)| id)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if !gone.is_empty() {
+        checks.push(warn(
+            format!(
+                "{} running job(s) have no process left: {}",
+                gone.len(),
+                gone.join(", ")
+            ),
+            "EO Mini retries or fails them on its next check; open the agent session, or run `eom decide` on a waiting decision, to run that check.",
+        ));
+    }
+    let left: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT key, worktree_path FROM items i WHERE state = 'done' AND worktree_path IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.item_id = i.id AND j.kind = 'cleanup' AND j.state IN ('queued', 'running'))",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    for (key, path) in left {
+        if Path::new(&path).exists() {
+            checks.push(warn(
+                format!("{key} ended but its worktree is still at {path}"),
+                format!(
+                    "Its cleanup didn't finish; `eom log {key}` says why. Once you've kept what you need, run `git worktree remove --force {path}`."
+                ),
+            ));
+        }
     }
 }
 

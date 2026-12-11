@@ -52,6 +52,7 @@ jobs:
           "$eom" status
           "$eom" log
           "$eom" doctor
+          "$eom" gc --dry-run
 
   build:
     name: build (${{ matrix.target }})

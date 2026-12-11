@@ -34,6 +34,8 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 ### Slice 2. Items, jobs and worktrees
 
+**Built.** `eom decide` came forward from slice 3 so the temporary pipeline's person step can be answered.
+
 **Try it.** Add `eom mcp` to Claude Code as a plain MCP server (no plugin yet). Ask Claude to create an item: a worktree appears under `.eom/worktrees/`, and `eom status` shows it. Cancel it, see the archive ref in `eom log`, and bring the work back with the restore recipe.
 
 **Includes.**
