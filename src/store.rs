@@ -1,0 +1,578 @@
+//! The per-project SQLite store (plan §3, §7).
+//!
+//! It holds the whole phase 1 data model from the first version, because these
+//! are hard to add later (plan §16): items, orders and their lease generations,
+//! item ownership (drivers with process id and start time), entries, the
+//! `$return` record, both loop counters, jobs (including jobs that start
+//! themselves forward), the append-only event log, and the outbox, which
+//! nothing drains until phase 2.
+//!
+//! Migrations only add. `eom migrate` and `eom install` run them, never
+//! `eom mcp`, which has to start quickly.
+
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::contract::CONTRACT;
+use crate::ids;
+use crate::paths;
+
+struct Migration {
+    /// The contract a binary needs to understand the store once this has run.
+    contract: u32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    contract: 1,
+    sql: SCHEMA_V1,
+}];
+
+/// The schema version this binary writes.
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
+-- A driver is the host session process an `eom mcp` runs under (plan §7).
+CREATE TABLE drivers (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL CHECK (kind IN ('interactive', 'watcher')),
+    host            TEXT,
+    pid             INTEGER,
+    pid_start_time  INTEGER,
+    conversation_id TEXT,
+    created_at      INTEGER NOT NULL,
+    last_seen_at    INTEGER NOT NULL,
+    ended_at        INTEGER
+) STRICT;
+
+-- The rules an item runs on: pipeline, actions, project.yaml and script manifests.
+CREATE TABLE snapshots (
+    id                INTEGER PRIMARY KEY,
+    base_commit       TEXT,
+    from_working_tree INTEGER NOT NULL DEFAULT 0,
+    content           TEXT NOT NULL,
+    content_hash      TEXT NOT NULL UNIQUE,
+    created_at        INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE items (
+    id                   INTEGER PRIMARY KEY,
+    key                  TEXT NOT NULL UNIQUE,
+    title                TEXT NOT NULL,
+    body                 TEXT NOT NULL DEFAULT '',
+    fields               TEXT NOT NULL DEFAULT '{}',
+    pipeline             TEXT NOT NULL,
+    snapshot_id          INTEGER REFERENCES snapshots(id),
+    state                TEXT NOT NULL CHECK (state IN ('blocked', 'open', 'done')),
+    step                 TEXT,
+    outcome              TEXT CHECK (outcome IN ('success', 'abandoned')),
+    owner_driver_id      TEXT REFERENCES drivers(id),
+    parked               INTEGER NOT NULL DEFAULT 0,
+    allow_rule_edits     INTEGER NOT NULL DEFAULT 0,
+    request_id           TEXT UNIQUE,
+    -- the `$return` record: the step that sent the item to its current step
+    return_step          TEXT,
+    -- the loop counters: re-entries of the current step, backward moves since the last person decision
+    step_attempts        INTEGER NOT NULL DEFAULT 0,
+    cycles               INTEGER NOT NULL DEFAULT 0,
+    branch               TEXT,
+    worktree_path        TEXT,
+    verify_path          TEXT,
+    base_commit          TEXT,
+    last_verified_commit TEXT,
+    last_reviewed_commit TEXT,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    ended_at             INTEGER
+) STRICT;
+
+CREATE TABLE item_blockers (
+    item_id    INTEGER NOT NULL REFERENCES items(id),
+    blocker_id INTEGER NOT NULL REFERENCES items(id),
+    PRIMARY KEY (item_id, blocker_id)
+) STRICT;
+
+-- Why an item is on a step: the result that sent it and what came with it.
+CREATE TABLE entries (
+    id         INTEGER PRIMARY KEY,
+    item_id    INTEGER NOT NULL REFERENCES items(id),
+    step       TEXT NOT NULL,
+    from_step  TEXT,
+    result     TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    payload    TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX entries_item ON entries(item_id, id);
+
+-- An order is one entry of an item into a step. A token is `<token_id>.<generation>`.
+CREATE TABLE orders (
+    id                    INTEGER PRIMARY KEY,
+    token_id              TEXT NOT NULL UNIQUE,
+    item_id               INTEGER NOT NULL REFERENCES items(id),
+    step                  TEXT NOT NULL,
+    entry_id              INTEGER REFERENCES entries(id),
+    state                 TEXT NOT NULL CHECK (state IN ('open', 'leased', 'release_pending', 'submitted', 'asked', 'released', 'fenced')),
+    generation            INTEGER NOT NULL DEFAULT 0,
+    answer                TEXT,
+    answer_generation     INTEGER,
+    result                TEXT,
+    release_requested_at  INTEGER,
+    release_reason        TEXT,
+    -- silence is measured from the worker's own calls, kept apart from lease renewals
+    last_worker_call_at   INTEGER,
+    created_at            INTEGER NOT NULL,
+    ended_at              INTEGER
+) STRICT;
+CREATE INDEX orders_item ON orders(item_id, state);
+
+-- One row per lease generation of an order.
+CREATE TABLE leases (
+    order_id         INTEGER NOT NULL REFERENCES orders(id),
+    generation       INTEGER NOT NULL,
+    driver_id        TEXT NOT NULL REFERENCES drivers(id),
+    started_at       INTEGER NOT NULL,
+    renewed_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL,
+    ended_at         INTEGER,
+    end_reason       TEXT,
+    counts_as_attempt INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (order_id, generation)
+) STRICT;
+
+CREATE TABLE decisions (
+    id                   TEXT PRIMARY KEY,
+    item_id              INTEGER NOT NULL REFERENCES items(id),
+    step                 TEXT NOT NULL,
+    order_id             INTEGER REFERENCES orders(id),
+    question             TEXT NOT NULL,
+    worker_question      TEXT,
+    results              TEXT NOT NULL,
+    state                TEXT NOT NULL CHECK (state IN ('pending', 'relayed', 'decided', 'stale')),
+    relayed_at           INTEGER,
+    relayed_to_driver_id TEXT REFERENCES drivers(id),
+    result               TEXT,
+    answer               TEXT,
+    quote                TEXT,
+    channel              TEXT CHECK (channel IN ('mcp', 'cli')),
+    decided_by_driver_id TEXT REFERENCES drivers(id),
+    created_at           INTEGER NOT NULL,
+    decided_at           INTEGER
+) STRICT;
+CREATE INDEX decisions_state ON decisions(state);
+
+-- A job is a detached process. Queued jobs start themselves forward: any
+-- long-lived eom process starts them once `not_before` has passed.
+CREATE TABLE jobs (
+    id              TEXT PRIMARY KEY,
+    item_id         INTEGER REFERENCES items(id),
+    order_id        INTEGER REFERENCES orders(id),
+    kind            TEXT NOT NULL,
+    spec            TEXT NOT NULL DEFAULT '{}',
+    state           TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'dead', 'cancelled')),
+    not_before      INTEGER,
+    safe_to_repeat  INTEGER NOT NULL DEFAULT 0,
+    attempt         INTEGER NOT NULL DEFAULT 0,
+    time_limit_secs INTEGER,
+    pid             INTEGER,
+    pid_start_time  INTEGER,
+    result_path     TEXT,
+    exit_status     INTEGER,
+    result          TEXT,
+    created_at      INTEGER NOT NULL,
+    started_at      INTEGER,
+    ended_at        INTEGER
+) STRICT;
+CREATE INDEX jobs_state ON jobs(state, not_before);
+
+-- Two eom processes never run the same job or route the same item at once.
+CREATE TABLE claims (
+    name       TEXT PRIMARY KEY,
+    holder     TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+
+-- The append-only event log.
+CREATE TABLE events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER REFERENCES items(id),
+    at      INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    data    TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+CREATE INDEX events_item ON events(item_id, id);
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'the event log is append-only'); END;
+
+-- Outside effects (PR comments, pushes), at least once and deduplicated by marker.
+-- Nothing drains it until phase 2.
+CREATE TABLE outbox (
+    id           INTEGER PRIMARY KEY,
+    item_id      INTEGER REFERENCES items(id),
+    kind         TEXT NOT NULL,
+    payload      TEXT NOT NULL,
+    marker_nonce TEXT NOT NULL UNIQUE,
+    state        TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'skipped', 'failed')),
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    sent_at      INTEGER
+) STRICT;
+"#;
+
+/// How a store compares with this binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Compat {
+    Current,
+    /// Older than this binary: `eom migrate` brings it up to date.
+    NeedsMigration {
+        from: u32,
+    },
+    /// Written by a newer eom that still speaks this binary's contract.
+    NewerCompatible {
+        version: u32,
+    },
+    /// Written by a newer eom with a newer contract: this binary must stop.
+    NewerIncompatible {
+        version: u32,
+        contract: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migrated {
+    pub from: u32,
+    pub to: u32,
+}
+
+pub struct Store {
+    conn: Connection,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemSummary {
+    pub key: String,
+    pub title: String,
+    pub state: String,
+    pub step: Option<String>,
+    pub waiting_on: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingDecision {
+    pub id: String,
+    pub item: String,
+    pub step: String,
+    pub question: String,
+    pub results: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Event {
+    pub id: i64,
+    pub at: i64,
+    pub item: Option<String>,
+    pub kind: String,
+    pub data: serde_json::Value,
+}
+
+impl Store {
+    /// Creates a new store (`0600`, in a `0700` folder) and runs every migration.
+    pub fn create(path: &Path) -> Result<Store> {
+        if let Some(dir) = path.parent() {
+            paths::ensure_private_dir(dir)?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("can't create the store at {}", path.display()))?;
+        let mut store = Store::open(path)?;
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Opens an existing store for reading and writing. Runs no migrations.
+    pub fn open(path: &Path) -> Result<Store> {
+        if !path.exists() {
+            bail!("there's no store at {}", path.display());
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("can't open the store at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Store {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Opens an existing store only to read, as `eom status` and `eom log` do:
+    /// they may run inside a host's command sandbox.
+    pub fn open_read_only(path: &Path) -> Result<Store> {
+        if !path.exists() {
+            bail!("there's no store at {}", path.display());
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("can't open the store at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Store {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        if self.schema_version()? == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// How this store compares with this binary.
+    pub fn compat(&self) -> Result<Compat> {
+        let version = self.schema_version()?;
+        if version == SCHEMA_VERSION {
+            return Ok(Compat::Current);
+        }
+        if version < SCHEMA_VERSION {
+            return Ok(Compat::NeedsMigration { from: version });
+        }
+        let contract: u32 = self
+            .meta("contract")?
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(u32::MAX);
+        if contract == CONTRACT {
+            Ok(Compat::NewerCompatible { version })
+        } else {
+            Ok(Compat::NewerIncompatible { version, contract })
+        }
+    }
+
+    /// Fails unless this binary can use the store as it is.
+    pub fn ensure_usable(&self) -> Result<()> {
+        match self.compat()? {
+            Compat::Current | Compat::NewerCompatible { .. } => Ok(()),
+            Compat::NeedsMigration { from } => bail!(
+                "the store is at schema {from} and this eom needs {SCHEMA_VERSION}; run `eom migrate`"
+            ),
+            Compat::NewerIncompatible { version, contract } => bail!(
+                "the store was written by a newer eom (schema {version}, contract {contract}); this eom speaks contract {CONTRACT}. Update eom, then restart the agent session"
+            ),
+        }
+    }
+
+    /// Runs the migrations this store hasn't had, each in its own transaction.
+    pub fn migrate(&mut self) -> Result<Migrated> {
+        let from = self.schema_version()?;
+        if from > SCHEMA_VERSION {
+            bail!(
+                "the store is at schema {from}, newer than this eom knows ({SCHEMA_VERSION}); update eom"
+            );
+        }
+        for (i, m) in MIGRATIONS.iter().enumerate().skip(from as usize) {
+            let version = i as u32 + 1;
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(m.sql)
+                .with_context(|| format!("migration to schema {version} failed"))?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('contract', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [m.contract.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('migrated_at', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [ids::now_ms().to_string()],
+            )?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+        }
+        Ok(Migrated {
+            from,
+            to: SCHEMA_VERSION.max(from),
+        })
+    }
+
+    /// The names of the store's tables.
+    pub fn tables(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Appends one event to the log.
+    pub fn append_event(
+        &self,
+        item_id: Option<i64>,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO events (item_id, at, kind, data) VALUES (?1, ?2, ?3, ?4)",
+            params![item_id, ids::now_ms(), kind, data.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Open and blocked items, oldest first, with what each is waiting on.
+    pub fn open_items(&self) -> Result<Vec<ItemSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, i.key, i.title, i.state, i.step,
+                    (SELECT d.id FROM decisions d WHERE d.item_id = i.id AND d.state IN ('pending', 'relayed') ORDER BY d.created_at LIMIT 1),
+                    (SELECT j.kind FROM jobs j WHERE j.item_id = i.id AND j.state IN ('queued', 'running') ORDER BY j.created_at LIMIT 1),
+                    (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done')
+             FROM items i
+             WHERE i.state IN ('open', 'blocked')
+             ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let state: String = r.get(3)?;
+            let decision: Option<String> = r.get(5)?;
+            let job: Option<String> = r.get(6)?;
+            let order: Option<String> = r.get(7)?;
+            let blockers: i64 = r.get(8)?;
+            let waiting_on = if state == "blocked" {
+                format!("{blockers} other item(s) to finish")
+            } else if let Some(d) = decision {
+                format!("you (decision {d})")
+            } else if let Some(j) = job {
+                format!("EO Mini ({j})")
+            } else {
+                match order.as_deref() {
+                    Some("leased") => "a worker".to_string(),
+                    Some("release_pending") => "a worker to go quiet".to_string(),
+                    Some("open") => "the agent session to pick it up".to_string(),
+                    _ => "nothing yet".to_string(),
+                }
+            };
+            Ok(ItemSummary {
+                key: r.get(1)?,
+                title: r.get(2)?,
+                state,
+                step: r.get(4)?,
+                waiting_on,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Decisions the person hasn't made yet.
+    pub fn pending_decisions(&self) -> Result<Vec<PendingDecision>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id, i.key, d.step, d.question, d.results
+             FROM decisions d JOIN items i ON i.id = d.item_id
+             WHERE d.state IN ('pending', 'relayed')
+             ORDER BY d.created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let results: String = r.get(4)?;
+            Ok(PendingDecision {
+                id: r.get(0)?,
+                item: r.get(1)?,
+                step: r.get(2)?,
+                question: r.get(3)?,
+                results: serde_json::from_str(&results).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether an item with this key exists.
+    pub fn item_exists(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM items WHERE key = ?1", [key], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// The event log, oldest first, for one item or the whole project.
+    pub fn events(&self, item_key: Option<&str>) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.at, i.key, e.kind, e.data
+             FROM events e LEFT JOIN items i ON i.id = e.item_id
+             WHERE ?1 IS NULL OR i.key = ?1
+             ORDER BY e.id",
+        )?;
+        let rows = stmt.query_map([item_key], |r| {
+            let data: String = r.get(4)?;
+            Ok(Event {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                item: r.get(2)?,
+                kind: r.get(3)?,
+                data: serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data)),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Direct access for tests and later slices.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// Every store under the data folder.
+pub fn all_store_paths() -> Result<Vec<PathBuf>> {
+    let dir = paths::projects_dir()?;
+    let mut out: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().join("store.db"))
+            .filter(|p| p.is_file())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("can't read {}", dir.display())),
+    };
+    out.sort();
+    Ok(out)
+}

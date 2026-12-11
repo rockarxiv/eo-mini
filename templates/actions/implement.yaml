@@ -1,0 +1,45 @@
+# The implementer's action: the brief it is given and the answer it must send.
+# EO Mini ships this default. Edit it to change the brief or the answer for this project.
+name: implement
+description: Make the change the item asks for, in the item's worktree.
+results: [done, no_change]
+handles: [first_run, handoff, answer, rework, retry, verify_failed, changes_requested, conflict]
+brief: |
+  You are implementing {{item.key}}: {{item.title}}
+
+  {{item.body}}
+
+  Work only in {{workdir}}, using absolute paths. Don't commit and don't touch the worktree's .git file:
+  EO Mini commits your work when you submit, then runs the project's checks on that commit.
+
+  Why you're here:
+  {{entry}}
+
+  {{leftovers}}
+
+  When the change is made, submit with result "done" and a commit message.
+  If nothing needed changing, submit "no_change" with the reason.
+  If the person has to decide something, call ask instead of guessing.
+schema:
+  type: object
+  additionalProperties: false
+  required: [result]
+  properties:
+    result:
+      enum: [done, no_change]
+    commit_message:
+      type: string
+      minLength: 1
+      description: The commit message EO Mini uses for your change.
+    reason:
+      type: string
+      minLength: 1
+      description: Why nothing needed changing.
+    notes:
+      type: string
+      description: Anything the reviewer should know.
+  allOf:
+    - if: { properties: { result: { const: done } } }
+      then: { required: [commit_message] }
+    - if: { properties: { result: { const: no_change } } }
+      then: { required: [reason] }

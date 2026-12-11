@@ -1,0 +1,41 @@
+# The phase 1 pipeline: worktree, implement, review, done, on a local branch.
+# Steps run in the order listed. A route to an earlier step is a backward move;
+# `eom validate` explains the rules (docs/pipelines.md).
+name: Minimal
+max_cycles: 6
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: implement, failed: needs-attention }
+
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    verify: [commit, staged-files, no-rule-edits, agent-config-edits, tests]   # EO Mini commits, then checks that commit
+    max_attempts: 3
+    routes: { done: review, no_change: review, verify_failed: implement, failed: needs-attention,
+              needs_input: needs-attention, attempts_exhausted: needs-attention }
+
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    routes: { approved: done, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+
+  - id: needs-attention
+    kind: person
+    results: [retry, rework, abandon]
+    routes: { retry: $return, rework: implement, abandon: abandoned }
+
+  - id: done
+    kind: done
+    outcome: success
+    cleanup: [worktree]                  # the local branch stays at the last reviewed, verified commit; that's the result
+
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+    cleanup: [worktree, branch]

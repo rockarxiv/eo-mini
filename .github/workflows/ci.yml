@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+# A new push to the same branch cancels the run it replaces, to save runner minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Shipped pipelines and actions validate
+        run: cargo run --locked --quiet -- validate --builtin
+      - name: Smoke test in a fresh repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          eom="$PWD/target/debug/eom"
+          tmp="$(mktemp -d)"
+          export EOM_DATA_DIR="$tmp/data" EOM_CONFIG_DIR="$tmp/config"
+          mkdir "$tmp/repo" && cd "$tmp/repo"
+          git init -q -b main
+          "$eom" install
+          "$eom" init --yes --test-cmd "true"
+          "$eom" validate
+          "$eom" status
+          "$eom" log
+          "$eom" doctor
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="eom-${{ matrix.target }}"
+          mkdir "$dir"
+          cp "target/${{ matrix.target }}/release/eom" "$dir/"
+          cp LICENSE README.md "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eom-${{ matrix.target }}
+          path: |
+            eom-${{ matrix.target }}.tar.gz
+            eom-${{ matrix.target }}.tar.gz.sha256
+          retention-days: 14

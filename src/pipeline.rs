@@ -1,0 +1,240 @@
+//! The pipeline file format (plan §5).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// A route target meaning "the step that sent the item here".
+pub const RETURN: &str = "$return";
+
+/// Results the system produces, rather than an action or a script.
+pub const NEEDS_INPUT: &str = "needs_input";
+pub const FAILED: &str = "failed";
+pub const VERIFY_FAILED: &str = "verify_failed";
+pub const ATTEMPTS_EXHAUSTED: &str = "attempts_exhausted";
+pub const CYCLES_EXHAUSTED: &str = "cycles_exhausted";
+pub const TIMED_OUT: &str = "timed_out";
+/// A watch script's "nothing new"; never a result, never routed.
+pub const WAITING: &str = "waiting";
+
+pub const SYSTEM_RESULTS: &[&str] = &[
+    NEEDS_INPUT,
+    FAILED,
+    VERIFY_FAILED,
+    ATTEMPTS_EXHAUSTED,
+    CYCLES_EXHAUSTED,
+    TIMED_OUT,
+    WAITING,
+];
+
+/// Person results that retry what failed; they must route to `$return` when
+/// the person step is reached from more than one step.
+pub const RETRY_STYLE_RESULTS: &[&str] = &["retry", "allow_finding"];
+
+/// The checks a `verify:` list may name (plan §7).
+pub const VERIFY_CHECKS: &[&str] = &[
+    "commit",
+    "staged-files",
+    "secret-scan",
+    "no-rule-edits",
+    "agent-config-edits",
+    "tests",
+];
+
+/// The worker roles the shipped agent definitions cover.
+pub const ROLES: &[&str] = &["implementer", "reviewer", "planner"];
+
+/// What a `done` step's `cleanup:` may name.
+pub const CLEANUPS: &[&str] = &["worktree", "branch"];
+
+pub const OUTCOMES: &[&str] = &["success", "abandoned"];
+
+pub const DEFAULT_MAX_CYCLES: u32 = 6;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_WATCH_EVERY: &str = "10m";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pipeline {
+    pub name: String,
+    #[serde(default)]
+    pub max_cycles: Option<u32>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+impl Pipeline {
+    pub fn parse(src: &str) -> Result<Pipeline, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str(src)
+    }
+
+    pub fn max_cycles(&self) -> u32 {
+        self.max_cycles.unwrap_or(DEFAULT_MAX_CYCLES)
+    }
+
+    pub fn step(&self, id: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub id: String,
+    pub kind: String,
+    // agent
+    pub role: Option<String>,
+    pub action: Option<String>,
+    pub isolation: Option<String>,
+    // agent and script
+    pub verify: Option<Vec<String>>,
+    pub max_attempts: Option<u32>,
+    // script and watch
+    pub run: Option<String>,
+    // watch
+    pub every: Option<String>,
+    pub give_up_after: Option<String>,
+    // person
+    pub question: Option<String>,
+    pub results: Option<Vec<String>>,
+    // done
+    pub outcome: Option<String>,
+    pub cleanup: Option<Vec<String>>,
+    #[serde(default)]
+    pub routes: BTreeMap<String, String>,
+}
+
+impl Step {
+    pub fn kind(&self) -> Option<Kind> {
+        Kind::parse(&self.kind)
+    }
+
+    /// The fields this step sets, by name, for checking they suit its kind.
+    pub fn fields_set(&self) -> Vec<&'static str> {
+        let mut f = Vec::new();
+        let mut add = |set: bool, name: &'static str| {
+            if set {
+                f.push(name);
+            }
+        };
+        add(self.role.is_some(), "role");
+        add(self.action.is_some(), "action");
+        add(self.isolation.is_some(), "isolation");
+        add(self.verify.is_some(), "verify");
+        add(self.max_attempts.is_some(), "max_attempts");
+        add(self.run.is_some(), "run");
+        add(self.every.is_some(), "every");
+        add(self.give_up_after.is_some(), "give_up_after");
+        add(self.question.is_some(), "question");
+        add(self.results.is_some(), "results");
+        add(self.outcome.is_some(), "outcome");
+        add(self.cleanup.is_some(), "cleanup");
+        add(!self.routes.is_empty(), "routes");
+        f
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Agent,
+    Script,
+    Watch,
+    Person,
+    Done,
+}
+
+impl Kind {
+    pub const ALL: &'static [&'static str] = &["agent", "script", "watch", "person", "done"];
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Some(match s {
+            "agent" => Kind::Agent,
+            "script" => Kind::Script,
+            "watch" => Kind::Watch,
+            "person" => Kind::Person,
+            "done" => Kind::Done,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Agent => "agent",
+            Kind::Script => "script",
+            Kind::Watch => "watch",
+            Kind::Person => "person",
+            Kind::Done => "done",
+        }
+    }
+
+    /// The step fields this kind uses.
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Kind::Agent => &[
+                "role",
+                "action",
+                "isolation",
+                "verify",
+                "max_attempts",
+                "routes",
+            ],
+            Kind::Script => &["run", "verify", "max_attempts", "routes"],
+            Kind::Watch => &["run", "every", "give_up_after", "routes"],
+            Kind::Person => &["question", "results", "routes"],
+            Kind::Done => &["outcome", "cleanup"],
+        }
+    }
+}
+
+/// Parses durations like `30s`, `10m`, `2h`, `14d`.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = num.parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86_400,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// Whether a step id or result name has a usable shape.
+pub fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(
+            parse_duration("14d"),
+            Some(Duration::from_secs(14 * 86_400))
+        );
+        assert_eq!(parse_duration("0m"), None);
+        assert_eq!(parse_duration("10"), None);
+        assert_eq!(parse_duration("m"), None);
+        assert_eq!(parse_duration("5w"), None);
+    }
+
+    #[test]
+    fn names() {
+        assert!(valid_name("needs-attention"));
+        assert!(valid_name("needs_input"));
+        assert!(!valid_name("Needs"));
+        assert!(!valid_name("$return"));
+        assert!(!valid_name(""));
+    }
+}

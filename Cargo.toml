@@ -1,0 +1,40 @@
+[package]
+name = "eom"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "EO Mini (working name): a pipeline control that agent sessions drive over MCP"
+repository = "https://github.com/rockarxiv/eo-mini"
+publish = false
+
+# One package for now; the workspace section lets later crates join without moving anything.
+[workspace]
+
+[lib]
+name = "eom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eom"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+getrandom = "0.3"
+humantime = "2"
+jsonschema = { version = "0.65", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

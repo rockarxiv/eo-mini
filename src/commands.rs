@@ -1,0 +1,270 @@
+//! `eom install`, `eom migrate`, `eom status` and `eom log`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+
+use crate::contract::CONTRACT;
+use crate::git;
+use crate::ids;
+use crate::paths;
+use crate::project::{EOM_DIR, Found, Project};
+use crate::store::{self, Compat, Event, ItemSummary, PendingDecision, SCHEMA_VERSION, Store};
+
+/// Process exit codes.
+pub mod exit {
+    pub const OK: i32 = 0;
+    /// Something to fix: validation errors, doctor findings.
+    pub const PROBLEMS: i32 = 1;
+    /// The command can't run here: not a project, no store, bad arguments.
+    pub const UNUSABLE: i32 = 2;
+    /// The caller's contract range doesn't include this binary's contract.
+    pub const CONTRACT: i32 = 3;
+}
+
+/// The project at `dir`, or a message saying why there isn't one.
+pub fn require_project(dir: &Path) -> Result<Project> {
+    match Project::find(dir) {
+        Found::Project(p) => Ok(*p),
+        Found::NotARepo(e) => bail!("{e}. Run eom in a git repository."),
+        Found::NotSetUp(r) => bail!(
+            "{} isn't set up for EO Mini yet. Run `eom init` there.",
+            r.toplevel.display()
+        ),
+        Found::Broken(_, file, e) => bail!("can't read {}: {e}", file.display()),
+    }
+}
+
+// ---------------------------------------------------------------- install
+
+#[derive(Debug, Serialize)]
+pub struct InstallReport {
+    pub binary: PathBuf,
+    pub recorded_in: PathBuf,
+    pub migrated: Vec<MigrateLine>,
+}
+
+/// Records this binary's absolute path for the plugin's shim, then migrates every store.
+pub fn install() -> Result<InstallReport> {
+    let exe = std::env::current_exe().context("can't tell where this eom binary is")?;
+    let binary = fs::canonicalize(&exe).unwrap_or(exe);
+    let dir = paths::config_dir()?;
+    fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
+    let file = dir.join(paths::BINARY_PATH_FILE);
+    paths::write_atomic(&file, &format!("{}\n", binary.display()))
+        .with_context(|| format!("can't write {}", file.display()))?;
+    let migrated = migrate_all()?;
+    Ok(InstallReport {
+        binary,
+        recorded_in: file,
+        migrated,
+    })
+}
+
+// ---------------------------------------------------------------- migrate
+
+#[derive(Debug, Serialize)]
+pub struct MigrateLine {
+    pub store: PathBuf,
+    pub project_id: Option<String>,
+    pub from: u32,
+    pub to: u32,
+    pub status: String,
+}
+
+fn migrate_one(path: &Path) -> MigrateLine {
+    let mut line = MigrateLine {
+        store: path.to_path_buf(),
+        project_id: None,
+        from: 0,
+        to: 0,
+        status: String::new(),
+    };
+    let result = (|| -> Result<()> {
+        let mut s = Store::open(path)?;
+        line.project_id = s.meta("project_id")?;
+        line.from = s.schema_version()?;
+        match s.compat()? {
+            Compat::NewerCompatible { version } | Compat::NewerIncompatible { version, .. } => {
+                line.to = version;
+                line.status = format!(
+                    "newer than this eom (schema {version}, this eom writes {SCHEMA_VERSION}); left as it is. Update eom."
+                );
+            }
+            _ => {
+                let m = s.migrate()?;
+                line.to = m.to;
+                line.status = if m.from == m.to {
+                    "up to date".into()
+                } else {
+                    format!("migrated from schema {} to {}", m.from, m.to)
+                };
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        line.status = format!("failed: {e:#}");
+    }
+    line
+}
+
+/// Migrates every project store under the data folder.
+pub fn migrate_all() -> Result<Vec<MigrateLine>> {
+    Ok(store::all_store_paths()?
+        .iter()
+        .map(|p| migrate_one(p))
+        .collect())
+}
+
+// ---------------------------------------------------------------- status
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub contract: u32,
+    pub project_id: String,
+    pub key_prefix: String,
+    pub base_branch: String,
+    pub store: PathBuf,
+    pub schema: u32,
+    pub items: Vec<ItemSummary>,
+    pub pending_decisions: Vec<PendingDecision>,
+    /// Files under eom/ that differ from the last commit.
+    pub uncommitted_rules: Vec<String>,
+}
+
+/// Opens a project's store to read, with a clear message when it can't.
+fn open_store_read_only(project: &Project) -> Result<Store> {
+    let path = project.store_path()?;
+    if !path.exists() {
+        bail!(
+            "this project has no store yet at {}. Run `eom init` again to create it.",
+            path.display()
+        );
+    }
+    let s = Store::open_read_only(&path)?;
+    s.ensure_usable()?;
+    Ok(s)
+}
+
+pub fn status(dir: &Path) -> Result<Status> {
+    let project = require_project(dir)?;
+    let s = open_store_read_only(&project)?;
+    let eom_rel = project
+        .eom_dir
+        .strip_prefix(&project.repo.toplevel)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| EOM_DIR.to_string());
+    Ok(Status {
+        contract: CONTRACT,
+        project_id: project.config.project_id.clone(),
+        key_prefix: project.config.key_prefix.clone(),
+        base_branch: project.config.base_branch.clone(),
+        store: s.path().to_path_buf(),
+        schema: s.schema_version()?,
+        items: s.open_items()?,
+        pending_decisions: s.pending_decisions()?,
+        uncommitted_rules: if project.eom_dir.starts_with(&project.repo.toplevel) {
+            project.repo.uncommitted(&eom_rel)
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+pub fn print_status(st: &Status) {
+    println!(
+        "EO Mini project {} (items are {}-1, {}-2, …)",
+        st.project_id, st.key_prefix, st.key_prefix
+    );
+    println!("Base branch: {}", st.base_branch);
+    println!("Store: {} (schema {})", st.store.display(), st.schema);
+    println!();
+    if st.items.is_empty() {
+        println!("No open items.");
+    } else {
+        println!("Open items:");
+        for i in &st.items {
+            let step = i.step.as_deref().unwrap_or("not started");
+            println!(
+                "  {}  {}  on {}, waiting on {}",
+                i.key, i.title, step, i.waiting_on
+            );
+        }
+    }
+    if st.pending_decisions.is_empty() {
+        println!("No decisions waiting for you.");
+    } else {
+        println!("Decisions waiting for you:");
+        for d in &st.pending_decisions {
+            println!(
+                "  {}  {} at {}: {} ({})",
+                d.id,
+                d.item,
+                d.step,
+                d.question,
+                d.results.join(", ")
+            );
+        }
+        println!("Answer with: eom decide <id> <result> [--answer \"…\"] (from slice 3)");
+    }
+    if !st.uncommitted_rules.is_empty() {
+        println!();
+        println!(
+            "eom/ has changes that aren't committed ({}). New items start from the committed rules once eom/ is committed.",
+            st.uncommitted_rules.join(", ")
+        );
+    }
+}
+
+// ---------------------------------------------------------------- log
+
+pub fn log(dir: &Path, item: Option<&str>) -> Result<Vec<Event>> {
+    let project = require_project(dir)?;
+    let s = open_store_read_only(&project)?;
+    if let Some(key) = item
+        && !s.item_exists(key)?
+    {
+        return Err(anyhow!("there's no item {key} in this project"));
+    }
+    s.events(item)
+}
+
+pub fn print_log(events: &[Event], item: Option<&str>) {
+    if events.is_empty() {
+        match item {
+            Some(k) => println!("No events for {k} yet."),
+            None => println!("No events yet."),
+        }
+        return;
+    }
+    for e in events {
+        let data = if e.data.as_object().is_some_and(|o| o.is_empty()) {
+            String::new()
+        } else {
+            format!("  {}", e.data)
+        };
+        println!(
+            "{}  {:<8}  {}{}",
+            ids::format_ms(e.at),
+            e.item.as_deref().unwrap_or("-"),
+            e.kind,
+            data
+        );
+    }
+}
+
+/// The version line: `eom 0.1.0 (contract 1, schema 1)`.
+pub fn version_line() -> String {
+    format!(
+        "eom {} (contract {CONTRACT}, schema {SCHEMA_VERSION})",
+        crate::VERSION
+    )
+}
+
+/// Whether git can be run at all.
+pub fn git_available() -> bool {
+    git::version().is_some()
+}
