@@ -114,6 +114,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Give back an order whose worker ended without submitting, like `release` in MCP.
+    Release {
+        /// The order's token, like t_ab12cd34ef56.1.
+        order: String,
+        /// Why, in a few words.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Work with EO Mini's jobs.
     Job {
         #[command(subcommand)]
@@ -361,6 +371,42 @@ fn main() -> ExitCode {
                             "Recorded {} for {}. It's now on {step}, waiting on {}.",
                             d.result, d.item, d.waiting_on
                         );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    ExitCode::from(exit::PROBLEMS as u8)
+                }
+            }
+        }
+
+        Command::Release {
+            order,
+            reason,
+            json,
+        } => {
+            let engine = match current_exe()
+                .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
+            {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            match engine.release(&order, reason.as_deref()) {
+                Ok(v) => {
+                    if json {
+                        print_json(&v);
+                    } else {
+                        let text = v["message"].as_str().or(v["rule"].as_str()).unwrap_or("");
+                        match v["status"].as_str() {
+                            Some("released") => println!(
+                                "Released {order}. {} is on {}, waiting on {}.",
+                                v["item"].as_str().unwrap_or("?"),
+                                v["step"].as_str().unwrap_or("-"),
+                                v["waiting_on"].as_str().unwrap_or("?")
+                            ),
+                            _ => println!("{text}"),
+                        }
                     }
                     ExitCode::SUCCESS
                 }

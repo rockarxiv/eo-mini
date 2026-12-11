@@ -9,7 +9,7 @@ brief: |
 
   {{item.body}}
 
-  Review {{review_range}} in {{workdir}}. The tests already passed on {{last_verified_commit}}.
+  Review {{review_range}} in {{workdir}}. The last verified commit is {{last_verified_commit}}.
   Read the change; don't edit any file.
 
   Why you're here:

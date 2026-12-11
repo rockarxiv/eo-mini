@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, NewItem};
+use crate::orders::{Host, NextOpts};
 use crate::proc;
 use crate::project::{Found, Project};
 
@@ -32,9 +33,11 @@ use crate::project::{Found, Project};
 pub const TICK_EVERY: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "EO Mini runs work items through the project's pipeline (eom/pipelines/). \
-Create an item with item_create, follow it with item_detail or project_status, and cancel it with item_cancel. \
-EO Mini runs script steps itself; person steps wait for the person, who answers with `eom decide <id> <result>`. \
-Pass the person's own words as `quote` when you cancel for them.";
+Create an item with item_create, then call next and do what its answer says, following its rule, until it says idle or tells you to stop. \
+next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
+Workers use brief, submit, ask and heartbeat with the order token in their prompt. \
+When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
+Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ItemCreateParams {
@@ -72,12 +75,67 @@ pub struct ItemCancelParams {
     pub quote: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NextParams {
+    /// Drive only this item, like EOM-12. Leave it out to drive every item this session owns.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// Take the item over even though another live agent session has a worker on it. Only when the person asks.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TokenParams {
+    /// The order token from your prompt, like t_ab12cd34ef56.1.
+    pub order_token: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitParams {
+    /// The order token from your prompt, like t_ab12cd34ef56.1.
+    pub order_token: String,
+    /// Your answer, matching the answer_schema that brief gave you.
+    pub answer: Value,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AskParams {
+    /// The order token from your prompt, like t_ab12cd34ef56.1.
+    pub order_token: String,
+    /// The question for the person, in plain sentences, with what they need to answer it.
+    pub question: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReleaseParams {
+    /// The token of the order to give back, like t_ab12cd34ef56.1.
+    pub order_token: String,
+    /// Why, in a few words, like "worker finished without submitting".
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecideParams {
+    /// The decision_id that next gave you.
+    pub decision_id: String,
+    /// The result the person chose, one of the decision's results.
+    pub result: String,
+    /// What the person said to pass on, such as their answer to a worker's question.
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// The person's own words choosing this, quoted exactly.
+    pub quote: String,
+}
+
 #[derive(Clone)]
 pub struct Server {
     cwd: PathBuf,
     eom_bin: PathBuf,
     host: Option<proc::Info>,
     driver: Arc<Mutex<Option<String>>>,
+    client: Arc<Mutex<Option<String>>>,
     set_up: bool,
     tool_router: ToolRouter<Server>,
 }
@@ -95,7 +153,18 @@ impl Server {
         let set_up = matches!(Project::find(&cwd), Found::Project(_));
         let mut tool_router = Self::tool_router();
         if !set_up {
-            for t in ["item_create", "item_cancel", "item_detail"] {
+            for t in [
+                "item_create",
+                "item_cancel",
+                "item_detail",
+                "next",
+                "brief",
+                "submit",
+                "ask",
+                "heartbeat",
+                "release",
+                "decide",
+            ] {
                 tool_router.remove_route(t);
             }
         }
@@ -104,6 +173,7 @@ impl Server {
             eom_bin,
             host: proc::host_session(),
             driver: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(None)),
             set_up,
             tool_router,
         }
@@ -140,6 +210,10 @@ impl Server {
         let id = engine.register_driver(self.host.as_ref())?;
         *d = Some(id.clone());
         Ok(id)
+    }
+
+    fn host(&self) -> Host {
+        Host::from_client(self.client.lock().expect("client lock").as_deref())
     }
 
     #[tool(
@@ -224,6 +298,161 @@ impl Server {
         })
         .await
     }
+
+    #[tool(
+        name = "next",
+        description = "What to do next for the items this session drives: a worker to spawn, a question for the person, or what each item waits on. Follow the rule in the answer. Never waits.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn next(
+        &self,
+        Parameters(p): Parameters<NextParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |me, engine| {
+            let driver = me.driver_id(engine)?;
+            engine.next(
+                &driver,
+                &NextOpts {
+                    item: p.item.as_deref(),
+                    force: p.force,
+                    host: me.host(),
+                },
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        name = "brief",
+        description = "For a worker: the instructions for your order, why the item is here, where to work and the shape of the answer. Call it first.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn brief(
+        &self,
+        Parameters(p): Parameters<TokenParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |_, engine| engine.brief(&p.order_token))
+            .await
+    }
+
+    #[tool(
+        name = "submit",
+        description = "For a worker: record your answer to your order. EO Mini checks it against the answer schema and moves the item on.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn submit(
+        &self,
+        Parameters(p): Parameters<SubmitParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |_, engine| {
+            let v = engine.submit(&p.order_token, &p.answer)?;
+            if v["status"] == "invalid" {
+                anyhow::bail!(
+                    "the answer doesn't match the schema: {}. {}",
+                    v["errors"]
+                        .as_array()
+                        .map(|e| e
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("; "))
+                        .unwrap_or_default(),
+                    v["rule"].as_str().unwrap_or_default()
+                );
+            }
+            Ok(v)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "ask",
+        description = "For a worker: stop and put a question to the person instead of answering. The item comes back to a worker with their answer.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn ask(&self, Parameters(p): Parameters<AskParams>) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |_, engine| engine.ask(&p.order_token, &p.question))
+            .await
+    }
+
+    #[tool(
+        name = "heartbeat",
+        description = "For a worker: say you're still at work on a long step. Any call with your token does this; an order that hears nothing for two hours goes to someone else.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn heartbeat(
+        &self,
+        Parameters(p): Parameters<TokenParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |_, engine| engine.heartbeat(&p.order_token))
+            .await
+    }
+
+    #[tool(
+        name = "release",
+        description = "Give an order back once its worker has finished without submitting or asking, or never started. While the worker may still be at work, EO Mini waits until it has been quiet for 3 minutes.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn release(
+        &self,
+        Parameters(p): Parameters<ReleaseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |_, engine| engine.release(&p.order_token, p.reason.as_deref()))
+            .await
+    }
+
+    #[tool(
+        name = "decide",
+        description = "Record the person's answer to a decision that next gave you, with their own words quoted. Never answer for them.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn decide(
+        &self,
+        Parameters(p): Parameters<DecideParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine(move |me, engine| {
+            if p.quote.trim().is_empty() {
+                anyhow::bail!("decide needs the person's own words in quote");
+            }
+            let driver = me.driver_id(engine).ok();
+            let d = engine.decide_as(
+                &p.decision_id,
+                &p.result,
+                p.answer.as_deref(),
+                "mcp",
+                Some(p.quote.trim()),
+                driver.as_deref(),
+            )?;
+            let mut v = serde_json::to_value(d)?;
+            v["rule"] = json!("Call next.");
+            Ok(v)
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -239,6 +468,7 @@ impl ServerHandler for Server {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
+        *self.client.lock().expect("client lock") = Some(request.client_info.name.clone());
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }

@@ -1,4 +1,4 @@
-//! Helpers shared by the slice 2 tests: throwaway repositories with EO Mini
+//! Helpers shared by the integration tests: throwaway repositories with EO Mini
 //! set up, and an engine on them.
 
 #![allow(dead_code)]
@@ -71,6 +71,65 @@ pub fn text(out: &Output) -> String {
     )
 }
 
+/// A test pipeline that makes the worktree and then waits for the person, so
+/// the job and worktree tests need no agent. (Slice 2's temporary pipeline.)
+pub const HOLD: &str = "name: Hold
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: look, failed: needs-attention }
+  - id: look
+    kind: person
+    question: \"The item's worktree is ready. Keep the item, or abandon it?\"
+    results: [keep, abandon]
+    routes: { keep: done, abandon: abandoned }
+  - id: needs-attention
+    kind: person
+    results: [retry, abandon]
+    routes: { retry: $return, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+    cleanup: [worktree]
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+    cleanup: [worktree, branch]
+";
+
+/// A test pipeline that starts with agent steps and makes no worktree, so
+/// the driver tests run without jobs: implement, then review, with small
+/// loop limits.
+pub const LOOP: &str = "name: Loop
+max_cycles: 1
+steps:
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    max_attempts: 2
+    routes: { done: review, no_change: review, needs_input: needs-attention,
+              attempts_exhausted: needs-attention }
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    routes: { approved: done, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+  - id: needs-attention
+    kind: person
+    question: \"Retry, rework or abandon?\"
+    results: [retry, rework, abandon]
+    routes: { retry: $return, rework: implement, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+";
+
 /// A repository with one commit, `eom init` run with `init_args`, and `eom/` committed.
 pub struct Repo {
     _tmp: tempfile::TempDir,
@@ -92,6 +151,8 @@ impl Repo {
         args.extend_from_slice(init_args);
         let out = eom(&dir, &args);
         assert!(out.status.success(), "{}", text(&out));
+        std::fs::write(dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
+        std::fs::write(dir.join("eom/pipelines/loop.yaml"), LOOP).unwrap();
         git(&dir, &["add", "eom"]);
         git(&dir, &["commit", "-q", "-m", "eom"]);
         Repo { _tmp: tmp, dir }

@@ -2,8 +2,8 @@
 //!
 //! Slice 1 holds the foundations: the project store, `eom init`, the pipeline
 //! validator, and the read-only `status` and `log` commands. Slice 2 adds items,
-//! the job runner, the worktree and cleanup scripts and `eom mcp`. See
-//! docs/slices.md.
+//! the job runner, the worktree and cleanup scripts and `eom mcp`. Slice 3 adds
+//! orders and the driver loop (`orders`). See docs/slices.md.
 
 pub mod actions;
 pub mod commands;
@@ -16,6 +16,7 @@ pub mod ids;
 pub mod init;
 pub mod jobs;
 pub mod mcp;
+pub mod orders;
 pub mod paths;
 pub mod pipeline;
 pub mod proc;

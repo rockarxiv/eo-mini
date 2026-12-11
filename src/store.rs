@@ -525,6 +525,38 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Open items whose owning agent session has ended, or that have no
+    /// owner. The next session to call `next` picks them up.
+    pub fn orphaned(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.key, i.owner_driver_id, d.pid, d.pid_start_time, d.ended_at
+             FROM items i LEFT JOIN drivers d ON d.id = i.owner_driver_id
+             WHERE i.state IN ('open', 'blocked') ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, owner, pid, start, ended) = row?;
+            let orphan = match (owner, pid, ended) {
+                (None, _, _) | (_, _, Some(_)) => true,
+                (Some(_), Some(pid), None) => !crate::proc::alive(pid as u32, start),
+                (Some(_), None, None) => false,
+            };
+            if orphan {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether an item with this key exists.
     pub fn item_exists(&self, key: &str) -> Result<bool> {
         Ok(self
