@@ -15,7 +15,8 @@ pub struct Info {
     pub start: i64,
     /// The program's short name, like `claude` or `bash`.
     pub name: String,
-    /// A zombie has ended but hasn't been reaped; it counts as gone.
+    /// A zombie has ended but hasn't been reaped, and a process that is
+    /// exiting is on its way out; both count as gone.
     pub zombie: bool,
 }
 
@@ -66,12 +67,14 @@ fn ps_info(pid: u32) -> Option<Info> {
     }
     let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let parts: Vec<&str> = line.split_whitespace().collect();
-    // ppid, stat, then lstart as five words ("Thu Dec 11 13:26:47 2026"), then the command.
-    if parts.len() < 8 {
+    // ppid, stat, then lstart as five words ("Thu Dec 11 13:26:47 2026"), then the
+    // command, which a process that is exiting may no longer show.
+    if parts.len() < 7 {
         return None;
     }
     let ppid: u32 = parts[0].parse().ok()?;
-    let zombie = parts[1].starts_with('Z');
+    // `Z` is a zombie; on macOS `E` marks a process that is trying to exit.
+    let zombie = parts[1].starts_with('Z') || parts[1].contains('E');
     let start = stable_hash(&parts[2..7].join(" "));
     let comm = parts[7..].join(" ");
     let name = comm.rsplit('/').next().unwrap_or(&comm).to_string();

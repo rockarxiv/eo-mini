@@ -121,6 +121,21 @@ fn running_pid(engine: &eom::engine::Engine, key: &str) -> (String, u32) {
     (id, pid as u32)
 }
 
+/// Whether the job's recorded process has ended, judged the way the engine
+/// judges it (the process id and its start time).
+fn job_process_gone(engine: &eom::engine::Engine, job: &str, pid: u32) -> bool {
+    let start: Option<i64> = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT pid_start_time FROM jobs WHERE id = ?1",
+            [job],
+            |r| r.get(0),
+        )
+        .unwrap();
+    !proc::alive(pid, start) && !proc::alive(pid, None)
+}
+
 #[test]
 fn a_dead_job_is_retried_once_then_fails() {
     let repo = Repo::new(&["--setup-cmd", "sleep 60"]);
@@ -130,7 +145,7 @@ fn a_dead_job_is_retried_once_then_fails() {
     // The job's process dies without a result: it's safe to repeat, so it starts again.
     let (job, pid) = running_pid(&engine, "APP-1");
     assert!(proc::kill_group(pid, proc::SIGKILL));
-    eventually("the process to go", || !proc::alive(pid, None));
+    eventually("the process to go", || job_process_gone(&engine, &job, pid));
     let t = engine.tick().unwrap();
     assert_eq!(t.retried, vec![job.clone()]);
     assert_eq!(t.started, vec![job.clone()]);
@@ -139,7 +154,9 @@ fn a_dead_job_is_retried_once_then_fails() {
     let (_, pid2) = running_pid(&engine, "APP-1");
     assert_ne!(pid, pid2);
     assert!(proc::kill_group(pid2, proc::SIGKILL));
-    eventually("the process to go", || !proc::alive(pid2, None));
+    eventually("the process to go", || {
+        job_process_gone(&engine, &job, pid2)
+    });
     let t = engine.tick().unwrap();
     assert_eq!(t.dead, vec![job.clone()]);
     assert_eq!(step(&engine, "APP-1").as_deref(), Some("needs-attention"));
