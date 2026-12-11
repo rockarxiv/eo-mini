@@ -1,6 +1,6 @@
 # Working on EO Mini
 
-EO Mini (`eom`) is a single Rust binary. The design is in `docs/plan.md`, the build order in `docs/slices.md`. Slices 1 to 6 are built; later slices add to it.
+EO Mini (`eom`) is a single Rust binary. The design is in `docs/plan.md`, the build order in `docs/slices.md`. Phase 1 (slices 1 to 7) is built; phase 2 adds to it.
 
 ## Commands
 
@@ -31,10 +31,11 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/orders.rs`: orders, leases and the driver loop: `next`, `brief`, `submit`, `ask`, `heartbeat`, `release`, deferred releases, ownership and adoption.
 - `src/claude.rs`: Claude Code: the plugin's names, the agent per role, the local permission rules (`eom permissions`), and finding the installed plugin for `eom doctor`.
 - `src/listen.rs`, `src/wait.rs`: wake lines (§11): listeners paired to a session by its host process, which line goes to which listener, the re-announce schedule, and the `eom wait` loop (stdout carries only wake lines; it logs to `wait.log` beside the store). `EOM_HOST_PID` names the session process outright, for tests.
+- `src/update.rs`: `eom self-update` (download with `gh`, checksum, refuse releases that drop a script version in flight, swap the binary in one rename, then the new binary's `eom install` migrates) and `eom uninstall`. `.github/workflows/release.yml` publishes the tarballs when a `v*` tag is pushed; the tag must match `Cargo.toml` and `plugin/.claude-plugin/plugin.json`.
 - `src/mcp.rs`: `eom mcp`, on `rmcp`. `src/gc.rs`: `eom gc`. `src/proc.rs`: process ids and start times, for dead-job detection.
 - `plugin/`: the Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, the `bin/eom` shim with its `contracts=` line, the `eom-drive` skill and the worker agents). `.claude-plugin/marketplace.json` at the top publishes it. `tests/plugin.rs` checks the files against the binary; change them together.
 - `templates/`: the pipelines and actions `eom init` writes and `eom validate --builtin` checks. Phase 1 items run on `minimal.yaml`.
-- `tests/`: `cli.rs`, `store.rs`, `validate.rs` (slice 1); `jobs.rs` and `mcp.rs` (slice 2); `driver.rs`, the scripted fake driver (slice 3); `verify.rs`, commits and verification (slice 4); `plugin.rs`, the plugin, the shim and the permission rules (slice 5); `listen.rs`, wake lines (slice 6); helpers and the test-only `hold` and `loop` pipelines in `tests/common/`. `Engine::clock` holds the time still in tests.
+- `tests/`: `cli.rs`, `store.rs`, `validate.rs` (slice 1); `jobs.rs` and `mcp.rs` (slice 2); `driver.rs`, the scripted fake driver (slice 3); `verify.rs`, commits and verification (slice 4); `plugin.rs`, the plugin, the shim and the permission rules (slice 5); `listen.rs`, wake lines (slice 6); `release.rs`, self-update across a schema change and uninstall (slice 7); helpers and the test-only `hold` and `loop` pipelines in `tests/common/`. `Engine::clock` holds the time still in tests.
 
 ## Rules
 

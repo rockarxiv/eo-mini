@@ -1,0 +1,140 @@
+# Installing EO Mini
+
+These instructions are for an agent (Claude Code, say) installing EO Mini for a person. Do the steps in order, run each check, and stop to ask the person wherever a step says so. Don't decide those things for them. At the end, report back as step 7 says.
+
+EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it. This version runs on macOS (Apple silicon and Intel) and Linux (x86_64). On anything else, build from source (step 2b).
+
+In this version, the project's tests and setup commands run in the person's normal environment, without an OS sandbox, because only the person's own requests reach the workers. Tell the person that when you report back.
+
+## 1. Check the prerequisites
+
+```sh
+git --version
+gh auth status
+```
+
+Check: git prints a version, and `gh auth status` says it's logged in to github.com. The repository is private for now, so downloads go through the person's GitHub account.
+
+If `gh` is missing, or not logged in, stop and ask the person to install it or run `gh auth login` themselves. Don't sign in for them.
+
+## 2. Install `eom`
+
+### 2a. From a release (the usual way)
+
+Pick the target for this machine from `uname -sm`:
+
+| `uname -sm` | target |
+| --- | --- |
+| `Darwin arm64` | `aarch64-apple-darwin` |
+| `Darwin x86_64` | `x86_64-apple-darwin` |
+| `Linux x86_64` | `x86_64-unknown-linux-musl` |
+
+Then download the newest release, check its checksum and put the binary in `~/.local/bin`:
+
+```sh
+T=aarch64-apple-darwin            # the target from the table
+cd "$(mktemp -d)"
+gh release download --repo rockarxiv/eo-mini --pattern "eom-$T.tar.gz*"
+shasum -a 256 -c "eom-$T.tar.gz.sha256"     # on Linux without shasum: sha256sum -c
+tar -xzf "eom-$T.tar.gz"
+mkdir -p ~/.local/bin
+install -m 755 "eom-$T/eom" ~/.local/bin/eom
+~/.local/bin/eom install
+```
+
+Check: the checksum line ends in `OK`, and `eom install` prints `Recorded …/.local/bin/eom`. If the checksum fails, stop and tell the person; don't install that file.
+
+The builds aren't signed. If macOS refuses to run `eom` because it can't check the developer, run `xattr -d com.apple.quarantine ~/.local/bin/eom` and try again.
+
+### 2b. From source (any other machine, or if the person prefers)
+
+With Rust installed (`cargo --version`):
+
+```sh
+gh repo clone rockarxiv/eo-mini && cd eo-mini
+cargo build --release --locked
+mkdir -p ~/.local/bin && install -m 755 target/release/eom ~/.local/bin/eom
+~/.local/bin/eom install
+```
+
+### Check
+
+```sh
+~/.local/bin/eom --version
+~/.local/bin/eom doctor
+```
+
+`eom --version` prints something like `eom 0.1.0 (contract 1, schema 2)`, and `eom doctor` says `eom install recorded this binary`. This is the one copy of `eom`: the plugin and the person's terminal both use it.
+
+If `command -v eom` finds nothing, `~/.local/bin` isn't on the person's `PATH`. The plugin still finds the binary. Ask the person whether to add `~/.local/bin` to `PATH` in their shell profile; don't edit it without their yes. Until then, call it as `~/.local/bin/eom`.
+
+## 3. Connect Claude Code
+
+Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the implementer and reviewer agents, and the `eom-wait` monitor that wakes a session when an item needs it:
+
+```sh
+claude plugin marketplace add rockarxiv/eo-mini
+claude plugin install eom@eo-mini
+```
+
+Check: `claude plugin list` shows `eom@eo-mini`, and `eom doctor` says the plugin is installed and speaks the same contract. `eom doctor` also checks that Claude Code is 2.1.105 or later, which plugin monitors need.
+
+A Claude Code session that is already running won't see the plugin. Tell the person to start a new session.
+
+Codex isn't supported in this version.
+
+## 4. Set up the project (only if the person named a repository)
+
+Ask the person for the project's test command (run on every commit EO Mini makes, like `npm test`) and its setup command (which prepares a fresh checkout, like `npm ci`; empty if there's none). Then:
+
+```sh
+cd <the repository>
+eom init --yes --test-cmd "<test command>" --setup-cmd "<setup command>"
+eom validate
+```
+
+Check: `eom validate` says there are no problems.
+
+`eom init` writes `eom/project.yaml`, `eom/pipelines/` and `eom/actions/`, and adds `.eom/` to `.git/info/exclude`. It commits nothing. Tell the person to commit `eom/`, and to restart any Claude Code session already open in the repository. Sessions must start in the repository's top folder, not a subfolder.
+
+## 5. Things the person decides
+
+- **Permission rules.** `eom permissions` lists the rules that let EO Mini's tools run and its workers edit the item worktrees and run the tests without asking each time. Show them to the person. Only if they say yes, run `eom permissions --write`, which adds them to `.claude/settings.local.json` (which stays on this computer).
+
+Custom scripts and the background timer come in a later version.
+
+## 6. Run the doctor
+
+```sh
+eom doctor
+```
+
+Check: no `FAIL` lines. Each `warn` line says what to do; fix those you can, and pass the rest to the person.
+
+## 7. Report back
+
+Tell the person, in plain words:
+
+- what you installed, and where (`eom --version`, the binary's path);
+- what they still need to do: commit `eom/`, restart Claude Code, decide on the permission rules, anything `eom doctor` left;
+- that tests run without an OS sandbox in this version;
+- how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …".
+
+## Updating
+
+```sh
+eom self-update
+claude plugin marketplace update eo-mini
+claude plugin update eom@eo-mini
+```
+
+`eom self-update` downloads the newest release with `gh`, checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do.
+
+## Uninstalling
+
+1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`.
+2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
+3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
+
+If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

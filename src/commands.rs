@@ -65,7 +65,7 @@ pub fn install() -> Result<InstallReport> {
 
 // ---------------------------------------------------------------- migrate
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct MigrateLine {
     pub store: PathBuf,
     pub project_id: Option<String>,

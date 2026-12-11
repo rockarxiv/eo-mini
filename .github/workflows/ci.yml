@@ -55,6 +55,7 @@ jobs:
           "$eom" doctor
           "$eom" permissions
           "$eom" gc --dry-run
+          "$eom" uninstall   # shows what it would remove, removes nothing
 
   build:
     name: build (${{ matrix.target }})

@@ -64,6 +64,9 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
     let root = plugin_dir();
     let manifest = read_json(&root.join(".claude-plugin/plugin.json"));
     assert_eq!(manifest["name"], eom::claude::PLUGIN);
+    // `claude plugin update` goes by this version, and the release workflow
+    // checks the tag against both.
+    assert_eq!(manifest["version"], eom::VERSION);
 
     let market =
         read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude-plugin/marketplace.json"));
