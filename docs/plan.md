@@ -20,14 +20,14 @@ So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It 
 | Who decides the next step, the schema, the route | EO | EO Mini |
 | How rules hold | EO gives each run only the tools it may use | EO Mini instructs and checks; it can't limit the agent's tools (§4) |
 | Background process | Desktop app with a scheduler tick | None of its own. Short jobs it starts, and a zero-token poller the agent's host runs (§11) |
-| UI | Electron/Tauri app, board, chat | None at first. CLI `eom status`, `eom log`, and the agent's chat |
+| UI | Electron/Tauri app, board, chat | None at first: CLI `eom status`, `eom log`, and the agent's chat. Later a minimal UI on top of the Rust backend (§18) |
 | Memory | Selected per run, learning review, consolidation | EO Mini adds none. Host context still reaches `in_session` workers (§9) |
 | Scripts | Approved JS modules in a Node host | Executables in any language, JSON in and out |
 | Organisation mode, Jira, gallery, assistant | Yes | No |
 
 **What it reuses from EO** (Apache 2.0, same owner, so copying is fine with the NOTICE kept; sizes checked December 11, 2026):
 
-- Routing rules: `packages/engine/src/routing.ts` (148 lines), or its Rust port `rust/routing-rs`.
+- Routing rules: the Rust port `rust/routing-rs` (EO Mini is written in Rust, §18), with `packages/engine/src/routing.ts` (148 lines) as the reference.
 - Dependency graph: `packages/engine/src/dag.ts` (239 lines) / `rust/dag-rs`, for `blocked_by` (§5).
 - Pipeline validation ideas: `pipelineValidation.ts` (1,417 lines) / `rust/pipelinevalidation-rs`, cut down to the step kinds below.
 - The seeded-context shape from `context.ts` (EO ARCHITECTURE.md §7.5): item, newest comment per step, human comments since, a census of what was left out.
@@ -592,7 +592,7 @@ Each phase ends with something the person can use and a test that proves it.
 ## 18. Decisions
 
 1. **Name.** "EO Mini" and `eom` are placeholders. Open.
-2. **Language.** Open. TypeScript on Node gets the experiment answered faster, reuses EO's TypeScript directly, and fits the Claude Code plugin's tooling; it needs Node on the machine. Rust gives one static binary, the easiest thing to install, and EO's Rust ports of routing, the graph and validation can be copied in. Suggestion: TypeScript for the experiment, and port to Rust if it proves itself.
+2. **Language.** Rust. Decided December 11. It gives one static binary, the easiest thing to install, and a fast backend for the minimal UI EO Mini will probably get later. EO's Rust ports of routing, the graph and validation (`rust/routing-rs`, `rust/dag-rs`, `rust/pipelinevalidation-rs`) can be copied in; the TypeScript originals are the reference where the ports differ.
 3. **Who runs scripts and makes commits.** EO Mini, as jobs (§7, §10). Decided.
 4. **Default isolation.** `in_session` for workers, `sealed` for the reviewer once phase 4 lands (§16). Decided.
 5. **How PR review reaches the agent.** A zero-token poller, `eom wait`, woken into the owning Claude Code session by the plugin monitor. A scheduled task per project in the Codex app. An OS timer with notifications for when nobody is there. 10 minutes by default. EO Mini never starts an agent on its own. Decided December 11; the Codex and background parts are to be tested (§11).
@@ -657,4 +657,4 @@ Each phase ends with something the person can use and a test that proves it.
   - Wake lines follow live listeners; only long-lived `eom` processes start jobs; hooks and commit signing are asked about at init; the sealed reviewer runs in a fresh checkout without project settings; Claude Code's `auto` mode is described.
   - Codex approval set to `auto`, the tick's decisions shown in the Scheduled inbox, and smaller fixes.
 
-**Left open after the last review:** the questions under "To check" above, which only the phase 1 and phase 3 experiments can answer, and decisions 1 and 2 (name and language). The round 5 review is the last one; its fixes haven't been reviewed again.
+**Left open after the last review:** the questions under "To check" above, which only the phase 1 and phase 3 experiments can answer, and decision 1, the name. Rust was chosen as the language after the reviews. The round 5 review is the last one; its fixes haven't been reviewed again.
