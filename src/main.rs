@@ -35,10 +35,19 @@ fn long_version() -> &'static str {
     )
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum AgentHost {
+    Codex,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Record this binary's path for the plugin and migrate every project store.
     Install {
+        /// Also set up an agent host in this repository. `codex` writes the
+        /// project's .codex/config.toml entry, agent files and skills.
+        #[arg(long, value_enum, value_name = "HOST")]
+        agent: Option<AgentHost>,
         #[arg(long)]
         json: bool,
     },
@@ -353,25 +362,49 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Command::Install { json } => match commands::install() {
-            Ok(r) => {
-                if json {
-                    print_json(&r);
-                } else {
-                    println!(
-                        "Recorded {} in {}",
-                        r.binary.display(),
-                        r.recorded_in.display()
-                    );
-                    for m in &r.migrated {
-                        println!("Store {}: {}", m.store.display(), m.status);
+        Command::Install { agent, json } => {
+            let r = commands::install().and_then(|r| {
+                let codex = match agent {
+                    Some(AgentHost::Codex) => Some(eom::codex::install(&cwd)?),
+                    None => None,
+                };
+                Ok((r, codex))
+            });
+            match r {
+                Ok((r, codex)) => {
+                    if json {
+                        // The same shape `eom self-update` reads, plus `codex` when asked.
+                        let mut v = serde_json::to_value(&r).unwrap_or_default();
+                        if let Some(c) = &codex {
+                            v["codex"] = serde_json::to_value(c).unwrap_or_default();
+                        }
+                        print_json(&v);
+                    } else {
+                        println!(
+                            "Recorded {} in {}",
+                            r.binary.display(),
+                            r.recorded_in.display()
+                        );
+                        for m in &r.migrated {
+                            println!("Store {}: {}", m.store.display(), m.status);
+                        }
+                        println!("{}", commands::version_line());
+                        if let Some(c) = codex {
+                            println!("Codex, in {}:", c.repository.display());
+                            println!("  {} ({})", c.config.path.display(), c.config.status);
+                            for f in &c.files {
+                                println!("  {} ({})", f.path.display(), f.status);
+                            }
+                            for n in &c.notes {
+                                println!("{n}");
+                            }
+                        }
                     }
-                    println!("{}", commands::version_line());
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(e) => fail(e),
             }
-            Err(e) => fail(e),
-        },
+        }
 
         Command::SelfUpdate {
             tag: version,

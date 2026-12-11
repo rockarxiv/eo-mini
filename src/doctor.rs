@@ -155,6 +155,79 @@ fn sandbox_checks(checks: &mut Vec<Check>) {
     }
 }
 
+/// EO Mini's Codex setup in the repository at `top` (slice 3.2).
+fn codex_checks(top: &Path, checks: &mut Vec<Check>) {
+    let s = crate::codex::setup(top);
+    if !s.any() {
+        if crate::codex::on_path("codex") {
+            checks.push(warn(
+                "Codex is installed, but this repository isn't set up to drive EO Mini from it",
+                "Run `eom install --agent codex` here. Nothing to do if you don't use Codex here.",
+            ));
+        }
+        return;
+    }
+    match &s.server {
+        None => checks.push(fail(
+            format!("{} has no `eom` MCP server, so Codex can't call EO Mini", crate::codex::CONFIG),
+            "Run `eom install --agent codex`.",
+        )),
+        Some(e) if e.approval.as_deref() != Some(crate::codex::APPROVAL) => checks.push(warn(
+            format!(
+                "Codex asks before each EO Mini tool call (default_tools_approval_mode is {})",
+                e.approval.as_deref().unwrap_or("not set")
+            ),
+            "Run `eom install --agent codex`, which sets it to \"auto\". A scheduled run fails on a tool that asks.",
+        )),
+        Some(e) => {
+            checks.push(ok(format!(
+                "Codex starts `{}` as the eom MCP server, with its tools approved (auto)",
+                e.command.as_deref().unwrap_or("eom")
+            )));
+            if e.command.as_deref().unwrap_or("eom") == "eom" && !s.eom_on_path {
+                checks.push(warn(
+                    "Codex starts `eom` from PATH, and it isn't on this shell's PATH",
+                    "Add the folder eom is in (usually ~/.local/bin) to PATH, then start Codex again.",
+                ));
+            }
+        }
+    }
+    if s.missing.is_empty() && s.stale.is_empty() {
+        checks.push(ok(
+            "Codex's EO Mini agents and eom-drive skill match this eom",
+        ));
+    } else {
+        let mut what = Vec::new();
+        if !s.missing.is_empty() {
+            what.push(format!("missing: {}", s.missing.join(", ")));
+        }
+        if !s.stale.is_empty() {
+            what.push(format!("not what this eom ships: {}", s.stale.join(", ")));
+        }
+        checks.push(warn(
+            format!(
+                "Codex's EO Mini files are out of date ({})",
+                what.join("; ")
+            ),
+            "Run `eom install --agent codex` and commit the files.",
+        ));
+    }
+    if s.trusted {
+        checks.push(ok(
+            "Codex trusts this repository, so it reads its .codex/config.toml",
+        ));
+    } else {
+        checks.push(warn(
+            format!(
+                "Codex doesn't trust {} (per {}), so it won't read its .codex/config.toml",
+                top.display(),
+                crate::codex::user_config().display()
+            ),
+            "Open the folder in Codex and trust it when asked.",
+        ));
+    }
+}
+
 fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     checks.push(ok(format!(
         "Project {} in {}",
@@ -199,6 +272,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 )));
                 job_checks(&path, checks);
                 order_checks(&path, checks);
+                codex_checks(&p.repo.toplevel, checks);
                 host_checks(&path, checks);
             }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(

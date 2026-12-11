@@ -47,6 +47,8 @@ pub enum Host {
     /// Claude Code with EO Mini's plugin, whose agents it can spawn.
     ClaudePlugin,
     Codex,
+    /// Codex in a repository with EO Mini's agent files, whose agents it can spawn.
+    CodexAgents,
     Other,
 }
 
@@ -70,12 +72,25 @@ impl Host {
         }
     }
 
+    /// The same host, knowing whether the repository has EO Mini's Codex agent files.
+    pub fn with_codex_agents(self, installed: bool) -> Host {
+        match self {
+            Host::Codex if installed => Host::CodexAgents,
+            other => other,
+        }
+    }
+
+    pub fn is_codex(self) -> bool {
+        matches!(self, Host::Codex | Host::CodexAgents)
+    }
+
     /// The agent to spawn for a role: the plugin's own definition when the
     /// plugin ships one, otherwise a general subagent that works from the
     /// prompt alone.
     pub fn agent(self, role: &str) -> &'static str {
         match self {
             Host::Codex => "default",
+            Host::CodexAgents => crate::codex::agent(role).unwrap_or("default"),
             Host::ClaudePlugin => crate::claude::agent(role).unwrap_or("general-purpose"),
             Host::ClaudeCode | Host::Other => "general-purpose",
         }
@@ -86,7 +101,10 @@ impl Host {
             Host::ClaudeCode | Host::ClaudePlugin => format!(
                 "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token only when the worker has finished: on Claude Code that is its completion notification, not the notice that it started in the background."
             ),
-            _ => format!(
+            Host::Codex | Host::CodexAgents => format!(
+                "Spawn the {agent} agent with this prompt as its message, word for word. Do not do the work yourself. Wait for it to finish, then call release with its token."
+            ),
+            Host::Other => format!(
                 "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token once the worker has finished."
             ),
         }
@@ -94,7 +112,9 @@ impl Host {
 
     fn waiting_rule(self) -> &'static str {
         match self {
-            Host::Codex => "Stop calling. Run $eom-drive again later.",
+            Host::Codex | Host::CodexAgents => {
+                "Stop calling. Run $eom-drive again later, or install the OS timer (eom timer install)."
+            }
             _ => {
                 "Stop calling. Tell the person EO Mini is waiting, and call next again when they next write."
             }
@@ -904,9 +924,15 @@ impl Engine {
                 key,
                 state: "worker_running",
                 fields: json!({ "order": tok, "last_heard": ago(now, o.last_worker_call_at) }),
-                rule: format!(
-                    "If you spawned a worker for {tok} and it is still running, stop here and wait for its completion notification, then call release. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track after a /clear), call release now."
-                ),
+                rule: if host.is_codex() {
+                    format!(
+                        "If you spawned an agent for {tok} and it is still running, wait for it to finish, then call release. If no agent is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track of it), call release now."
+                    )
+                } else {
+                    format!(
+                        "If you spawned a worker for {tok} and it is still running, stop here and wait for its completion notification, then call release. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track after a /clear), call release now."
+                    )
+                },
             });
         }
         let relayed: Option<(String, String, String)> = self
@@ -2158,6 +2184,15 @@ mod tests {
         assert_eq!(plugin.agent("planner"), "eom:eom-planner");
         assert_eq!(plugin.agent("tester"), "general-purpose");
         assert_eq!(Host::Codex.with_plugin(true), Host::Codex);
+        let codex = Host::Codex.with_codex_agents(true);
+        assert_eq!(codex, Host::CodexAgents);
+        assert_eq!(codex.agent("implementer"), "eom_implementer");
+        assert_eq!(codex.agent("tester"), "default");
+        assert_eq!(
+            Host::Codex.with_codex_agents(false).agent("implementer"),
+            "default"
+        );
+        assert_eq!(Host::ClaudeCode.with_codex_agents(true), Host::ClaudeCode);
     }
 
     #[test]
