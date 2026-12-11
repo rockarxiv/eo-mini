@@ -134,7 +134,7 @@ steps:
 | `project_status()` | Items, the step each is on and what each is waiting on, in the same words the router uses. |
 | `item_create(title, body, pipeline?, fields?)` | Files an item; returns its key. Refuses if the pipeline's entry rules aren't met. |
 | `next(item?)` | Does due housekeeping, then leases the next order the driver should act on and returns an **instruction** (below). Never waits: if nothing is ready it says so at once. |
-| `watch_registered(watch, host, host_id)` | Records the watch the driver just created for an item: EO Mini's watch token, which scheduler (`claude-cron`, `claude-desktop`, `codex`), and the scheduler's own id. Answers `ok`, or `remove_watch` if the item already has a live watch. |
+| `watch_registered(watch, host, host_id)` | Records the watch the driver just created for an item: EO Mini's watch token, where it runs (`watcher-thread` or `main-thread`, on `claude` or `codex`), and the scheduler's own id. Answers `ok`, or `remove_watch` if the item already has a live watch. |
 | `watch_removed(watch)` | Confirms the driver deleted a watch EO Mini told it to remove. |
 | `decide(item, result, comment, said_by_person: true)` | Records a person's decision on a `person` step. The driver may only call it with the person's own words (the skill says so; §9 covers how much that can be enforced). |
 | `release(order_id, reason)` | Gives an order back. |
@@ -202,7 +202,7 @@ The driver's whole job is a `switch` on `kind`. That is what the driver skill te
 4. EO Mini validates the answer, checks commits, clean tree, and runs the test command itself. Passes → comment posted → routed to `review`.
 5. Driver: `next()` → `run_sealed` for the reviewer. The driver runs the command; the sealed reviewer submits `approved`.
 6. Driver: `next()`. EO Mini runs `open-pr` inline (pushes, opens the PR through `gh`), routes to `watch-pr`, and returns `set_up_watch` for `EOM-12`: watch token `w_7`, every 10 minutes, with the prompt each tick runs.
-7. The driver creates the watch with its host's scheduler (§9), calls `watch_registered("w_7", "claude-cron", "a1b2c3d4")`, then `next()` → `waiting`. It stops. Nothing sits waiting in the session.
+7. The driver starts a small watcher thread for `EOM-12` with its own heartbeat (§9), calls `watch_registered("w_7", "claude/watcher-thread", "a1b2c3d4")`, then `next()` → `waiting`. It stops. Nothing sits waiting in the session.
 8. Every 10 minutes the watch fires and calls `tick("w_7")`. EO Mini runs the PR check. Most ticks get `nothing` and end in one short turn.
 9. A reviewer asks for changes. The tick's check routes the item to `plan-replies`, and the same `tick` call answers `spawn_subagent`. The tick does it as a driver would, then calls `tick` again.
 10. The plan reaches `approve-plan` → `needs_person`. The tick puts the question where its host shows results and stops; later ticks get `nothing` while the item waits. The person answers in any session, which calls `decide`.
@@ -256,16 +256,70 @@ EO Mini never starts an agent on its own, never holds a call open to wait, and n
 - **Doubled.** Two sessions may both be told to set up a watch, or an agent may create one twice. The first token registered is the live one. Registering a second for the same item, or ticking with any token that isn't live, gets `remove_watch`. A per-item lease stops two ticks working the same order.
 - **Unknown.** A tick with a token EO Mini never issued gets `remove_watch` too.
 
-### Per agent (checked against each host's docs, December 11, 2026)
+### Where the watch runs (tentative)
 
-| Host | Scheduler the agent uses | Id recorded | What to know |
+The person doesn't want a fresh agent started for every check, and doesn't want each check to reload the main thread. So the default, on both Claude Code and Codex, is a small watcher of its own for each ticket, with a loop on the main thread only as the fallback. Both are still to be tried.
+
+**Preferred: a lean watcher thread per ticket.** On `set_up_watch`, the driver starts one small, long-lived thread (Codex) or session (Claude Code) for that ticket and gives it a heartbeat at the step's interval. Every tick returns to the same watcher thread, so there's no new agent each time.
+
+- **Kept lean:** it loads only the `eom-watch` skill and EO Mini's tools, plus the tool to spawn a subagent. A cheaper model is used where the host lets the thread pick one. It never sees the main session's conversation.
+- **When there's real work:** a tick that gets an instruction spawns the named subagent, which brings its own tools from its definition. The watcher stays small.
+- **Reporting:** everything goes back to EO Mini through `tick` and `submit`. A `person` step is shown in `project_status` and to the main session on its next `next`, not only in the watcher's thread.
+- **Context growth:** each tick adds a little to the watcher's context. EO Mini counts the ticks, and once a watcher has run 100 of them, its next tick gets `remove_watch` and the next `next` asks for a fresh watcher. The 100 is a starting number to measure.
+
+**Fallback: a heartbeat on the main thread.** The same tick prompt runs in the session the person is already in. This needs nothing extra, but each tick carries the whole main conversation and only runs while that session is around.
+
+| Host | Preferred watcher | Fallback on the main thread | Id recorded |
 |---|---|---|---|
-| Claude Code, terminal | Session-scoped `CronCreate` (what `/loop 10m` uses), removed with `CronDelete` | The 8-character task id | Fires only while that session is open and idle, between turns. Recurring tasks expire after 30 days. Restored on `--resume`. Minimum 1 minute. Each tick is a turn in that same session. |
-| Claude Code, Desktop app | A local scheduled task, created by asking Claude in a Desktop session | The task's name, e.g. `eom-watch-eom-12` | Survives restarts. Runs while the app is open and the computer awake. Each run starts a fresh session, so a tick begins with a clean context. Claude can set intervals down to 1 minute. A missed run gives one catch-up run. |
-| Codex app | A scheduled task (the feature formerly called automations), created by asking Codex in the chat | The task's id or name (to check) | Needs the desktop app running and the project on disk. A task made inside a chat can use minute intervals and reports back to that chat. Can run in the local project or a background worktree. |
-| Claude Code cloud scheduled tasks | Not used | | Fresh clone with no local files and a 1-hour minimum, while EO Mini is local. |
+| Codex app | A separate thread per ticket with a scheduled task made inside it, which returns to that same thread on minute intervals | A scheduled task made inside the main chat | The task's id or name (to check) |
+| Claude Code | A background session per ticket, run as the `eom-watcher` agent on a cheap model, with a `/loop` inside it (below) | `CronCreate` in the main session (what `/loop 10m` uses), removed with `CronDelete` | The background session's id or name, and its loop's 8-character task id |
 
-**Cost.** A quiet tick is one short model turn: one tool call and the answer `nothing`. The check itself is a `gh` call, not a model turn. At 10 minutes that is about 144 turns a day per watched item.
+**The Claude Code watcher, concretely.** The driver starts it from its own shell, so it is still the agent starting it and never EO Mini:
+
+```
+claude --bg --name eom-watch-EOM-12 --agent eom-watcher --model haiku \
+  "/loop 10m EO Mini watch w_7 for EOM-12. Call eom.tick(\"w_7\") and do what it returns. If it returns nothing, stop."
+```
+
+- `eom-watcher` is a shipped agent definition. It has a short prompt, `tools` limited to EO Mini's tools and the tool to spawn a subagent, `omitClaudeMd: true` and only the `eom-watch` skill.
+- To remove it, the driver runs `claude stop <id>` and then `claude rm <id>`.
+- Options looked at and set aside:
+  - **A plain subagent:** it can't be the loop. A background subagent loses the cron tools and `ScheduleWakeup`, and lives only while its parent waits for it.
+  - **An agent-team teammate:** it keeps the cron tools, but it is heavier and tied to the team.
+  - **A Desktop scheduled task:** it starts a fresh session for every run.
+
+What the docs say, checked on December 11, 2026:
+
+- **Claude Code background sessions** (`claude --bg`, a research preview):
+  - They take `--model`, `--agent` and `--name`, and a supervisor process keeps them running after the terminal closes.
+  - `/loop` keeps firing in one after you detach.
+  - They stop when the machine restarts.
+  - A session left idle and unattached for about an hour has its process stopped until someone attaches; pinning one keeps it running.
+  - Each one draws on the subscription's usage on its own.
+- **Claude Code `CronCreate`:** fires only while its session is open and idle, between turns. Recurring tasks expire after 30 days and are restored on `--resume`. The minimum interval is 1 minute.
+- **Claude Code self-paced `/loop`:** can change its own interval between 1 minute and 1 hour, and can stop itself.
+- **Codex:** a task made inside a chat can use minute intervals and returns to that chat. It needs the desktop app running and the project on disk.
+
+**Not used:**
+
+- **Claude Desktop scheduled tasks:** they start a fresh session for every run.
+- **Claude Code cloud scheduled tasks:** they run on a fresh clone with no local files and have a 1-hour minimum, while EO Mini is local.
+
+### Cost (estimates, all to measure)
+
+A quiet tick is one model turn that calls `tick` and gets `nothing`. The PR check itself is a `gh` call and costs no tokens. What a turn costs depends on how much context it carries:
+
+| Option | Input tokens per quiet tick (estimate) | Per quiet PR per day at 10 minutes (144 ticks) |
+|---|---|---|
+| Lean watcher thread | About 5k–15k: a short prompt, one skill, a few tools, growing slowly until it's replaced. On Claude Code, a cheap model like Haiku also cuts the price per token | About 1–2M, much of it served from the prompt cache |
+| Fresh session per tick (not used) | About 15k–30k: a full system prompt and tool list every time | About 2–4M |
+| Heartbeat on the main thread | The main conversation's size, often 50k–200k | About 7–30M |
+
+**Guards:**
+
+- **Stop on quota errors.** A heartbeat that hits a usage limit can keep retrying without ever reaching EO Mini; one public bug report describes a Codex heartbeat draining a monthly quota this way (not verified). EO Mini can't see runs that never call it. So the `eom-watch` skill tells the watcher to pause its own heartbeat when a run starts with a usage-limit error, and the watch is created with an end date where the host allows one. EO Mini then sees the missed ticks and treats the watch as lost.
+- **Maximum checks.** Each watch has a `max_ticks` (by default a week's worth). Past it, the tick gets `remove_watch` and the item shows the person "watch ended, PR still open".
+- **Back off while the PR is quiet.** After several quiet ticks in a row, `nothing` carries `next_in`, growing up to an hour. A watcher that can change its own interval, like Claude Code's self-paced `/loop`, uses it; any activity on the PR resets it to the step's interval.
 
 ### Optional push: Claude Code channels
 
@@ -305,7 +359,7 @@ eo-mini/
 │  ├─ eom-scripts/SKILL.md
 │  └─ eom-setup/SKILL.md
 ├─ agents/                 subagent definitions, installed the same way
-│  ├─ claude/eom-implementer.md, eom-reviewer.md, eom-planner.md
+│  ├─ claude/eom-implementer.md, eom-reviewer.md, eom-planner.md, eom-watcher.md
 │  └─ codex/…              whatever Codex supports (to check)
 ├─ templates/
 │  ├─ pipelines/delivery.yaml, minimal.yaml
@@ -340,7 +394,7 @@ Also in the guide: how to update (`eom self-update` or re-run step 2) and how to
 |---|---|---|
 | `eom-drive` | The main session | The loop: call `next`, switch on `kind`, spawn the named subagent with the prompt **verbatim**, never do a worker's step itself, run `run_sealed` commands as given, relay `needs_person` to the person and call `decide` only with their own words, on `set_up_watch` create the watch as `eom-watch` says, stop on `waiting` or `idle` or when the person says stop. What not to do: edit item state, approve scripts, skip verification. |
 | `eom-work` | Subagents | Call `brief` first; work only in the given directory; answer exactly to the schema; `ask` instead of guessing; `heartbeat` on long work; `submit` once; don't write notes or memory anywhere. |
-| `eom-watch` | The main session, and every watch tick | How to create, register and remove a watch with this host's scheduler (§9 table); the tick loop: call `tick`, do what it returns, call again, stop at `nothing`; delete a watch as soon as EO Mini says to, and never keep one it said to remove. |
+| `eom-watch` | The main session, and the watcher threads | How to start a lean watcher thread per ticket with its own heartbeat, or fall back to a heartbeat on the main thread, then register and remove it (§9 table); pause the heartbeat on a usage-limit error; use `next_in` to slow down where the host allows; the tick loop: call `tick`, do what it returns, call again, stop at `nothing`; delete a watch as soon as EO Mini says to, and never keep one it said to remove. |
 | `eom-pipelines` | The main session, when asked to change a process | The YAML format, step kinds, routes, actions, `eom validate`, and that a pipeline change is shown to the person before it's committed. |
 | `eom-scripts` | The main session, when asked for a new script step | The stdin/stdout contract, manifest, writing tests, and that approval is the person's. |
 | `eom-setup` | Any agent | A short copy of INSTALL.md for repair and updates, plus `eom doctor` output and what to do about each finding. |
@@ -353,11 +407,11 @@ Plus the subagent definitions (`eom-implementer`, `eom-reviewer`, `eom-planner`)
 2. **Language.** I suggest **Rust**: one static binary is the easiest thing for an agent to install, it matches EO's direction, and EO's Rust ports of routing, the dependency graph and validation can be copied in. The alternative is **TypeScript on Node** (`npx eom`): fastest to build, reuses EO's TypeScript directly, but needs Node on the machine.
 3. **Who runs scripts.** I suggest EO Mini runs them, inside the calls, as in §8.
 4. **Default isolation.** I suggest `in_session` for workers and `sealed` for the reviewer.
-5. **How PR review reaches the agent.** Decided December 11: a watch the agent schedules for each item (§9), with Claude Code channels as an optional push. EO Mini never starts an agent on its own. Still open: the default interval; I suggest 10 minutes for review.
+5. **How PR review reaches the agent.** Decided December 11: a watch the agent schedules for each item (§9), with Claude Code channels as an optional push. EO Mini never starts an agent on its own. Tentative: a lean watcher thread per ticket, with a heartbeat on the main thread as the fallback. Still open: the default interval.
 6. **Where pipelines live.** I suggest committed in the project repo under `eom/`, with run state outside it.
 7. **Agents supported at first.** I suggest Claude Code first, Codex second, once its subagent and sealed-run story is checked.
 8. **What to build first.** I suggest a thin slice: one pipeline (worktree → implement → review → done), `next`/`brief`/`submit`, the verifier, the driver and worker skills, and INSTALL.md. Then add the PR steps.
 
 **Assumptions:** one person on one machine, the agent runs where the repository is, concurrency one item at a time to start, GitHub as the forge.
 
-**To check before building:** what Claude Code subagents inherit from the host (CLAUDE.md, MCP servers, skills, auto-memory); the exact flags for a sealed headless run on Claude Code and Codex; whether an agent can delete a Claude Desktop scheduled task and a Codex scheduled task by itself, and what id Codex gives one; whether Desktop and Codex scheduled runs load the person's MCP config, so `eom` is there on each tick; whether Codex can spawn subagents from definitions.
+**To check before building:** what Claude Code subagents inherit from the host (CLAUDE.md, MCP servers, skills, auto-memory); the exact flags for a sealed headless run on Claude Code and Codex; whether Codex can create a separate watcher thread itself; for Claude Code, whether `claude --bg` with `--agent` replaces the default system prompt, whether a `/loop` given as the first prompt starts the loop, and whether a background session between ticks counts as idle and gets stopped after about an hour; whether both hosts can give it its own heartbeat, pick a cheaper model for it, and delete it again; what id Codex gives a scheduled task; whether watcher runs load the person's MCP config, so `eom` is there on each tick; the real token cost of a quiet tick for each option; whether Codex can spawn subagents from definitions.
