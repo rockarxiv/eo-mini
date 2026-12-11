@@ -92,11 +92,25 @@ pub fn run(dir: &Path) -> Vec<Check> {
     }
 
     plugin_checks(&mut checks);
+    claude_version_checks(&mut checks);
 
     match crate::git::version() {
         Some(v) => checks.push(ok(v)),
         None => checks.push(fail("git can't be run", "Install git.")),
     }
+    match quick_output("gh", &["--version"]) {
+        Some(v) => checks.push(ok(format!(
+            "{} (eom self-update downloads releases with it)",
+            v.lines().next().unwrap_or("gh").trim()
+        ))),
+        None => checks.push(warn(
+            "the GitHub CLI (gh) isn't installed, so `eom self-update` can't download releases",
+            "Install gh and run `gh auth login`, or update by building from source.",
+        )),
+    }
+    checks.push(ok(
+        "Tests and setup commands run without an OS sandbox in this version: only the person's own requests reach the workers",
+    ));
 
     match Project::find(dir) {
         Found::NotARepo(_) => {
@@ -239,6 +253,73 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
 }
 
 /// The Claude Code plugin and the contracts its shim passes (slice 5).
+/// The oldest Claude Code that runs plugin monitors, which wake lines need (§11).
+pub const MONITORS_SINCE: (u32, u32, u32) = (2, 1, 105);
+
+/// Runs a program and returns its stdout, giving up after a few seconds.
+fn quick_output(prog: &str, args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    Some(out)
+}
+
+/// "2.1.300 (Claude Code)" → (2, 1, 300).
+pub fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
+    let v = s.split_whitespace().next()?;
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+fn claude_version_checks(checks: &mut Vec<Check>) {
+    let Some(out) = quick_output("claude", &["--version"]) else {
+        checks.push(warn(
+            "Claude Code (claude) isn't on PATH here",
+            "Install Claude Code, or ignore this if you drive EO Mini from another agent.",
+        ));
+        return;
+    };
+    let (a, b, c) = MONITORS_SINCE;
+    match parse_claude_version(&out) {
+        Some(v) if v >= MONITORS_SINCE => checks.push(ok(format!(
+            "Claude Code {}.{}.{} runs plugin monitors, so wake lines work",
+            v.0, v.1, v.2
+        ))),
+        Some(v) => checks.push(warn(
+            format!(
+                "Claude Code {}.{}.{} is older than {a}.{b}.{c}, the first that runs plugin monitors, so no line will wake a session",
+                v.0, v.1, v.2
+            ),
+            "Update Claude Code (`claude update`). Until then sessions wait with `eom job wait`.",
+        )),
+        None => checks.push(warn(
+            format!("can't read Claude Code's version from {:?}", out.trim()),
+            format!("Plugin monitors need Claude Code {a}.{b}.{c} or later."),
+        )),
+    }
+}
+
 fn plugin_checks(checks: &mut Vec<Check>) {
     let (root, how) = if let Some(r) =
         std::env::var_os(claude::PLUGIN_ENV).filter(|r| !r.is_empty())
@@ -503,5 +584,21 @@ pub fn print(checks: &[Check]) {
         if let Some(fix) = &c.fix {
             println!("      {fix}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_versions() {
+        assert_eq!(
+            parse_claude_version("2.1.300 (Claude Code)"),
+            Some((2, 1, 300))
+        );
+        assert_eq!(parse_claude_version("2.1.104"), Some((2, 1, 104)));
+        assert!(parse_claude_version("2.1.104").unwrap() < MONITORS_SINCE);
+        assert_eq!(parse_claude_version("unknown"), None);
     }
 }

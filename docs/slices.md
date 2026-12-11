@@ -138,6 +138,8 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 **Proves it.** An agent follows `INSTALL.md` on a clean macOS and a clean Linux machine and `eom doctor` comes back clean. A `self-update` across a schema change migrates the store and keeps items in flight.
 
+**Built.** `.github/workflows/release.yml` builds the three targets when a `v*` tag is pushed, checks the tag against `Cargo.toml` and the plugin's version, and publishes the tarballs with a `.sha256` each and `SHA256SUMS`. The builds aren't signed or notarized; `INSTALL.md` says what to do when macOS refuses one. `eom self-update` downloads with `gh release download` (or takes `--from` a tarball), checks the checksum, refuses a release that drops a script version an item in flight uses unless `--force`, swaps the binary in one rename and lets the new binary's `eom install` migrate every store; `--check` only looks. `eom uninstall` shows what it would remove, removes the binary and its record with `--yes`, and leaves the data folder for the person. `eom doctor` adds Claude Code's version against plugin monitors, `gh`, and the no-sandbox note. `tests/release.rs` updates across a schema change with a worker's lease in flight. Not done here: an agent following `INSTALL.md` on clean macOS and Linux machines. `--force` doesn't move items to `needs-attention` itself; they reach it through their pipeline's failure route when the missing script runs.
+
 ## Phase 2: pull requests
 
 Settle the open points listed in §16 before slice 2.3. Six slices:

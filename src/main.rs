@@ -42,6 +42,38 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Download the newest release, check its checksum, replace this eom and migrate the stores.
+    #[command(name = "self-update")]
+    SelfUpdate {
+        /// A release tag, like v0.2.0 (default: the newest release).
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Install from a release tarball on disk, with its .sha256 file beside it.
+        #[arg(long, value_name = "TARBALL", conflicts_with_all = ["tag", "check"])]
+        from: Option<PathBuf>,
+        /// Only say whether a newer release is out.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the same release, or install one that drops a script version items in flight use.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove eom and the path it recorded. Shows what it would do unless you pass --yes.
+    Uninstall {
+        /// Do it.
+        #[arg(long)]
+        yes: bool,
+        /// Remove the recorded path but keep the binary.
+        #[arg(long)]
+        keep_binary: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the shipped scripts this eom carries (self-update asks the new binary).
+    #[command(hide = true)]
+    ShippedScripts,
     /// Bring every project store up to this version's schema.
     Migrate {
         #[arg(long)]
@@ -222,6 +254,107 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
+
+        Command::SelfUpdate {
+            tag: version,
+            from,
+            check,
+            force,
+            json,
+        } => {
+            let opts = eom::update::UpdateOpts {
+                version,
+                from,
+                check,
+                force,
+            };
+            match eom::update::self_update(&opts) {
+                Ok(r) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        println!("{}", r.message);
+                        if r.updated {
+                            println!("Installed at {}", r.binary.display());
+                            for m in &r.migrated {
+                                println!("Store {}: {}", m.store.display(), m.status);
+                            }
+                            if !r.items_at_risk.is_empty() {
+                                println!(
+                                    "These items use script versions the new eom lacks and will stop at that step: {}",
+                                    r.items_at_risk.join("; ")
+                                );
+                            }
+                            if !r.running.is_empty() {
+                                println!(
+                                    "Still running the old eom until their session restarts: {}.",
+                                    r.running.join(", ")
+                                );
+                            }
+                            println!(
+                                "Then update the Claude Code plugin: `claude plugin marketplace update {m}`, then `claude plugin update {p}@{m}`, and restart Claude Code.",
+                                m = claude::MARKETPLACE,
+                                p = claude::PLUGIN
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Uninstall {
+            yes,
+            keep_binary,
+            json,
+        } => match eom::update::uninstall(yes, keep_binary) {
+            Ok(r) => {
+                if json {
+                    print_json(&r);
+                } else {
+                    let verb = if yes { "Removed" } else { "Would remove" };
+                    if let Some(b) = &r.binary {
+                        if keep_binary {
+                            println!("Keeping {}", b.display());
+                        } else {
+                            println!("{verb} {}", b.display());
+                        }
+                    }
+                    if r.record.exists() || r.record_removed {
+                        println!("{verb} {}", r.record.display());
+                    }
+                    if !r.open_items.is_empty() {
+                        println!(
+                            "Items still open: {}. Their worktrees and branches stay.",
+                            r.open_items.join(", ")
+                        );
+                    }
+                    if !r.running.is_empty() {
+                        println!(
+                            "Still running: {}. They stop when their Claude Code session ends.",
+                            r.running.join(", ")
+                        );
+                    }
+                    if !yes {
+                        println!("Nothing removed yet. Run `eom uninstall --yes` to do it.");
+                    }
+                    println!("By hand:");
+                    for s in &r.next_steps {
+                        println!("  - {s}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+
+        Command::ShippedScripts => {
+            for s in eom::update::shipped_scripts() {
+                println!("{s}");
+            }
+            ExitCode::SUCCESS
+        }
 
         Command::Migrate { json } => match commands::migrate_all() {
             Ok(lines) => {

@@ -28,6 +28,7 @@ pub mod shipped;
 pub mod snapshot;
 pub mod store;
 pub mod templates;
+pub mod update;
 pub mod validate;
 pub mod wait;
 

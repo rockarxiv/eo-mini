@@ -11,11 +11,11 @@ EO Mini never starts an agent on its own; the one exception is a sealed review r
 
 ## Status
 
-Slices 1 to 6 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, the driver loop, commits with verification, the Claude Code plugin with its drive skill and its own implementer and reviewer agents, and wake lines that bring a quiet session back when an item needs it. Items run on `minimal.yaml`: EO Mini makes the item's worktree, an implementer subagent edits it and submits, EO Mini commits the work and runs your tests on that commit in a separate verify checkout, and a reviewer subagent reads the verified change. The item ends at `done`, with the branch at the verified commit, or waits for you at `needs-attention`.
+Phase 1, slices 1 to 7 of [`docs/slices.md`](docs/slices.md), is built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, the driver loop, commits with verification, the Claude Code plugin with its drive skill and its own implementer and reviewer agents, wake lines that bring a quiet session back when an item needs it, and release builds with `eom self-update` and `eom uninstall`. Items run on `minimal.yaml`: EO Mini makes the item's worktree, an implementer subagent edits it and submits, EO Mini commits the work and runs your tests on that commit in a separate verify checkout, and a reviewer subagent reads the verified change. The item ends at `done`, with the branch at the verified commit, or waits for you at `needs-attention`.
 
 ### Try it
 
-Download `eom` for your machine from the latest [CI run](../../actions/workflows/ci.yml) (artifacts `eom-aarch64-apple-darwin`, `eom-x86_64-apple-darwin`, `eom-x86_64-unknown-linux-musl`), or build it with `cargo build --release`. Builds aren't signed until slice 7, so on macOS run `xattr -d com.apple.quarantine eom` once after unpacking.
+[`INSTALL.md`](INSTALL.md) walks an agent (or you) through installing a release build with its checksum, connecting Claude Code and setting up a project, with a check after each step. In short: `gh release download --repo rockarxiv/eo-mini --pattern "eom-<target>.tar.gz*"`, check it with `shasum -a 256 -c`, put `eom` in `~/.local/bin`, then:
 
 ```sh
 eom install                 # records where eom lives and brings every store up to date

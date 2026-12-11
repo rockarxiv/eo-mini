@@ -70,3 +70,17 @@ The `eom-wait` monitor starts when the session runs `/eom:eom-drive`. Check it:
 
 Without a monitor nothing is lost: `next` tells the session to wait with `eom job wait`, and calling `next` again any time picks the work up.
 
+## `eom self-update` fails
+
+- "can't run gh" or a `gh` error: install the GitHub CLI and run `gh auth login`; the repository is private, so downloads need the person's GitHub access.
+- "there's no release build for this machine": build from source as `INSTALL.md` step 2b says, then `eom install`.
+- "the checksum … doesn't match": the download is damaged or not the published file. Nothing was changed; try again, and if it keeps failing, don't install it.
+- "drops script versions that items in flight use": finish or cancel those items first. `--force` installs anyway; those items stop when their step runs the missing script, and their pipeline's failure route sends them to the person.
+- "the new eom is in place but `eom install` failed": run `eom install` yourself and read its message; the store may need `eom migrate`.
+
+After an update, Claude Code sessions keep running the old binary until they restart. Update the plugin too: `claude plugin marketplace update eo-mini`, then `claude plugin update eom@eo-mini`.
+
+## Tests run without a sandbox
+
+In this version, the project's test and setup commands run in the person's normal environment, with their network and files. Only the person's own requests reach the workers, so nothing from outside steers what runs. The OS sandbox for verify comes in phase 2.
+
