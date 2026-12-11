@@ -208,7 +208,7 @@ pub fn print_status(st: &Status) {
                 d.results.join(", ")
             );
         }
-        println!("Answer with: eom decide <id> <result> [--answer \"…\"] (from slice 3)");
+        println!("Answer with: eom decide <id> <result> [--answer \"…\"]");
     }
     if !st.uncommitted_rules.is_empty() {
         println!();

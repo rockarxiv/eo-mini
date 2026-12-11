@@ -1,0 +1,149 @@
+//! Helpers shared by the slice 2 tests: throwaway repositories with EO Mini
+//! set up, and an engine on them.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use eom::engine::Engine;
+use eom::project::{Found, Project};
+
+/// One data folder and git config for the whole test process. Tests set no
+/// environment of their own, so they can run in parallel.
+pub fn shared() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::write(
+            dir.join("gitconfig"),
+            "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+        // SAFETY: set once, before any test reads these, from inside the OnceLock.
+        unsafe {
+            std::env::set_var("EOM_DATA_DIR", dir.join("data"));
+            std::env::set_var("EOM_CONFIG_DIR", dir.join("config"));
+            std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("gitconfig"));
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::remove_var("EOM_CONTRACT_RANGE");
+        }
+        dir
+    })
+}
+
+pub fn eom_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eom"))
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    shared();
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+pub fn eom(dir: &Path, args: &[&str]) -> Output {
+    shared();
+    Command::new(eom_bin())
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+pub fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A repository with one commit, `eom init` run with `init_args`, and `eom/` committed.
+pub struct Repo {
+    _tmp: tempfile::TempDir,
+    pub dir: PathBuf,
+}
+
+impl Repo {
+    pub fn new(init_args: &[&str]) -> Repo {
+        shared();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "app\n").unwrap();
+        std::fs::write(dir.join("old.txt"), "to be deleted\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "first"]);
+        let mut args = vec!["init", "--yes", "--key-prefix", "APP"];
+        args.extend_from_slice(init_args);
+        let out = eom(&dir, &args);
+        assert!(out.status.success(), "{}", text(&out));
+        git(&dir, &["add", "eom"]);
+        git(&dir, &["commit", "-q", "-m", "eom"]);
+        Repo { _tmp: tmp, dir }
+    }
+
+    pub fn engine(&self) -> Engine {
+        let Found::Project(p) = Project::find(&self.dir) else {
+            panic!("not a project");
+        };
+        Engine::open(*p, eom_bin()).unwrap()
+    }
+
+    pub fn worktree(&self, key: &str) -> PathBuf {
+        self.dir.join(".eom").join("worktrees").join(key)
+    }
+}
+
+/// Polls `f` until it's true, for up to 30 seconds.
+pub fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// The item's step, read from the store without ticking.
+pub fn step(engine: &Engine, key: &str) -> Option<String> {
+    engine.item(key).unwrap().step
+}
+
+/// The one pending decision for `key`.
+pub fn decision(engine: &Engine, key: &str) -> String {
+    engine
+        .store
+        .pending_decisions()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item == key)
+        .map(|d| d.id)
+        .expect("a pending decision")
+}
+
+pub fn job_states(engine: &Engine, key: &str) -> Vec<(String, String)> {
+    engine
+        .detail(key)
+        .unwrap()
+        .jobs
+        .into_iter()
+        .map(|j| (j.kind, j.state))
+        .collect()
+}

@@ -1,0 +1,1447 @@
+//! Items, their routes through a pipeline, decisions and jobs (plan §4–§8).
+//!
+//! Every change happens in one `BEGIN IMMEDIATE` transaction on the store, so
+//! two eom processes never route the same item at once. Jobs run as detached
+//! processes (`eom job run`); any eom process that touches the store calls
+//! [`Engine::tick`] to finish the jobs that ended, notice the ones whose
+//! process is gone, and start the ones that are due.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::git;
+use crate::ids;
+use crate::jobs::{self, JobResult};
+use crate::pipeline::{self, Kind, Pipeline, Step};
+use crate::proc;
+use crate::project::{EOM_DIR, Project, WORKTREES_DIR};
+use crate::scripts::{self, ScriptRef};
+use crate::shipped::{self, Input, ItemRef, RepoRef};
+use crate::snapshot::{self, Rules};
+use crate::store::{ItemSummary, PendingDecision, Store};
+use crate::validate;
+
+/// A running job with no process recorded for this long is taken as dead.
+pub const UNRECORDED_GRACE_MS: i64 = 30_000;
+/// Cleanup waits this long after a worker's last call, so it doesn't pull the
+/// worktree out from under a worker that hasn't noticed the cancel yet.
+pub const CLEANUP_DELAY_MS: i64 = 180_000;
+/// A job that's safe to repeat is started again once after its process dies.
+pub const MAX_STARTS: i64 = 2;
+
+pub struct Engine {
+    pub project: Project,
+    pub store: Store,
+    /// `<data>/projects/<id>-<hash>/`, where the store and job files live.
+    pub data_dir: PathBuf,
+    /// The eom binary that runs jobs.
+    pub eom_bin: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Item {
+    #[serde(skip)]
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub pipeline: String,
+    #[serde(skip)]
+    pub snapshot_id: Option<i64>,
+    pub state: String,
+    pub step: Option<String>,
+    pub outcome: Option<String>,
+    pub return_step: Option<String>,
+    pub step_attempts: i64,
+    pub cycles: i64,
+    pub parked: bool,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub base_commit: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub ended_at: Option<String>,
+}
+
+const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
+    return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
+    created_at, updated_at, ended_at";
+
+fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?,
+        key: r.get(1)?,
+        title: r.get(2)?,
+        body: r.get(3)?,
+        pipeline: r.get(4)?,
+        snapshot_id: r.get(5)?,
+        state: r.get(6)?,
+        step: r.get(7)?,
+        outcome: r.get(8)?,
+        return_step: r.get(9)?,
+        step_attempts: r.get(10)?,
+        cycles: r.get(11)?,
+        parked: r.get::<_, i64>(12)? != 0,
+        branch: r.get(13)?,
+        worktree: r.get(14)?,
+        base_commit: r.get(15)?,
+        created_at: ids::format_ms(r.get(16)?),
+        updated_at: ids::format_ms(r.get(17)?),
+        ended_at: r.get::<_, Option<i64>>(18)?.map(ids::format_ms),
+    })
+}
+
+/// What `item_create` takes.
+#[derive(Debug, Clone, Default)]
+pub struct NewItem {
+    pub title: String,
+    pub body: String,
+    pub pipeline: Option<String>,
+    pub request_id: Option<String>,
+    pub blocked_by: Vec<String>,
+    pub driver_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Created {
+    pub key: String,
+    /// False when `request_id` matched an item made earlier.
+    pub created: bool,
+    pub pipeline: String,
+    pub step: Option<String>,
+    pub base_commit: Option<String>,
+    /// Where the rules came from: `commit` or `working_tree`.
+    pub rules_from: String,
+    pub waiting_on: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Cancelled {
+    pub key: String,
+    pub step: Option<String>,
+    pub cleanup: Vec<String>,
+    /// When the cleanup job may start, if it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_after: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Decided {
+    pub decision: String,
+    pub item: String,
+    pub result: String,
+    pub step: Option<String>,
+    pub state: String,
+    pub waiting_on: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntryView {
+    pub step: String,
+    pub from_step: Option<String>,
+    pub result: String,
+    pub kind: String,
+    pub payload: Value,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobView {
+    pub id: String,
+    pub kind: String,
+    pub step: Option<String>,
+    pub state: String,
+    pub attempt: i64,
+    pub result: Option<String>,
+    pub created_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Detail {
+    #[serde(flatten)]
+    pub item: Item,
+    pub waiting_on: String,
+    pub entries: Vec<EntryView>,
+    pub decisions: Vec<PendingDecision>,
+    pub jobs: Vec<JobView>,
+    pub archives: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectStatus {
+    pub project_id: String,
+    pub key_prefix: String,
+    pub base_branch: String,
+    pub items: Vec<ItemSummary>,
+    pub pending_decisions: Vec<PendingDecision>,
+    pub recently_ended: Vec<Ended>,
+    pub running_jobs: Vec<JobView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Ended {
+    pub key: String,
+    pub title: String,
+    pub outcome: Option<String>,
+    pub ended_at: Option<String>,
+}
+
+/// What one [`Engine::tick`] did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Tick {
+    pub finished: Vec<String>,
+    pub dead: Vec<String>,
+    pub retried: Vec<String>,
+    pub started: Vec<String>,
+}
+
+/// One row of the jobs table.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: String,
+    pub item_id: Option<i64>,
+    pub kind: String,
+    pub spec: Value,
+    pub state: String,
+    pub not_before: Option<i64>,
+    pub safe_to_repeat: bool,
+    pub attempt: i64,
+    pub time_limit_secs: Option<i64>,
+    pub pid: Option<i64>,
+    pub pid_start_time: Option<i64>,
+    pub started_at: Option<i64>,
+}
+
+const JOB_COLUMNS: &str = "id, item_id, kind, spec, state, not_before, safe_to_repeat, attempt,
+    time_limit_secs, pid, pid_start_time, started_at";
+
+fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
+    let spec: String = r.get(3)?;
+    Ok(Job {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        kind: r.get(2)?,
+        spec: serde_json::from_str(&spec).unwrap_or(Value::Null),
+        state: r.get(4)?,
+        not_before: r.get(5)?,
+        safe_to_repeat: r.get::<_, i64>(6)? != 0,
+        attempt: r.get(7)?,
+        time_limit_secs: r.get(8)?,
+        pid: r.get(9)?,
+        pid_start_time: r.get(10)?,
+        started_at: r.get(11)?,
+    })
+}
+
+/// The pipeline and rules an item runs on.
+struct ItemRules {
+    rules: Rules,
+    pipeline: Pipeline,
+}
+
+impl Engine {
+    /// Opens the project's store. Runs no migrations.
+    pub fn open(project: Project, eom_bin: PathBuf) -> Result<Engine> {
+        let path = project.store_path()?;
+        if !path.exists() {
+            bail!("this project has no store yet; run `eom init` in the repository");
+        }
+        let store = Store::open(&path)?;
+        store.ensure_usable()?;
+        let data_dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("the store has no folder"))?
+            .to_path_buf();
+        Ok(Engine {
+            project,
+            store,
+            data_dir,
+            eom_bin,
+        })
+    }
+
+    pub fn jobs_dir(&self) -> PathBuf {
+        jobs::dir(&self.data_dir)
+    }
+
+    fn conn(&self) -> &Connection {
+        self.store.conn()
+    }
+
+    /// The repository's main checkout, where worktrees live.
+    pub fn main_toplevel(&self) -> PathBuf {
+        self.project
+            .repo
+            .main_toplevel
+            .clone()
+            .unwrap_or_else(|| self.project.repo.toplevel.clone())
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction.
+    fn tx<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn().execute_batch("BEGIN IMMEDIATE")?;
+        match f() {
+            Ok(v) => {
+                if let Err(e) = self.conn().execute_batch("COMMIT") {
+                    let _ = self.conn().execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn().execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    fn event(&self, item_id: Option<i64>, kind: &str, data: Value) -> Result<()> {
+        self.store.append_event(item_id, kind, &data)?;
+        Ok(())
+    }
+
+    // ---- drivers -------------------------------------------------------
+
+    /// Records the host session this process runs under, or finds its row.
+    pub fn register_driver(&self, host: Option<&proc::Info>) -> Result<String> {
+        let now = ids::now_ms();
+        let (pid, start, name) = match host {
+            Some(h) => (Some(h.pid as i64), Some(h.start), Some(h.name.clone())),
+            None => (None, None, None),
+        };
+        self.tx(|| {
+            if let (Some(pid), Some(start)) = (pid, start)
+                && let Some(id) = self
+                    .conn()
+                    .query_row(
+                        "SELECT id FROM drivers WHERE pid = ?1 AND pid_start_time = ?2 AND ended_at IS NULL",
+                        params![pid, start],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                self.conn().execute(
+                    "UPDATE drivers SET last_seen_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                return Ok(id);
+            }
+            let id = ids::random_id("dr_", 10);
+            self.conn().execute(
+                "INSERT INTO drivers (id, kind, host, pid, pid_start_time, created_at, last_seen_at)
+                 VALUES (?1, 'interactive', ?2, ?3, ?4, ?5, ?5)",
+                params![id, name, pid, start, now],
+            )?;
+            self.event(None, "driver_started", json!({ "driver": id, "host": name, "pid": pid }))?;
+            Ok(id)
+        })
+    }
+
+    // ---- items ----------------------------------------------------------
+
+    pub fn item(&self, key: &str) -> Result<Item> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE key = ?1"),
+                [key],
+                item_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("there's no item {key}; `eom status` lists them"))
+    }
+
+    fn item_by_id(&self, id: i64) -> Result<Item> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"),
+            [id],
+            item_from_row,
+        )?)
+    }
+
+    fn item_rules(&self, item: &Item) -> Result<ItemRules> {
+        let id = item
+            .snapshot_id
+            .ok_or_else(|| anyhow!("{} has no rules recorded", item.key))?;
+        let rules = snapshot::load(self.conn(), id)?;
+        let pipeline = rules.pipeline(&item.pipeline)?;
+        Ok(ItemRules { rules, pipeline })
+    }
+
+    /// Creates an item and sends it into its pipeline's first step.
+    pub fn create_item(&self, new: &NewItem) -> Result<Created> {
+        let title = new.title.trim();
+        if title.is_empty() {
+            bail!("the item needs a title");
+        }
+        if title.chars().count() > 200 || title.contains('\n') {
+            bail!("the title must be one line of at most 200 characters; put the rest in the body");
+        }
+        if !new.blocked_by.is_empty() {
+            bail!(
+                "blocked_by starts working in phase 2; create this item once the items it waits on are done"
+            );
+        }
+        if let Some(rid) = new.request_id.as_deref().filter(|r| !r.is_empty()) {
+            let found: Option<String> = self
+                .conn()
+                .query_row("SELECT key FROM items WHERE request_id = ?1", [rid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(key) = found {
+                let item = self.item(&key)?;
+                return Ok(Created {
+                    waiting_on: self.waiting_on(&item)?,
+                    key,
+                    created: false,
+                    pipeline: item.pipeline,
+                    step: item.step,
+                    base_commit: item.base_commit,
+                    rules_from: "commit".into(),
+                    notes: vec![
+                        "An item with this request_id exists already; nothing new was made.".into(),
+                    ],
+                });
+            }
+        }
+
+        let base = self.project.config.base_branch.clone();
+        let top = self.main_toplevel();
+        let base_commit = git::try_run(
+            &top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{base}^{{commit}}"),
+            ],
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "the base branch {base} doesn't exist in this repository; create it, or change base_branch in eom/project.yaml"
+            )
+        })?;
+        let mut rules = snapshot::take(
+            &self.project.repo,
+            &self.project.eom_dir,
+            Some(&base_commit),
+        )?;
+        let config = rules.config()?;
+        let name = new
+            .pipeline
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(config.default_pipeline.clone());
+        let Some(src) = rules.pipelines.get(&name).cloned() else {
+            let in_tree = self
+                .project
+                .eom_dir
+                .join("pipelines")
+                .join(format!("{name}.yaml"))
+                .is_file();
+            if in_tree && rules.source == snapshot::Source::Commit {
+                bail!(
+                    "{EOM_DIR}/pipelines/{name}.yaml isn't committed on {base}. Items take their rules from the base branch: commit it there, then try again"
+                );
+            }
+            let known: Vec<&String> = rules.pipelines.keys().collect();
+            bail!(
+                "there's no pipeline `{name}`; the pipelines are: {}",
+                known
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        let actions = rules.actions();
+        let ctx = validate::Context {
+            actions: &actions,
+            project: Some(&config),
+        };
+        let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
+        if let Some(f) = validate::validate_pipeline(&file, &src, &ctx)
+            .into_iter()
+            .find(|f| f.severity == validate::Severity::Error)
+        {
+            bail!("{file} has problems, so no item was made; run `eom validate`. First: {f}");
+        }
+        let pipeline = Pipeline::parse(&src)?;
+        check_runnable(&name, &pipeline)?;
+        rules.record_scripts(&pipeline);
+        let first = pipeline
+            .steps
+            .first()
+            .ok_or_else(|| anyhow!("{file} has no steps"))?
+            .id
+            .clone();
+        let mut notes = Vec::new();
+        if rules.source == snapshot::Source::WorkingTree {
+            notes.push(format!(
+                "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
+            ));
+        }
+        let rules_from = match rules.source {
+            snapshot::Source::Commit => "commit",
+            snapshot::Source::WorkingTree => "working_tree",
+        };
+
+        let key = self.tx(|| {
+            let snapshot_id = snapshot::save(self.conn(), &rules)?;
+            let prefix = &self.project.config.key_prefix;
+            let mut n: i64 = self
+                .store
+                .meta("next_item_number")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let mut key = format!("{prefix}-{n}");
+            while self.store.item_exists(&key)? {
+                n += 1;
+                key = format!("{prefix}-{n}");
+            }
+            self.store
+                .set_meta("next_item_number", &(n + 1).to_string())?;
+            let worktree = top.join(WORKTREES_DIR).join("worktrees").join(&key);
+            let branch = format!("eom/{key}");
+            let now = ids::now_ms();
+            self.conn().execute(
+                "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
+                    request_id, branch, worktree_path, base_commit, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![
+                    key,
+                    title,
+                    new.body,
+                    name,
+                    snapshot_id,
+                    new.driver_id,
+                    new.request_id.as_deref().filter(|r| !r.is_empty()),
+                    branch,
+                    worktree.to_string_lossy(),
+                    base_commit,
+                    now
+                ],
+            )?;
+            let id = self.conn().last_insert_rowid();
+            self.event(
+                Some(id),
+                "item_created",
+                json!({
+                    "title": title,
+                    "pipeline": name,
+                    "base_commit": base_commit,
+                    "rules_from": rules_from,
+                    "driver": new.driver_id,
+                }),
+            )?;
+            self.enter(id, None, &first, "created", "first_run", json!({}))?;
+            Ok(key)
+        })?;
+
+        if let Err(e) = self.tick() {
+            notes.push(format!("The item's first job didn't start: {e:#}"));
+        }
+        let item = self.item(&key)?;
+        Ok(Created {
+            waiting_on: self.waiting_on(&item)?,
+            key,
+            created: true,
+            pipeline: name,
+            step: item.step,
+            base_commit: item.base_commit,
+            rules_from: rules_from.to_string(),
+            notes,
+        })
+    }
+
+    /// Routes an item from `from` by `result`.
+    fn route(
+        &self,
+        item_id: i64,
+        from: &str,
+        result: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        let ir = self.item_rules(&item)?;
+        let step = ir.pipeline.step(from).ok_or_else(|| {
+            anyhow!(
+                "{} is on a step its pipeline doesn't have ({from})",
+                item.key
+            )
+        })?;
+        let Some(target) = step.routes.get(result) else {
+            self.conn().execute(
+                "UPDATE items SET parked = 1, updated_at = ?1 WHERE id = ?2",
+                params![ids::now_ms(), item_id],
+            )?;
+            self.event(
+                Some(item_id),
+                "no_route",
+                json!({ "step": from, "result": result, "payload": payload }),
+            )?;
+            return Ok(());
+        };
+        let target = if target == pipeline::RETURN {
+            item.return_step
+                .clone()
+                .filter(|s| ir.pipeline.step(s).is_some())
+                .unwrap_or_else(|| ir.pipeline.steps[0].id.clone())
+        } else {
+            target.clone()
+        };
+        self.enter(item_id, Some(from), &target, result, kind, payload)
+    }
+
+    /// Puts an item on step `to` and starts what that step does.
+    fn enter(
+        &self,
+        item_id: i64,
+        from: Option<&str>,
+        to: &str,
+        result: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        let ir = self.item_rules(&item)?;
+        let step = ir
+            .pipeline
+            .step(to)
+            .ok_or_else(|| anyhow!("{}'s pipeline has no step {to}", item.key))?
+            .clone();
+        let index = |id: &str| ir.pipeline.steps.iter().position(|s| s.id == id);
+        let step_attempts = if item.step.as_deref() == Some(to) {
+            item.step_attempts + 1
+        } else {
+            0
+        };
+        let from_kind = from.and_then(|f| ir.pipeline.step(f)).and_then(Step::kind);
+        let cycles = if from_kind == Some(Kind::Person) {
+            0
+        } else if matches!((from.and_then(index), index(to)), (Some(a), Some(b)) if b < a) {
+            item.cycles + 1
+        } else {
+            item.cycles
+        };
+        let now = ids::now_ms();
+        self.conn().execute(
+            "UPDATE items SET step = ?1, return_step = ?2, step_attempts = ?3, cycles = ?4,
+                parked = 0, updated_at = ?5 WHERE id = ?6",
+            params![to, from, step_attempts, cycles, now, item_id],
+        )?;
+        self.conn().execute(
+            "INSERT INTO entries (item_id, step, from_step, result, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![item_id, to, from, result, kind, payload.to_string(), now],
+        )?;
+        self.event(
+            Some(item_id),
+            "routed",
+            json!({ "from": from, "to": to, "result": result }),
+        )?;
+
+        match step.kind() {
+            Some(Kind::Script) => {
+                let run = step.run.as_deref().unwrap_or_default();
+                let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
+                    bail!("{run} isn't a script this eom can run");
+                };
+                let input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
+                self.queue_job(
+                    Some(item_id),
+                    "script",
+                    &name,
+                    version,
+                    &step.id,
+                    &input,
+                    None,
+                )?;
+            }
+            Some(Kind::Person) => {
+                let results = step.results.clone().unwrap_or_default();
+                let question = step.question.clone().unwrap_or_else(|| {
+                    format!(
+                        "{} is waiting at {}. Choose one of: {}.",
+                        item.key,
+                        step.id,
+                        results.join(", ")
+                    )
+                });
+                let id = ids::random_id("d_", 8);
+                self.conn().execute(
+                    "INSERT INTO decisions (id, item_id, step, question, results, state, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+                    params![id, item_id, step.id, question, json!(results).to_string(), now],
+                )?;
+                self.event(
+                    Some(item_id),
+                    "decision_opened",
+                    json!({ "decision": id, "step": step.id, "results": results }),
+                )?;
+            }
+            Some(Kind::Done) => {
+                let outcome = step.outcome.clone().unwrap_or_else(|| "success".into());
+                let cleanup = step.cleanup.clone().unwrap_or_default();
+                self.end_item(&item, &ir.rules, &outcome, cleanup, None, now)?;
+            }
+            Some(Kind::Agent) => {
+                let token = ids::random_id("t_", 12);
+                self.conn().execute(
+                    "INSERT INTO orders (token_id, item_id, step, entry_id, state, created_at)
+                     VALUES (?1, ?2, ?3, (SELECT MAX(id) FROM entries WHERE item_id = ?2), 'open', ?4)",
+                    params![token, item_id, step.id, now],
+                )?;
+                self.event(Some(item_id), "order_opened", json!({ "step": step.id }))?;
+            }
+            Some(Kind::Watch) | None => {
+                bail!("{} steps aren't runnable in this eom yet", step.kind);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends an item: stale decisions, fenced orders, cancelled jobs, and its
+    /// cleanup queued. Runs inside a transaction.
+    fn end_item(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        outcome: &str,
+        cleanup: Vec<String>,
+        reason: Option<&str>,
+        cleanup_not_before: i64,
+    ) -> Result<()> {
+        let now = ids::now_ms();
+        self.conn().execute(
+            "UPDATE items SET state = 'done', outcome = ?1, ended_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![outcome, now, item.id],
+        )?;
+        self.conn().execute(
+            "UPDATE decisions SET state = 'stale' WHERE item_id = ?1 AND state IN ('pending', 'relayed')",
+            [item.id],
+        )?;
+        self.conn().execute(
+            "UPDATE orders SET state = 'fenced', ended_at = ?1
+             WHERE item_id = ?2 AND state IN ('open', 'leased', 'release_pending', 'asked')",
+            params![now, item.id],
+        )?;
+        self.conn().execute(
+            "UPDATE jobs SET state = 'cancelled', ended_at = ?1
+             WHERE item_id = ?2 AND state = 'queued' AND kind != 'cleanup'",
+            params![now, item.id],
+        )?;
+        self.event(
+            Some(item.id),
+            "item_ended",
+            json!({ "outcome": outcome, "cleanup": cleanup }),
+        )?;
+        if !cleanup.is_empty() {
+            let input = self.script_input(item, rules, cleanup, reason)?;
+            let step = item.step.clone().unwrap_or_default();
+            self.queue_job(
+                Some(item.id),
+                "cleanup",
+                "cleanup",
+                1,
+                &step,
+                &input,
+                Some(cleanup_not_before),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn script_input(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        remove: Vec<String>,
+        reason: Option<&str>,
+    ) -> Result<Input> {
+        let config = rules.config()?;
+        Ok(Input {
+            item: ItemRef {
+                key: item.key.clone(),
+                title: item.title.clone(),
+            },
+            repo: RepoRef {
+                toplevel: self.main_toplevel(),
+                common_dir: self.project.repo.common_dir.clone(),
+            },
+            worktree: item.worktree.clone().map(PathBuf::from).unwrap_or_default(),
+            branch: item.branch.clone().unwrap_or_default(),
+            base_commit: item.base_commit.clone(),
+            setup_cmd: config.setup_cmd.clone(),
+            copy: config.verify.copy.clone(),
+            remove,
+            reason: reason.map(str::to_string),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_job(
+        &self,
+        item_id: Option<i64>,
+        kind: &str,
+        script: &str,
+        version: u32,
+        step: &str,
+        input: &Input,
+        not_before: Option<i64>,
+    ) -> Result<String> {
+        let manifest = scripts::shipped(script, version)
+            .ok_or_else(|| anyhow!("this eom has no script eom:{script}@{version}"))?;
+        let id = ids::random_id("j_", 12);
+        let spec = json!({
+            "script": script,
+            "version": version,
+            "step": step,
+            "input": input,
+        });
+        let now = ids::now_ms();
+        self.conn().execute(
+            "INSERT INTO jobs (id, item_id, kind, spec, state, not_before, safe_to_repeat,
+                time_limit_secs, result_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                item_id,
+                kind,
+                spec.to_string(),
+                not_before.unwrap_or(now),
+                manifest.safe_to_repeat as i64,
+                manifest.time_limit_secs as i64,
+                jobs::result_path(&self.data_dir, &id).to_string_lossy(),
+                now
+            ],
+        )?;
+        self.event(
+            item_id,
+            "job_queued",
+            json!({ "job": id, "kind": kind, "script": format!("eom:{script}@{version}"), "step": step }),
+        )?;
+        Ok(id)
+    }
+
+    /// Cancels an open item: its work stops, it ends as abandoned, and its
+    /// cleanup archives the worktree before removing it.
+    pub fn cancel_item(
+        &self,
+        key: &str,
+        reason: Option<&str>,
+        quote: Option<&str>,
+    ) -> Result<Cancelled> {
+        let item = self.item(key)?;
+        if item.state == "done" {
+            bail!(
+                "{key} already ended ({}); there's nothing to cancel",
+                item.outcome.as_deref().unwrap_or("done")
+            );
+        }
+        let ir = self.item_rules(&item)?;
+        let abandoned = ir
+            .pipeline
+            .steps
+            .iter()
+            .find(|s| s.kind() == Some(Kind::Done) && s.outcome.as_deref() == Some("abandoned"))
+            .cloned();
+        let cleanup = abandoned
+            .as_ref()
+            .and_then(|s| s.cleanup.clone())
+            .unwrap_or_else(|| vec!["worktree".to_string()]);
+        let now = ids::now_ms();
+        let mut to_kill: Vec<u32> = Vec::new();
+        let mut not_before = now;
+        self.tx(|| {
+            let last_call: Option<i64> = self.conn().query_row(
+                "SELECT MAX(last_worker_call_at) FROM orders WHERE item_id = ?1",
+                [item.id],
+                |r| r.get(0),
+            )?;
+            if let Some(t) = last_call
+                && t + CLEANUP_DELAY_MS > now
+            {
+                not_before = t + CLEANUP_DELAY_MS;
+            }
+            let mut stmt = self.conn().prepare(
+                "SELECT pid FROM jobs WHERE item_id = ?1 AND state = 'running' AND pid IS NOT NULL",
+            )?;
+            to_kill = stmt
+                .query_map([item.id], |r| r.get::<_, i64>(0))?
+                .filter_map(|p| p.ok())
+                .map(|p| p as u32)
+                .collect();
+            drop(stmt);
+            self.conn().execute(
+                "UPDATE jobs SET state = 'cancelled', ended_at = ?1
+                 WHERE item_id = ?2 AND state IN ('queued', 'running')",
+                params![now, item.id],
+            )?;
+            let to = abandoned.as_ref().map(|s| s.id.clone());
+            self.conn().execute(
+                "UPDATE items SET step = COALESCE(?1, step), updated_at = ?2 WHERE id = ?3",
+                params![to, now, item.id],
+            )?;
+            self.conn().execute(
+                "INSERT INTO entries (item_id, step, from_step, result, kind, payload, created_at)
+                 VALUES (?1, ?2, ?3, 'cancelled', 'cancel', ?4, ?5)",
+                params![
+                    item.id,
+                    to.clone().or(item.step.clone()).unwrap_or_default(),
+                    item.step,
+                    json!({ "reason": reason, "quote": quote }).to_string(),
+                    now
+                ],
+            )?;
+            self.event(
+                Some(item.id),
+                "cancelled",
+                json!({ "from": item.step, "reason": reason, "quote": quote }),
+            )?;
+            let item = self.item_by_id(item.id)?;
+            self.end_item(
+                &item,
+                &ir.rules,
+                "abandoned",
+                cleanup.clone(),
+                reason,
+                not_before,
+            )
+        })?;
+        for pid in &to_kill {
+            proc::kill_group(*pid, proc::SIGTERM);
+        }
+        // Give the stopped jobs a moment to exit before the cleanup starts.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while to_kill.iter().any(|p| proc::alive(*p, None)) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = self.tick();
+        let item = self.item(key)?;
+        let delayed = not_before > now;
+        let message = if delayed {
+            format!(
+                "{key} is cancelled. A worker called recently, so its cleanup waits until {} before it archives and removes the worktree.",
+                ids::format_ms(not_before)
+            )
+        } else {
+            format!(
+                "{key} is cancelled. Its cleanup archives the worktree under refs/eom/archive/{key}/ before removing anything."
+            )
+        };
+        Ok(Cancelled {
+            key: key.to_string(),
+            step: item.step,
+            cleanup,
+            cleanup_after: delayed.then(|| ids::format_ms(not_before)),
+            message,
+        })
+    }
+
+    /// Records a person's decision and routes the item by it.
+    pub fn decide(
+        &self,
+        id: &str,
+        result: &str,
+        answer: Option<&str>,
+        channel: &str,
+    ) -> Result<Decided> {
+        let row: Option<(i64, String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT item_id, step, results, state FROM decisions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((item_id, step, results, state)) = row else {
+            bail!("there's no decision {id}; `eom status` lists the ones waiting");
+        };
+        let results: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
+        match state.as_str() {
+            "pending" | "relayed" => {}
+            "decided" => bail!("decision {id} was already made"),
+            _ => bail!("decision {id} no longer applies; its item moved on"),
+        }
+        if !results.iter().any(|r| r == result) {
+            bail!(
+                "`{result}` isn't one of this decision's results; choose one of: {}",
+                results.join(", ")
+            );
+        }
+        self.tx(|| {
+            let changed = self.conn().execute(
+                "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4
+                 WHERE id = ?5 AND state IN ('pending', 'relayed')",
+                params![result, answer, channel, ids::now_ms(), id],
+            )?;
+            if changed == 0 {
+                bail!("decision {id} was made by someone else just now");
+            }
+            self.event(
+                Some(item_id),
+                "decided",
+                json!({ "decision": id, "result": result, "channel": channel }),
+            )?;
+            let item = self.item_by_id(item_id)?;
+            if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
+                self.route(
+                    item_id,
+                    &step,
+                    result,
+                    "decision",
+                    json!({ "decision": id, "answer": answer }),
+                )?;
+            }
+            Ok(())
+        })?;
+        let _ = self.tick();
+        let item = self.item_by_id(item_id)?;
+        Ok(Decided {
+            decision: id.to_string(),
+            waiting_on: self.waiting_on(&item)?,
+            item: item.key,
+            result: result.to_string(),
+            step: item.step,
+            state: item.state,
+        })
+    }
+
+    /// What an item waits on, in a few words.
+    pub fn waiting_on(&self, item: &Item) -> Result<String> {
+        if item.state == "done" {
+            let cleaning: Option<String> = self
+                .conn()
+                .query_row(
+                    "SELECT state FROM jobs WHERE item_id = ?1 AND kind = 'cleanup' AND state IN ('queued', 'running') LIMIT 1",
+                    [item.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            return Ok(match cleaning {
+                Some(_) => "EO Mini (cleanup)".to_string(),
+                None => "nothing; it ended".to_string(),
+            });
+        }
+        if item.parked {
+            return Ok("you: it has no route for its last result; see `eom log`".to_string());
+        }
+        Ok(self
+            .store
+            .open_items()?
+            .into_iter()
+            .find(|i| i.key == item.key)
+            .map(|i| i.waiting_on)
+            .unwrap_or_else(|| "nothing yet".into()))
+    }
+
+    pub fn detail(&self, key: &str) -> Result<Detail> {
+        let item = self.item(key)?;
+        let mut stmt = self.conn().prepare(
+            "SELECT step, from_step, result, kind, payload, created_at FROM entries WHERE item_id = ?1 ORDER BY id",
+        )?;
+        let entries = stmt
+            .query_map([item.id], |r| {
+                let payload: String = r.get(4)?;
+                Ok(EntryView {
+                    step: r.get(0)?,
+                    from_step: r.get(1)?,
+                    result: r.get(2)?,
+                    kind: r.get(3)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    at: ids::format_ms(r.get(5)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let decisions = self
+            .store
+            .pending_decisions()?
+            .into_iter()
+            .filter(|d| d.item == item.key)
+            .collect();
+        let jobs = self.job_views(Some(item.id), false)?;
+        let repo = git::Safe::worktree(&self.project.repo.common_dir, &self.main_toplevel());
+        let archives = crate::shipped::cleanup::archive_refs(&repo, &item.key)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        Ok(Detail {
+            waiting_on: self.waiting_on(&item)?,
+            item,
+            entries,
+            decisions,
+            jobs,
+            archives,
+        })
+    }
+
+    fn job_views(&self, item_id: Option<i64>, running_only: bool) -> Result<Vec<JobView>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, kind, spec, state, attempt, result, created_at, ended_at FROM jobs
+             WHERE (?1 IS NULL OR item_id = ?1) AND (?2 = 0 OR state IN ('queued', 'running'))
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![item_id, running_only as i64], |r| {
+            let spec: String = r.get(2)?;
+            let spec: Value = serde_json::from_str(&spec).unwrap_or(Value::Null);
+            Ok(JobView {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                step: spec["step"].as_str().map(str::to_string),
+                state: r.get(3)?,
+                attempt: r.get(4)?,
+                result: r.get(5)?,
+                created_at: ids::format_ms(r.get(6)?),
+                ended_at: r.get::<_, Option<i64>>(7)?.map(ids::format_ms),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn status(&self) -> Result<ProjectStatus> {
+        let mut stmt = self.conn().prepare(
+            "SELECT key, title, outcome, ended_at FROM items WHERE state = 'done' ORDER BY ended_at DESC LIMIT 5",
+        )?;
+        let recently_ended = stmt
+            .query_map([], |r| {
+                Ok(Ended {
+                    key: r.get(0)?,
+                    title: r.get(1)?,
+                    outcome: r.get(2)?,
+                    ended_at: r.get::<_, Option<i64>>(3)?.map(ids::format_ms),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        Ok(ProjectStatus {
+            project_id: self.project.config.project_id.clone(),
+            key_prefix: self.project.config.key_prefix.clone(),
+            base_branch: self.project.config.base_branch.clone(),
+            items: self.store.open_items()?,
+            pending_decisions: self.store.pending_decisions()?,
+            recently_ended,
+            running_jobs: self.job_views(None, true)?,
+        })
+    }
+
+    // ---- jobs ------------------------------------------------------------
+
+    pub fn job(&self, id: &str) -> Result<Option<Job>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"),
+                [id],
+                job_from_row,
+            )
+            .optional()?)
+    }
+
+    fn jobs_in(&self, state: &str) -> Result<Vec<Job>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([state], job_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Finishes jobs that ended, notices the ones whose process is gone or
+    /// that ran past their limit, and starts the ones that are due.
+    pub fn tick(&self) -> Result<Tick> {
+        self.tick_at(ids::now_ms())
+    }
+
+    pub fn tick_at(&self, now: i64) -> Result<Tick> {
+        let mut t = Tick::default();
+        for job in self.jobs_in("running")? {
+            if let Some(res) = jobs::read_result(&self.data_dir, &job.id) {
+                if self.finish_job(&job, &res)? {
+                    t.finished.push(job.id.clone());
+                }
+                continue;
+            }
+            let limit_ms = job.time_limit_secs.unwrap_or(3600) * 1000;
+            let started = job.started_at.unwrap_or(now);
+            let gone = match job.pid {
+                Some(pid) => !proc::alive(pid as u32, job.pid_start_time),
+                None => now - started > UNRECORDED_GRACE_MS,
+            };
+            if gone {
+                // It may have written its result just before exiting.
+                if let Some(res) = jobs::read_result(&self.data_dir, &job.id) {
+                    if self.finish_job(&job, &res)? {
+                        t.finished.push(job.id.clone());
+                    }
+                    continue;
+                }
+                match self.job_died(&job)? {
+                    Some(true) => t.retried.push(job.id.clone()),
+                    Some(false) => t.dead.push(job.id.clone()),
+                    None => {}
+                }
+            } else if now - started > limit_ms + 30_000 {
+                if let Some(pid) = job.pid {
+                    proc::kill_group(pid as u32, proc::SIGKILL);
+                }
+                let res = JobResult::failure(
+                    &job.id,
+                    format!(
+                        "the job ran past its {}-second limit and was stopped",
+                        limit_ms / 1000
+                    ),
+                );
+                if self.finish_job(&job, &res)? {
+                    t.dead.push(job.id.clone());
+                }
+            }
+        }
+        t.started = self.start_due(now)?;
+        Ok(t)
+    }
+
+    /// Records a job's result and routes its item. Returns false when another
+    /// process got there first.
+    fn finish_job(&self, job: &Job, res: &JobResult) -> Result<bool> {
+        let script = job.spec["script"].as_str().unwrap_or_default().to_string();
+        let version = job.spec["version"].as_u64().unwrap_or(0) as u32;
+        let step = job.spec["step"].as_str().unwrap_or_default().to_string();
+        let manifest = scripts::shipped(&script, version);
+        let (result, comment, entry) = match &res.output {
+            Some(o) => {
+                let known = o.result == pipeline::FAILED
+                    || manifest.is_some_and(|m| m.results.contains(&o.result.as_str()));
+                if known {
+                    (o.result.clone(), o.comment.clone(), o.entry.clone())
+                } else {
+                    (
+                        pipeline::FAILED.to_string(),
+                        Some(format!(
+                            "the script answered `{}`, which it doesn't declare",
+                            o.result
+                        )),
+                        o.entry.clone(),
+                    )
+                }
+            }
+            None => (
+                pipeline::FAILED.to_string(),
+                Some(
+                    res.error
+                        .clone()
+                        .unwrap_or_else(|| "the script gave no result".to_string()),
+                ),
+                Value::Null,
+            ),
+        };
+        let state = if res.output.is_some() {
+            "done"
+        } else {
+            "failed"
+        };
+        self.tx(|| {
+            let changed = self.conn().execute(
+                "UPDATE jobs SET state = ?1, exit_status = ?2, result = ?3, ended_at = ?4
+                 WHERE id = ?5 AND state = 'running'",
+                params![state, res.exit_status, result, ids::now_ms(), job.id],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            self.event(
+                job.item_id,
+                "job_finished",
+                json!({ "job": job.id, "kind": job.kind, "result": result, "comment": comment, "entry": entry }),
+            )?;
+            if job.kind == "script"
+                && let Some(item_id) = job.item_id
+            {
+                let item = self.item_by_id(item_id)?;
+                if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
+                    self.route(
+                        item_id,
+                        &step,
+                        &result,
+                        "script",
+                        json!({ "job": job.id, "comment": comment, "entry": entry }),
+                    )?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// A running job's process is gone without a result. Starts it again once
+    /// when it's safe to repeat (`Some(true)`), otherwise fails it
+    /// (`Some(false)`). `None` when another process handled it.
+    fn job_died(&self, job: &Job) -> Result<Option<bool>> {
+        if job.safe_to_repeat && job.attempt < MAX_STARTS {
+            let changed = self.tx(|| {
+                let n = self.conn().execute(
+                    "UPDATE jobs SET state = 'queued', pid = NULL, pid_start_time = NULL,
+                        started_at = NULL, not_before = ?1
+                     WHERE id = ?2 AND state = 'running'",
+                    params![ids::now_ms(), job.id],
+                )?;
+                if n > 0 {
+                    self.event(
+                        job.item_id,
+                        "job_retried",
+                        json!({ "job": job.id, "attempt": job.attempt, "why": "its process is gone and it left no result" }),
+                    )?;
+                }
+                Ok(n)
+            })?;
+            return Ok((changed > 0).then_some(true));
+        }
+        let res = JobResult::failure(
+            &job.id,
+            "the job's process is gone and it left no result".to_string(),
+        );
+        let finished = self.finish_job(job, &res)?;
+        if finished {
+            self.conn().execute(
+                "UPDATE jobs SET state = 'dead' WHERE id = ?1 AND state = 'failed'",
+                [&job.id],
+            )?;
+        }
+        Ok(finished.then_some(false))
+    }
+
+    /// Starts queued jobs whose time has come.
+    fn start_due(&self, now: i64) -> Result<Vec<String>> {
+        let due: Vec<Job> = self
+            .jobs_in("queued")?
+            .into_iter()
+            .filter(|j| j.not_before.is_none_or(|t| t <= now))
+            .collect();
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.jobs_dir();
+        jobs::probe_writable(&dir)?;
+        let mut started = Vec::new();
+        for job in due {
+            let claimed = self.conn().execute(
+                "UPDATE jobs SET state = 'running', attempt = attempt + 1, started_at = ?1,
+                    pid = NULL, pid_start_time = NULL
+                 WHERE id = ?2 AND state = 'queued'",
+                params![now, job.id],
+            )?;
+            if claimed == 0 {
+                continue;
+            }
+            jobs::clear_files(&self.data_dir, &job.id);
+            match self.spawn_runner(&job.id) {
+                Ok((pid, start)) => {
+                    self.conn().execute(
+                        "UPDATE jobs SET pid = ?1, pid_start_time = ?2 WHERE id = ?3 AND pid IS NULL",
+                        params![pid as i64, start, job.id],
+                    )?;
+                    self.event(
+                        job.item_id,
+                        "job_started",
+                        json!({ "job": job.id, "kind": job.kind, "attempt": job.attempt + 1 }),
+                    )?;
+                    started.push(job.id.clone());
+                }
+                Err(e) => {
+                    let res = JobResult::failure(&job.id, format!("the job couldn't start: {e:#}"));
+                    let mut running = job.clone();
+                    running.state = "running".into();
+                    self.finish_job(&running, &res)?;
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    fn spawn_runner(&self, id: &str) -> Result<(u32, Option<i64>)> {
+        use std::os::unix::process::CommandExt;
+        let log = fs::File::create(jobs::log_path(&self.data_dir, id))
+            .context("can't create the job's log file")?;
+        let mut child = Command::new(&self.eom_bin)
+            .args(["job", "run", "--store"])
+            .arg(self.store.path())
+            .arg(id)
+            .current_dir(self.main_toplevel())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("can't start {}", self.eom_bin.display()))?;
+        let pid = child.id();
+        let start = proc::start_time(pid);
+        // Reap it when it ends, so a long-lived process doesn't collect zombies.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok((pid, start))
+    }
+}
+
+/// Refuses pipelines with steps this version can't run yet.
+fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
+    for s in &pipeline.steps {
+        match s.kind() {
+            Some(Kind::Agent) => bail!(
+                "pipeline `{name}` has agent steps (`{}`), which EO Mini runs from slice 3. Use the `try` pipeline for now",
+                s.id
+            ),
+            Some(Kind::Watch) => bail!(
+                "pipeline `{name}` has a watch step (`{}`), which EO Mini runs from phase 2",
+                s.id
+            ),
+            Some(Kind::Script) => {
+                let run = s.run.as_deref().unwrap_or_default();
+                match scripts::parse_run(run) {
+                    Ok(ScriptRef::Shipped { name: n, version })
+                        if shipped::runnable(&n, version) => {}
+                    Ok(ScriptRef::Shipped { .. }) => bail!(
+                        "pipeline `{name}` runs {run} at `{}`, which isn't runnable in this eom yet",
+                        s.id
+                    ),
+                    _ => bail!(
+                        "pipeline `{name}` runs the project script `{run}` at `{}`; project scripts run from phase 2",
+                        s.id
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every item key with an archive, and each archive's committer time (seconds).
+pub fn archives(common_dir: &Path, toplevel: &Path) -> Vec<(String, i64)> {
+    let repo = git::Safe::worktree(common_dir, toplevel);
+    let listing = repo
+        .try_run(&[
+            "for-each-ref",
+            "--format=%(refname) %(committerdate:unix)",
+            crate::shipped::cleanup::ARCHIVE_PREFIX,
+        ])
+        .unwrap_or_default();
+    listing
+        .lines()
+        .filter_map(|l| {
+            let (r, t) = l.rsplit_once(' ')?;
+            Some((r.to_string(), t.parse().ok()?))
+        })
+        .collect()
+}

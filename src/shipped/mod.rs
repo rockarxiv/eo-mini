@@ -1,0 +1,162 @@
+//! The scripts EO Mini ships, built into the binary (plan §10).
+//!
+//! Each runs as `eom script-run <name>@<version>` inside a job: one JSON object
+//! on stdin, one on stdout. Item text (titles, branch names) only ever reaches
+//! git as separate arguments, never through a shell.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+pub mod cleanup;
+pub mod worktree;
+
+/// The item a script works on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemRef {
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// The repository: its main checkout and its git common directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoRef {
+    pub toplevel: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+/// What a shipped script reads on stdin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Input {
+    pub item: ItemRef,
+    pub repo: RepoRef,
+    /// The item's worktree, inside the repository under `.eom/worktrees/`.
+    pub worktree: PathBuf,
+    /// The item's local branch.
+    pub branch: String,
+    /// The commit a new branch starts from.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// `project.yaml`'s setup command, run in the worktree.
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+    /// Untracked files copied from the main checkout (`verify.copy`).
+    #[serde(default)]
+    pub copy: Vec<String>,
+    /// For cleanup: what to remove after archiving (`worktree`, `branch`).
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// For cleanup: why the item ended, for the archive's message.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// What a shipped script writes on stdout.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Output {
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub entry: serde_json::Value,
+}
+
+impl Output {
+    pub fn ok(result: &str, entry: serde_json::Value) -> Output {
+        Output {
+            result: result.to_string(),
+            comment: None,
+            entry,
+        }
+    }
+
+    pub fn failed(comment: impl Into<String>, entry: serde_json::Value) -> Output {
+        Output {
+            result: crate::pipeline::FAILED.to_string(),
+            comment: Some(comment.into()),
+            entry,
+        }
+    }
+}
+
+/// Runs a shipped script in this process.
+pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
+    Ok(match (name, version) {
+        ("worktree", 1) => worktree::run(input),
+        ("cleanup", 1) => cleanup::run(input),
+        _ => {
+            if crate::scripts::shipped(name, version).is_some() {
+                bail!("eom:{name}@{version} isn't runnable in this version of eom yet");
+            }
+            bail!("this eom has no script eom:{name}@{version}");
+        }
+    })
+}
+
+/// The shipped scripts this binary can run.
+pub const RUNNABLE: &[(&str, u32)] = &[("worktree", 1), ("cleanup", 1)];
+
+pub fn runnable(name: &str, version: u32) -> bool {
+    RUNNABLE.contains(&(name, version))
+}
+
+/// The admin folder under `<common>/worktrees/` that belongs to the worktree
+/// at `path`, found from git's side (its `gitdir` file), not from the
+/// worktree's own `.git` file, which a worker could rewrite.
+pub fn find_admin_dir(common_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let want = path.join(".git");
+    let want_real = std::fs::canonicalize(path).ok().map(|p| p.join(".git"));
+    let rd = std::fs::read_dir(common_dir.join("worktrees")).ok()?;
+    for e in rd.filter_map(|e| e.ok()) {
+        let admin = e.path();
+        let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else {
+            continue;
+        };
+        let gitdir = PathBuf::from(gitdir.trim());
+        let real = std::fs::canonicalize(&gitdir).ok();
+        if gitdir == want || (real.is_some() && real == want_real) {
+            return Some(admin);
+        }
+    }
+    None
+}
+
+/// Checks that the worktree's `.git` file still points at its admin folder.
+pub fn check_pointer(path: &Path, admin: &Path) -> Result<()> {
+    let file = path.join(".git");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let Some(target) = text.trim().strip_prefix("gitdir:") else {
+        bail!(
+            "{} no longer points at its repository; EO Mini won't use a worktree whose .git file was changed. Restore it (it should read `gitdir: {}`), then retry",
+            file.display(),
+            admin.display()
+        );
+    };
+    let target = PathBuf::from(target.trim());
+    let same =
+        target == admin || std::fs::canonicalize(&target).ok() == std::fs::canonicalize(admin).ok();
+    if !same {
+        bail!(
+            "{} points at {} instead of {}; EO Mini won't use a worktree whose .git file was changed. Restore it, then retry",
+            file.display(),
+            target.display(),
+            admin.display()
+        );
+    }
+    Ok(())
+}
+
+/// The last `max` characters of some output, on a character boundary.
+pub fn tail(s: &str, max: usize) -> String {
+    let s = s.trim_end();
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &s[start..])
+}

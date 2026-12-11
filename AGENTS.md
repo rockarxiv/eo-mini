@@ -1,6 +1,6 @@
 # Working on EO Mini
 
-EO Mini (`eom`) is a single Rust binary. The design is in `docs/plan.md`, the build order in `docs/slices.md`. Slice 1 (the binary, the store and the validator) is built; later slices add to it.
+EO Mini (`eom`) is a single Rust binary. The design is in `docs/plan.md`, the build order in `docs/slices.md`. Slices 1 (the binary, the store and the validator) and 2 (items, jobs, worktrees and `eom mcp`) are built; later slices add to it.
 
 ## Commands
 
@@ -24,10 +24,17 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/store.rs`: the SQLite store and its migrations. Migrations only add; never edit one that has shipped, add the next one.
 - `src/contract.rs`: the contract number and `--contract-range`. Bump the contract only for a change the plugin must know about.
 - `src/init.rs`, `src/doctor.rs`, `src/commands.rs`: `eom init`, `eom doctor`, and install, migrate, status and log.
-- `templates/`: the pipelines and actions `eom init` writes and `eom validate --builtin` checks.
+- `src/engine.rs`: items, routing through a pipeline, decisions, and the job bookkeeping (`tick`: finish ended jobs, notice dead ones, start due ones).
+- `src/jobs.rs`: `eom job run`, `eom job wait` and `eom script-run`, and the job files under the project's data folder.
+- `src/shipped/`: the shipped scripts (`worktree`, `cleanup`). They run git through `git::Safe`: the repository named explicitly, hooks off.
+- `src/snapshot.rs`: the rules an item keeps, copied from `eom/` at its base commit.
+- `src/mcp.rs`: `eom mcp`, on `rmcp`. `src/gc.rs`: `eom gc`. `src/proc.rs`: process ids and start times, for dead-job detection.
+- `templates/`: the pipelines and actions `eom init` writes and `eom validate --builtin` checks. `try.yaml` is temporary: it goes once agent steps run.
+- `tests/`: `cli.rs`, `store.rs`, `validate.rs` (slice 1); `jobs.rs` and `mcp.rs` (slice 2), with helpers in `tests/common/`.
 
 ## Rules
 
 - Each slice adds its own checks to `eom doctor`.
+- Every store change goes through one `BEGIN IMMEDIATE` transaction (`Engine::tx`), so two eom processes never route the same item at once.
 - Exit codes: 0 fine, 1 problems found, 2 can't run here (not a project, no store), 3 contract outside the caller's range.
 - Messages to people are plain sentences that say what to do next.

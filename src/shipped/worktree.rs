@@ -1,0 +1,205 @@
+//! `eom:worktree@1`: creates or reuses the item's worktree and branch, then
+//! runs the project's setup command in it.
+//!
+//! It's safe to run again: a worktree that git still knows, on the item's
+//! branch, is reused as it is, so a retry after a failed setup keeps whatever
+//! the first run made.
+
+use std::fs;
+use std::path::{Component, Path};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+
+use super::{Input, Output, check_pointer, find_admin_dir, tail};
+use crate::git::Safe;
+
+pub fn run(input: &Input) -> Output {
+    match create(input) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+fn create(input: &Input) -> Result<Output> {
+    let path = &input.worktree;
+    check_inputs(input)?;
+    let repo = Safe::worktree(&input.repo.common_dir, &input.repo.toplevel);
+
+    let mut reused = false;
+    if path.exists() {
+        match find_admin_dir(&input.repo.common_dir, path) {
+            Some(admin) => {
+                check_pointer(path, &admin)?;
+                let wt = Safe::worktree(&admin, path);
+                let head = wt.try_run(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                if head.as_deref() != Some(input.branch.as_str()) {
+                    bail!(
+                        "the worktree at {} is on {} instead of {}. Switch it back to {} (or remove the worktree), then retry",
+                        path.display(),
+                        head.as_deref().unwrap_or("a detached commit"),
+                        input.branch,
+                        input.branch
+                    );
+                }
+                reused = true;
+            }
+            None => {
+                let empty = fs::read_dir(path)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+                if !empty {
+                    bail!(
+                        "{} exists but isn't a git worktree. Move it out of the way, then retry",
+                        path.display()
+                    );
+                }
+                fs::remove_dir(path)
+                    .with_context(|| format!("can't remove the empty {}", path.display()))?;
+            }
+        }
+    }
+
+    if !reused {
+        // A worktree folder deleted by hand leaves git's record behind.
+        let _ = repo.try_run(&["worktree", "prune"]);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("can't create {}", parent.display()))?;
+        }
+        let path_s = path.to_string_lossy().to_string();
+        let branch_ref = format!("refs/heads/{}", input.branch);
+        let exists = repo
+            .try_run(&["rev-parse", "--verify", "--quiet", &branch_ref])
+            .is_some();
+        if exists {
+            repo.run(&["worktree", "add", "--", &path_s, &input.branch])?;
+        } else {
+            let Some(base) = input.base_commit.as_deref() else {
+                bail!("there's no base commit to start {} from", input.branch);
+            };
+            repo.run(&[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                &input.branch,
+                "--",
+                &path_s,
+                base,
+            ])?;
+        }
+        if find_admin_dir(&input.repo.common_dir, path).is_none() {
+            bail!(
+                "git made the worktree at {} but doesn't list it; run `git worktree list` to see why",
+                path.display()
+            );
+        }
+    }
+
+    let copied = copy_files(input)?;
+
+    let mut setup = serde_json::Value::Null;
+    if let Some(cmd) = input
+        .setup_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(path)
+            .env("EOM_ITEM", &input.item.key)
+            .env("EOM_WORKTREE", path)
+            .output()
+            .with_context(|| format!("can't run the setup command `{cmd}`"))?;
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            let code = out
+                .status
+                .code()
+                .map(|c| format!("exit status {c}"))
+                .unwrap_or_else(|| "a signal".to_string());
+            return Ok(Output::failed(
+                format!(
+                    "the setup command `{cmd}` failed with {code}. Fix it (eom/project.yaml's setup_cmd, or what it needs), then retry; the worktree stays and is reused. Output:\n{}",
+                    tail(&text, 2000)
+                ),
+                json!({
+                    "worktree": path,
+                    "branch": input.branch,
+                    "reused": reused,
+                    "setup": { "command": cmd, "ok": false },
+                }),
+            ));
+        }
+        setup = json!({ "command": cmd, "ok": true });
+    }
+
+    Ok(Output::ok(
+        "created",
+        json!({
+            "worktree": path,
+            "branch": input.branch,
+            "base_commit": input.base_commit,
+            "reused": reused,
+            "copied": copied,
+            "setup": setup,
+        }),
+    ))
+}
+
+fn check_inputs(input: &Input) -> Result<()> {
+    let wt_root = input
+        .repo
+        .toplevel
+        .join(crate::project::WORKTREES_DIR)
+        .join("worktrees");
+    if !input.worktree.starts_with(&wt_root)
+        || input
+            .worktree
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "the worktree path {} isn't under {}",
+            input.worktree.display(),
+            wt_root.display()
+        );
+    }
+    let ok = Command::new("git")
+        .args(["check-ref-format", "--branch", &input.branch])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok || input.branch.starts_with('-') {
+        bail!("`{}` isn't a usable branch name", input.branch);
+    }
+    Ok(())
+}
+
+/// Copies `verify.copy` files the worktree doesn't have yet.
+fn copy_files(input: &Input) -> Result<Vec<String>> {
+    let mut copied = Vec::new();
+    for rel in &input.copy {
+        let p = Path::new(rel);
+        if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let from = input.repo.toplevel.join(p);
+        let to = input.worktree.join(p);
+        if !from.is_file() || to.exists() {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&from, &to)
+            .with_context(|| format!("can't copy {} into the worktree", from.display()))?;
+        copied.push(rel.clone());
+    }
+    Ok(copied)
+}

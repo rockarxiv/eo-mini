@@ -1,0 +1,345 @@
+//! Job processes and their files (plan §8).
+//!
+//! A job runs as `eom job run`, detached in its own process group. It runs one
+//! shipped script through `eom script-run`, writes its result to
+//! `<project data>/jobs/<id>.json`, then does the bookkeeping itself and starts
+//! the next due job, so jobs carry themselves forward without anyone polling.
+//!
+//! `eom job wait` reads only those files, never the store, so it works inside
+//! an agent's command sandbox.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::ids;
+use crate::paths;
+use crate::proc;
+use crate::shipped::{self, Input, Output};
+use crate::store::Store;
+
+/// How long `eom job wait` waits before it says to call again. Host command
+/// tools stop a command after a minute or two; this stays under that.
+pub const WAIT_DEFAULT: Duration = Duration::from_secs(50);
+
+pub fn dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("jobs")
+}
+
+pub fn result_path(data_dir: &Path, id: &str) -> PathBuf {
+    dir(data_dir).join(format!("{id}.json"))
+}
+
+pub fn pid_path(data_dir: &Path, id: &str) -> PathBuf {
+    dir(data_dir).join(format!("{id}.pid"))
+}
+
+pub fn log_path(data_dir: &Path, id: &str) -> PathBuf {
+    dir(data_dir).join(format!("{id}.log"))
+}
+
+/// Whether `id` has the shape of a job id, so it's safe in a file name.
+pub fn valid_id(id: &str) -> bool {
+    id.len() > 2
+        && id.len() <= 40
+        && id.starts_with("j_")
+        && id[2..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// What a finished job wrote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobResult {
+    pub job: String,
+    pub exit_status: Option<i32>,
+    pub output: Option<Output>,
+    pub error: Option<String>,
+    pub finished_at: i64,
+}
+
+impl JobResult {
+    pub fn failure(job: &str, error: String) -> JobResult {
+        JobResult {
+            job: job.to_string(),
+            exit_status: None,
+            output: None,
+            error: Some(error),
+            finished_at: ids::now_ms(),
+        }
+    }
+}
+
+pub fn read_result(data_dir: &Path, id: &str) -> Option<JobResult> {
+    let text = fs::read_to_string(result_path(data_dir, id)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Removes a job's files from an earlier start.
+pub fn clear_files(data_dir: &Path, id: &str) {
+    let _ = fs::remove_file(result_path(data_dir, id));
+    let _ = fs::remove_file(pid_path(data_dir, id));
+}
+
+/// Checks that this process may write job files, which it can't inside a
+/// host's command sandbox.
+pub fn probe_writable(dir: &Path) -> Result<()> {
+    let sandboxed = std::env::var_os("CODEX_SANDBOX").is_some();
+    let probe = dir.join(format!(".probe-{}", std::process::id()));
+    let ok = paths::ensure_private_dir(dir).is_ok() && fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(&probe);
+    if !ok || sandboxed {
+        bail!(
+            "this eom can't start jobs here: {} isn't writable{}. Jobs start from `eom mcp` or a plain terminal, not from inside an agent's command sandbox",
+            dir.display(),
+            if sandboxed {
+                " (it runs in a sandbox)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `eom job run`: runs one job to the end and writes its result.
+pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
+    if !valid_id(id) {
+        bail!("`{id}` isn't a job id");
+    }
+    let data_dir = store_path
+        .parent()
+        .ok_or_else(|| anyhow!("the store has no folder"))?
+        .to_path_buf();
+    let store = Store::open(store_path)?;
+    let row: Option<(String, String, Option<i64>)> = {
+        use rusqlite::OptionalExtension;
+        store
+            .conn()
+            .query_row(
+                "SELECT state, spec, time_limit_secs FROM jobs WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+    };
+    let Some((state, spec, limit)) = row else {
+        bail!("there's no job {id}");
+    };
+    if state != "running" {
+        bail!("job {id} is {state}, not running; nothing to do");
+    }
+    let me = proc::me();
+    let start = proc::start_time(me);
+    paths::ensure_private_dir(&dir(&data_dir))?;
+    paths::write_atomic(
+        &pid_path(&data_dir, id),
+        &format!("{me} {}\n", start.unwrap_or(0)),
+    )?;
+    store.conn().execute(
+        "UPDATE jobs SET pid = ?1, pid_start_time = ?2 WHERE id = ?3 AND state = 'running' AND pid IS NULL",
+        rusqlite::params![me as i64, start, id],
+    )?;
+    drop(store);
+
+    let spec: serde_json::Value =
+        serde_json::from_str(&spec).context("the job's spec can't be read")?;
+    let script = spec["script"].as_str().unwrap_or_default().to_string();
+    let version = spec["version"].as_u64().unwrap_or(0);
+    let input = spec["input"].to_string();
+    let limit = Duration::from_secs(limit.unwrap_or(3600).max(1) as u64);
+
+    let res = match run_script(eom_bin, &format!("{script}@{version}"), &input, limit) {
+        Ok((status, stdout, stderr)) => match serde_json::from_str::<Output>(stdout.trim()) {
+            Ok(out) => JobResult {
+                job: id.to_string(),
+                exit_status: status,
+                output: Some(out),
+                error: None,
+                finished_at: ids::now_ms(),
+            },
+            Err(_) => JobResult {
+                job: id.to_string(),
+                exit_status: status,
+                output: None,
+                error: Some(format!(
+                    "eom:{script}@{version} gave no result{}",
+                    if stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", shipped::tail(&stderr, 1000))
+                    }
+                )),
+                finished_at: ids::now_ms(),
+            },
+        },
+        Err(e) => JobResult::failure(id, format!("{e:#}")),
+    };
+    paths::write_atomic(
+        &result_path(&data_dir, id),
+        &serde_json::to_string(&res).expect("serializing a job result"),
+    )?;
+    Ok(res)
+}
+
+/// Runs `eom script-run <script>` with `input` on stdin, within `limit`.
+fn run_script(
+    eom_bin: &Path,
+    script: &str,
+    input: &str,
+    limit: Duration,
+) -> Result<(Option<i32>, String, String)> {
+    let mut child = Command::new(eom_bin)
+        .args(["script-run", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("can't start {}", eom_bin.display()))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let input = input.to_string();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut out = child.stdout.take().expect("piped stdout");
+    let mut err = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "eom:{script} ran past its {}-second limit and was stopped",
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = writer.join();
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok((status.code(), stdout, stderr))
+}
+
+/// `eom script-run`: runs a shipped script in this process.
+pub fn script_run(script: &str, stdin: &str) -> Result<Output> {
+    let (name, version) = script
+        .strip_prefix("eom:")
+        .unwrap_or(script)
+        .split_once('@')
+        .ok_or_else(|| anyhow!("name the script with its version, like worktree@1"))?;
+    let version: u32 = version
+        .parse()
+        .map_err(|_| anyhow!("`{script}` has a version that isn't a number"))?;
+    let input: Input =
+        serde_json::from_str(stdin).context("the script's input isn't valid JSON")?;
+    shipped::run(name, version, &input)
+}
+
+/// What `eom job wait` found.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Waited {
+    /// The job wrote its result.
+    Ended {
+        job: String,
+        result: Option<String>,
+        comment: Option<String>,
+        error: Option<String>,
+    },
+    /// The job's process is gone and it wrote no result.
+    Stopped { job: String },
+    /// Still running when the wait ran out: call again.
+    Running { job: String, waited_secs: u64 },
+}
+
+impl Waited {
+    pub fn message(&self) -> String {
+        match self {
+            Waited::Ended {
+                job,
+                result,
+                comment,
+                error,
+            } => {
+                let mut s = match result {
+                    Some(r) => format!("Job {job} ended: {r}."),
+                    None => format!("Job {job} ended without a result."),
+                };
+                if let Some(c) = comment.as_deref().or(error.as_deref()) {
+                    s.push(' ');
+                    s.push_str(c);
+                }
+                s
+            }
+            Waited::Stopped { job } => format!(
+                "Job {job} stopped without writing a result. EO Mini notices this on its next check and retries it if that's safe; `eom status` shows where the item is."
+            ),
+            Waited::Running { job, waited_secs } => format!(
+                "Job {job} is still running after {waited_secs} seconds. Call `eom job wait {job}` again."
+            ),
+        }
+    }
+}
+
+/// Waits up to `timeout` for a job's result file.
+pub fn wait(data_dir: &Path, id: &str, timeout: Duration) -> Result<Waited> {
+    if !valid_id(id) {
+        bail!("`{id}` isn't a job id; they look like j_ followed by letters and digits");
+    }
+    let started = Instant::now();
+    let mut gone_since: Option<Instant> = None;
+    loop {
+        if let Some(r) = read_result(data_dir, id) {
+            return Ok(Waited::Ended {
+                job: id.to_string(),
+                result: r.output.as_ref().map(|o| o.result.clone()),
+                comment: r.output.and_then(|o| o.comment),
+                error: r.error,
+            });
+        }
+        let gone = fs::read_to_string(pid_path(data_dir, id))
+            .ok()
+            .and_then(|t| {
+                let mut parts = t.split_whitespace();
+                let pid: u32 = parts.next()?.parse().ok()?;
+                let start: i64 = parts.next()?.parse().ok()?;
+                Some(!proc::alive(pid, (start != 0).then_some(start)))
+            })
+            .unwrap_or(false);
+        if gone {
+            // Give a result written as the process exited a moment to appear.
+            let since = *gone_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(500) {
+                return Ok(Waited::Stopped {
+                    job: id.to_string(),
+                });
+            }
+        } else {
+            gone_since = None;
+        }
+        if started.elapsed() >= timeout {
+            return Ok(Waited::Running {
+                job: id.to_string(),
+                waited_secs: started.elapsed().as_secs(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
