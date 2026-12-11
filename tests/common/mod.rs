@@ -34,6 +34,12 @@ pub fn shared() -> &'static Path {
             std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("gitconfig"));
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::remove_var("EOM_CONTRACT_RANGE");
+            // `eom mcp` doesn't open a connection to GitHub to see whether
+            // it can (tests/hosts.rs names an outcome instead).
+            std::env::set_var("EOM_NETWORK_PROBE", "not probed in tests");
+            for m in eom::hosts::SANDBOX_MARKERS {
+                std::env::remove_var(m);
+            }
             // A fake `gh` first on the path: it answers only in repositories
             // a test set up as fake GitHub ones (see `github.rs`).
             let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_gh");
