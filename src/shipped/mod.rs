@@ -88,6 +88,35 @@ pub struct VerifyInput {
     pub setup_inputs: Vec<String>,
     #[serde(default)]
     pub allow_rule_edits: bool,
+    /// The verify sandbox; a job queued without it runs as phase 1 did.
+    #[serde(default)]
+    pub sandbox: SandboxInput,
+    /// Git hooks to run as a check inside the sandbox.
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    /// Sign EO Mini's commit.
+    #[serde(default)]
+    pub sign: bool,
+}
+
+/// The verify sandbox's settings for a job (plan §4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxInput {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The tests get the network.
+    #[serde(default)]
+    pub network: bool,
+    /// The project's data folder: hidden from the commands, and home to the
+    /// caches and temporary folders EO Mini owns.
+    #[serde(default)]
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub caches: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub read: Vec<PathBuf>,
 }
 
 /// What a shipped script writes on stdout.

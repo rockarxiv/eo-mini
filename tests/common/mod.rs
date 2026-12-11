@@ -180,11 +180,15 @@ impl Repo {
         }
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "first"]);
-        let out = eom(&dir, &["init", "--yes", "--key-prefix", "APP"]);
+        let out = eom(
+            &dir,
+            &["init", "--yes", "--no-dry-run", "--key-prefix", "APP"],
+        );
         assert!(out.status.success(), "{}", text(&out));
         let yaml = dir.join("eom/project.yaml");
         let mut config =
             eom::project::ProjectConfig::parse(&std::fs::read_to_string(&yaml).unwrap()).unwrap();
+        config.verify.sandbox = sandbox_available();
         edit(&mut config);
         std::fs::write(&yaml, eom::init::render_project_yaml(&config)).unwrap();
         git(&dir, &["add", "eom"]);
@@ -202,6 +206,25 @@ impl Repo {
     pub fn worktree(&self, key: &str) -> PathBuf {
         self.dir.join(".eom").join("worktrees").join(key)
     }
+}
+
+/// Whether the verify sandbox starts on this machine. Projects in tests use
+/// it when it does; with `EOM_REQUIRE_SANDBOX` set (as in CI), it must.
+pub fn sandbox_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        match eom::sandbox::probe(tmp.path()) {
+            Ok(()) => true,
+            Err(e) => {
+                if std::env::var_os("EOM_REQUIRE_SANDBOX").is_some() {
+                    panic!("EOM_REQUIRE_SANDBOX is set, but {e:#}");
+                }
+                eprintln!("note: tests run without the verify sandbox here: {e:#}");
+                false
+            }
+        }
+    })
 }
 
 /// Polls `f` until it's true, for up to 30 seconds.

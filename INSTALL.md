@@ -4,7 +4,7 @@ These instructions are for an agent (Claude Code, say) installing EO Mini for a 
 
 EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it. This version runs on macOS (Apple silicon and Intel) and Linux (x86_64). On anything else, build from source (step 2b).
 
-In this version, the project's tests and setup commands run in the person's normal environment, without an OS sandbox, because only the person's own requests reach the workers. Tell the person that when you report back.
+The project's tests and setup commands run inside an OS sandbox: `sandbox-exec` on macOS (built in) and `bwrap` (bubblewrap) on Linux. On Linux, check `bwrap --version`; if it's missing, ask the person to install it (`apt install bubblewrap`, `dnf install bubblewrap` or their distribution's package). Don't install it for them. `eom doctor` checks that the sandbox starts.
 
 ## 1. Check the prerequisites
 
@@ -117,7 +117,7 @@ Tell the person, in plain words:
 
 - what you installed, and where (`eom --version`, the binary's path);
 - what they still need to do: commit `eom/`, restart Claude Code, decide on the permission rules, anything `eom doctor` left;
-- that tests run without an OS sandbox in this version;
+- whether the sandbox works (`eom doctor`), and what `eom init`'s dry run said;
 - how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …".
 
 ## Updating

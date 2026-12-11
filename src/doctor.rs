@@ -108,9 +108,7 @@ pub fn run(dir: &Path) -> Vec<Check> {
             "Install gh and run `gh auth login`, or update by building from source.",
         )),
     }
-    checks.push(ok(
-        "Tests and setup commands run without an OS sandbox in this version: only the person's own requests reach the workers",
-    ));
+    sandbox_checks(&mut checks);
 
     match Project::find(dir) {
         Found::NotARepo(_) => {
@@ -129,12 +127,46 @@ pub fn run(dir: &Path) -> Vec<Check> {
     checks
 }
 
+/// Whether the verify sandbox can start on this machine (plan §4).
+fn sandbox_checks(checks: &mut Vec<Check>) {
+    match crate::sandbox::tool() {
+        Err(e) => checks.push(fail(
+            format!("the verify sandbox can't run: {e:#}"),
+            "Install it, or set `verify.sandbox: false` in eom/project.yaml to run tests without one, on code an agent wrote.",
+        )),
+        Ok(tool) => {
+            let name = match tool {
+                crate::sandbox::Tool::Bwrap(_) => "bwrap",
+                crate::sandbox::Tool::SandboxExec(_) => "sandbox-exec",
+            };
+            let dir = std::env::temp_dir().join(crate::ids::random_id("eom-probe-", 10));
+            let probe = crate::sandbox::probe(&dir);
+            let _ = fs::remove_dir_all(&dir);
+            match probe {
+                Ok(()) => checks.push(ok(format!(
+                    "The verify sandbox ({name}) starts: setup and tests run in it, without your home folder and, for tests, without the network"
+                ))),
+                Err(e) => checks.push(fail(
+                    format!("{e:#}"),
+                    "Fix the sandbox, or set `verify.sandbox: false` in eom/project.yaml to run tests without one, on code an agent wrote.",
+                )),
+            }
+        }
+    }
+}
+
 fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     checks.push(ok(format!(
         "Project {} in {}",
         p.config.project_id,
         p.repo.toplevel.display()
     )));
+    if !p.config.verify.sandbox {
+        checks.push(warn(
+            "This project runs setup and tests without the verify sandbox (`verify.sandbox: false`), on code an agent wrote",
+            "Turn it back on in eom/project.yaml once `eom doctor` shows the sandbox starts.",
+        ));
+    }
 
     let report = validate::validate_project_dir(&p.eom_dir, &p.repo.toplevel);
     let errors = report.errors().count();

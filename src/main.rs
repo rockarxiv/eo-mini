@@ -102,6 +102,15 @@ enum Command {
         /// Ask nothing; use the options given and what eom detects.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Run setup and tests without the OS sandbox, for a machine that has none.
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Don't run the setup and tests once under the sandbox.
+        #[arg(long)]
+        no_dry_run: bool,
+        /// A git hook (pre-commit, commit-msg) to run as a verify check. Repeatable.
+        #[arg(long, value_name = "HOOK")]
+        run_hook: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -386,6 +395,9 @@ fn main() -> ExitCode {
             verify_copy,
             no_verify_copy,
             yes,
+            no_sandbox,
+            no_dry_run,
+            run_hook,
             json,
         } => {
             let opts = init::InitOptions {
@@ -396,6 +408,9 @@ fn main() -> ExitCode {
                 verify_copy,
                 no_verify_copy,
                 yes: yes || json,
+                no_sandbox,
+                no_dry_run,
+                run_hooks: run_hook,
             };
             match init::run(&cwd, &opts) {
                 Ok(r) => {

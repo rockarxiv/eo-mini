@@ -175,6 +175,20 @@ impl Repo {
     }
 }
 
+/// A setting from the repository's own config (not EO Mini's overrides).
+pub fn repo_config(common_dir: &Path, key: &str) -> Option<String> {
+    let out = command(common_dir)
+        .arg("--git-dir")
+        .arg(common_dir)
+        .args(["config", "--get", key])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Git as EO Mini's own jobs run it (plan §4): the repository named
 /// explicitly with `--git-dir` and `--work-tree`, never through a worktree's
 /// `.git` pointer file, with hooks and the file-system monitor off.
