@@ -2990,8 +2990,11 @@ pub fn stop_reason(payload: &Value) -> Option<String> {
         .iter()
         .find_map(|k| first_line(&payload["last"][*k]).or_else(|| first_line(&payload[*k])));
     match (payload["why"].as_str().filter(|w| !w.is_empty()), detail) {
-        (Some(why), Some(d)) => Some(format!("{why}; the last try ended with: {d}.")),
-        (Some(why), None) => Some(format!("{why}.")),
+        (Some(why), Some(d)) => Some(format!(
+            "{}; the last try ended with: {d}.",
+            why.trim_end_matches('.')
+        )),
+        (Some(why), None) => Some(format!("{}.", why.trim_end_matches('.'))),
         (None, Some(d)) => Some(format!("It stopped with: {d}.")),
         (None, None) => None,
     }

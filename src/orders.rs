@@ -1133,19 +1133,21 @@ impl Engine {
         let attempt = item.step_attempts + 1;
         let entry = self.entry_view(order.entry_id)?;
         let mut entry_text = entry_text(&entry, &order.step, attempt, max);
-        // The person's last answer keeps applying after the lap that heard it.
-        let latest: Option<(String, String)> = self
+        // The person's last answer keeps applying after the lap that heard it,
+        // until they decide something newer on the item: an approval with no
+        // words (say, of a planner's change) moves on from the old answer.
+        let latest: Option<(String, Option<String>)> = self
             .conn()
             .query_row(
                 "SELECT id, answer FROM decisions
-                 WHERE item_id = ?1 AND state = 'decided' AND answer IS NOT NULL AND trim(answer) <> ''
-                   AND result <> 'edited'
+                 WHERE item_id = ?1 AND state = 'decided' AND result <> 'edited'
                  ORDER BY decided_at DESC, rowid DESC LIMIT 1",
                 [item.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((id, answer)) = latest
+        if let Some((id, Some(answer))) = latest
+            && !answer.trim().is_empty()
             && entry["payload"]["decision"].as_str() != Some(id.as_str())
         {
             entry_text.push_str(&format!(
@@ -1901,7 +1903,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
             lines.push(
-                "If it's a real secret, remove it from the change (and from any commit that still holds it), then submit again. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
+                "If it's a real secret, remove it from the files, then submit again; EO Mini leaves the commit that held it out of what it pushes. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
                     .to_string(),
             );
             for c in v["checks"].as_array().into_iter().flatten() {

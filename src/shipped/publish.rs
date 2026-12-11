@@ -88,7 +88,6 @@ fn publish(input: &Input) -> Result<Output> {
     if to_push {
         let (findings, large, allowed, n) = scan_push(
             &repo,
-            &input.repo.common_dir,
             &verified,
             &base_tracking,
             remote_tip.is_some().then_some(branch_tracking.as_str()),
@@ -236,13 +235,12 @@ fn blocked_why(findings: &[crate::scan::Finding], large: &[Value], limit: Option
     )
 }
 
-type ScanResult = (Vec<crate::scan::Finding>, Vec<Value>, Vec<String>, usize);
+pub(super) type ScanResult = (Vec<crate::scan::Finding>, Vec<Value>, Vec<String>, usize);
 
 /// Scans the commits a push of `verified` would add: those on neither the
 /// remote base branch nor the remote PR branch (plan §4).
-fn scan_push(
+pub(super) fn scan_push(
     repo: &Safe,
-    _common_dir: &Path,
     verified: &str,
     base_tracking: &str,
     branch_tracking: Option<&str>,

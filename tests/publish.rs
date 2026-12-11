@@ -415,6 +415,100 @@ fn a_secret_in_the_items_own_commits_blocks_the_push() {
     );
 }
 
+/// Whether anything on the fake GitHub holds `text`, in any commit.
+fn remote_holds(gh: &Github, text: &str) -> bool {
+    let out = std::process::Command::new("git")
+        .args([
+            "--git-dir",
+            gh.remote.to_str().unwrap(),
+            "log",
+            "--all",
+            "-p",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(text)
+}
+
+/// The worker commits a secret, the scan sends it back, and the worker takes
+/// it out in a second commit. The secret is still in the first commit, which
+/// it can't rewrite, so sync rebuilds the unpushed commits as one before the
+/// push: on the base branch the first time, and on the pushed branch later.
+fn secret_then_fix(
+    engine: &Engine,
+    driver: &Driver,
+    repo: &Repo,
+    key: &str,
+    file: &str,
+    body: &str,
+) {
+    let wt = repo.worktree(key);
+    let tok = lease(engine, driver, key, "implement");
+    std::fs::write(wt.join(file), body).unwrap();
+    std::fs::write(wt.join("settings.txt"), format!("TOKEN={}\n", token())).unwrap();
+    done(engine, &tok, &format!("Change {file}"));
+    wait_for_step(engine, key, "implement");
+    let (kind, _) = last_entry(engine, key);
+    assert_eq!(kind, "secret_finding");
+    let tok = lease(engine, driver, key, "implement");
+    std::fs::remove_file(wt.join("settings.txt")).unwrap();
+    done(engine, &tok, "Take the token out");
+    wait_for_step(engine, key, "review");
+    approve(engine, driver, key);
+}
+
+#[test]
+fn a_secret_the_worker_took_out_never_reaches_github() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    let branch = format!("eom/{key}");
+    wait_for_step(&engine, &key, "implement");
+
+    secret_then_fix(&engine, &driver, &repo, &key, "hello.txt", "hello\n");
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "opened", "{payload}");
+    assert!(!remote_holds(&gh, &token()), "the token was pushed");
+    let tip = gh.tip(&branch).unwrap();
+    let main = git(&repo.dir, &["rev-parse", "main"]);
+    assert_eq!(git(&repo.dir, &["rev-parse", &format!("{tip}^")]), main);
+    let message = git(&repo.dir, &["log", "-1", "--format=%B", &tip]);
+    assert!(message.contains("Change hello.txt"), "{message}");
+    assert!(
+        events(&engine, &key).contains(&"verifying_script_commit".to_string()),
+        "the rebuilt commit is verified again"
+    );
+
+    // Later, after a push and with the base branch moved on.
+    gh.push_commit("main", &[("notes.txt", "notes\n")], "Notes");
+    decide(&engine, &key, "rework");
+    wait_for_step(&engine, &key, "implement");
+    secret_then_fix(&engine, &driver, &repo, &key, "hello.txt", "hello, world\n");
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "pushed_draft", "{payload}");
+    assert!(!remote_holds(&gh, &token()), "the token was pushed");
+    let new_tip = gh.tip(&branch).unwrap();
+    let parents = git(&repo.dir, &["rev-list", "--parents", "-n", "1", &new_tip]);
+    let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
+    // One rebuilt commit on the pushed tip, then sync's merge of main.
+    assert_eq!(parents.len(), 2, "{parents:?}");
+    assert_eq!(
+        parents[1],
+        gh.tip("main").unwrap(),
+        "the base branch merged in"
+    );
+    let rebuilt = git(&repo.dir, &["rev-list", "--parents", "-n", "1", parents[0]]);
+    assert_eq!(
+        rebuilt.split_whitespace().skip(1).collect::<Vec<_>>(),
+        [tip.as_str()]
+    );
+    let item = engine.item(&key).unwrap();
+    assert_eq!(item.last_verified_commit.as_deref(), Some(new_tip.as_str()));
+}
+
 #[test]
 fn a_merged_or_closed_pr_ends_the_lap() {
     let (repo, gh) = project();

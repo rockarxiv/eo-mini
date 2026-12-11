@@ -208,14 +208,23 @@ pub fn print_status(st: &Status) {
     } else {
         println!("Decisions waiting for you:");
         for d in &st.pending_decisions {
+            // A planner's plan follows the question's first line; the
+            // results stay on that line and the plan goes under it.
+            let mut lines = d.question.lines();
             println!(
                 "  {}  {} at {}: {} ({})",
                 d.id,
                 d.item,
                 d.step,
-                d.question,
+                lines.next().unwrap_or_default(),
                 d.results.join(", ")
             );
+            for line in lines.filter(|l| !l.trim().is_empty()) {
+                println!("      {line}");
+            }
+            if let Some(q) = &d.worker_question {
+                println!("      The worker asks: {q}");
+            }
         }
         println!("Answer with: eom decide <id> <result> [--answer \"…\"]");
     }

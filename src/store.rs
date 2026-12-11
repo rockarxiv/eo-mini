@@ -409,6 +409,9 @@ pub struct PendingDecision {
     pub step: String,
     pub question: String,
     pub results: Vec<String>,
+    /// What the worker asked, when the item stopped on its `ask`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_question: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -638,7 +641,7 @@ impl Store {
     /// Decisions the person hasn't made yet.
     pub fn pending_decisions(&self) -> Result<Vec<PendingDecision>> {
         let mut stmt = self.conn.prepare(
-            "SELECT d.id, i.key, d.step, d.question, d.results
+            "SELECT d.id, i.key, d.step, d.question, d.results, d.worker_question
              FROM decisions d JOIN items i ON i.id = d.item_id
              WHERE d.state IN ('pending', 'relayed')
              ORDER BY d.created_at",
@@ -651,6 +654,7 @@ impl Store {
                 step: r.get(2)?,
                 question: r.get(3)?,
                 results: serde_json::from_str(&results).unwrap_or_default(),
+                worker_question: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

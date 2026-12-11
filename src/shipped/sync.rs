@@ -67,6 +67,7 @@ fn sync(input: &Input) -> Result<Output> {
 
     // Fetch the base branch and the item's branch, when the remote has it.
     let mut fetched: Vec<String> = Vec::new();
+    let mut rebuilt = Value::Null;
     let mut merge_from: Vec<(String, &'static str)> = Vec::new();
     if remote.name.is_empty() {
         let base = format!("refs/heads/{}", remote.base_branch);
@@ -91,9 +92,17 @@ fn sync(input: &Input) -> Result<Output> {
         if has_branch {
             fetch(&wt, name, &pr_branch, &branch_ref)?;
             fetched.push(pr_branch.clone());
-            merge_from.push((branch_ref, "branch"));
+            merge_from.push((branch_ref.clone(), "branch"));
         }
-        merge_from.push((base_ref, "base"));
+        merge_from.push((base_ref.clone(), "base"));
+        if let Some(r) = rebuild(
+            &wt,
+            &base_ref,
+            has_branch.then_some(branch_ref.as_str()),
+            &remote,
+        )? {
+            rebuilt = r;
+        }
     }
 
     let mut merged: Vec<Value> = Vec::new();
@@ -149,6 +158,7 @@ fn sync(input: &Input) -> Result<Output> {
                     "merged": merged,
                     "archived": archived,
                     "fetched": fetched,
+                    "rebuilt": rebuilt,
                 }),
             ));
         }
@@ -163,8 +173,105 @@ fn sync(input: &Input) -> Result<Output> {
             "merged": merged,
             "archived": archived,
             "fetched": fetched,
+            "rebuilt": rebuilt,
         }),
     ))
+}
+
+/// When the commits a push would add hold a secret or a large file that the
+/// item's current files no longer have (the worker took it out in a later
+/// commit), rebuilds them as one commit from the current files, on what the
+/// remote already has: the pushed PR branch, and the base branch as a second
+/// parent when the item merged it since, so a merge isn't flattened (plan
+/// §4). Nothing it drops was pushed. A finding still in the files stays, and
+/// `publish` blocks on it as before.
+fn rebuild(
+    wt: &Safe,
+    base_ref: &str,
+    branch_ref: Option<&str>,
+    remote: &super::RemoteInput,
+) -> Result<Option<Value>> {
+    let head = wt.run(&["rev-parse", "HEAD"])?;
+    let (findings, large, _, _) =
+        super::publish::scan_push(wt, &head, base_ref, branch_ref, remote)?;
+    if findings.is_empty() && large.is_empty() {
+        return Ok(None);
+    }
+    let merge_base = |r: &str| wt.try_run(&["merge-base", "HEAD", r]);
+    let Some(on_base) = merge_base(base_ref) else {
+        return Ok(None);
+    };
+    let mut parents: Vec<String> = Vec::new();
+    if let Some(pushed) = branch_ref.and_then(merge_base) {
+        let base_in = wt
+            .try_run(&["merge-base", "--is-ancestor", &on_base, &pushed])
+            .is_some();
+        parents.push(pushed);
+        if !base_in {
+            parents.push(on_base);
+        }
+    } else {
+        parents.push(on_base);
+    }
+    if parents == [head.clone()] {
+        return Ok(None);
+    }
+    let mut log = vec![
+        "log".to_string(),
+        "--reverse".into(),
+        "--no-merges".into(),
+        "--format=%B%x00".into(),
+        head.clone(),
+    ];
+    log.extend(parents.iter().map(|p| format!("^{p}")));
+    let log: Vec<&str> = log.iter().map(String::as_str).collect();
+    let messages: Vec<String> = wt
+        .run(&log)?
+        .split('\0')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .collect();
+    let message = if messages.is_empty() {
+        "Rebuild the item's unpushed work".to_string()
+    } else {
+        messages.join("\n\n")
+    };
+    let mut args = vec!["commit-tree".to_string(), format!("{head}^{{tree}}")];
+    for p in &parents {
+        args.push("-p".into());
+        args.push(p.clone());
+    }
+    if remote.sign {
+        args.push("-S".into());
+    }
+    args.push("-m".into());
+    args.push(message);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let candidate = wt
+        .run(&args)
+        .context("can't rebuild the item's unpushed commits")?;
+    let (left, left_large, _, _) =
+        super::publish::scan_push(wt, &candidate, base_ref, branch_ref, remote)?;
+    if !left.is_empty() || !left_large.is_empty() {
+        return Ok(None);
+    }
+    wt.run(&["reset", "--soft", "--quiet", &candidate])?;
+    Ok(Some(json!({
+        "commit": candidate,
+        "replaced": head,
+        "parents": parents,
+        "why": format!(
+            "the unpushed commits held {} thing(s) the item's files no longer have ({}), so EO Mini rebuilt them as one commit before pushing",
+            findings.len() + large.len(),
+            findings
+                .iter()
+                .map(|f| format!("{}:{} ({})", f.path, f.line, f.rule))
+                .chain(large.iter().map(|l| l["path"].as_str().unwrap_or_default().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })))
 }
 
 /// Fetches one branch of the remote into a remote-tracking ref.

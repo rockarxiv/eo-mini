@@ -42,7 +42,7 @@ If the setup fails there and the item didn't change a setup input, the item goes
 
 ## A check found a secret
 
-The `secret-scan` check looks at the lines an item adds. When it finds something that looks like a key, token or password, the item goes back to the worker with where it is (file and line) but not the value. A real secret should come out of the commit; the worker removes it and submits again. If it's a test fixture or an example, the worker leaves the commit alone and asks you. Answer `allow_finding` (`eom decide <ID> allow_finding`), and EO Mini checks the same commit again itself, with that finding allowed for this item only. To allow it for later items too, add `--for-future-items` (a separate yes); that writes its fingerprint to `eom/allowed-findings.yaml`, which counts once you commit it on the base branch.
+The `secret-scan` check looks at the lines an item adds. When it finds something that looks like a key, token or password, the item goes back to the worker with where it is (file and line) but not the value. A real secret should come out; the worker removes it from the files and submits again. The commit that held it stays in the worktree, but before the push `sync` rebuilds the item's unpushed commits as one commit from the current files, so the secret never reaches GitHub (the same goes for a large file that was taken out again). If it's a test fixture or an example, the worker leaves the commit alone and asks you. Answer `allow_finding` (`eom decide <ID> allow_finding`), and EO Mini checks the same commit again itself, with that finding allowed for this item only. To allow it for later items too, add `--for-future-items` (a separate yes); that writes its fingerprint to `eom/allowed-findings.yaml`, which counts once you commit it on the base branch.
 
 `staged-files` refuses new or changed files over `verify.size_limit_mb` (5 MB unless set; lockfiles are exempt). Large data belongs outside the repository or in Git LFS; raise the limit in `eom/project.yaml` if this project really needs bigger files.
 
@@ -109,7 +109,7 @@ When a test fails because of that (it couldn't resolve a host, or couldn't write
 
 ## `publish` found a secret or a large file
 
-`publish` scans every commit it would push that isn't already on GitHub. A `publish_blocked` entry names the file and line (never the value). Choose `rework` to have the worker remove it, or `allow_finding` if it isn't a real secret; nothing was pushed.
+`publish` scans every commit it would push that isn't already on GitHub. A `publish_blocked` entry names the file and line (never the value). Choose `rework` to have the worker remove it, or `allow_finding` if it isn't a real secret; nothing was pushed. Once the worker has removed it, the next `sync` rebuilds the unpushed commits as one, so the commit that held it isn't pushed. That doesn't happen if the commit was already pushed: then the secret is on GitHub, so revoke it.
 
 ## The item sits on its PR watch
 
