@@ -1,0 +1,375 @@
+//! Wake lines (plan §11): `eom wait` registers as a listener, pairs with the
+//! agent session it runs in, and prints a line when an item has work for an
+//! agent, needs the person, or ends. Lines for an item go to its owner's
+//! listener, or to any live listener when the owner has none.
+
+use std::collections::HashSet;
+
+use anyhow::Result;
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
+
+use crate::engine::Engine;
+use crate::ids;
+use crate::proc;
+use crate::store::Store;
+
+/// A listener that hasn't beaten its heart for this long is gone.
+pub const LISTENER_STALE_MS: i64 = 90_000;
+/// The first re-announce of an unanswered line, then the second, then every.
+pub const REANNOUNCE_FIRST_MS: i64 = 30 * 60_000;
+pub const REANNOUNCE_SECOND_MS: i64 = 60 * 60_000;
+pub const REANNOUNCE_EVERY_MS: i64 = 4 * 60 * 60_000;
+/// Ended items are announced once, and only if they ended this recently.
+const ENDED_WINDOW_MS: i64 = 10 * 60_000;
+/// How the lines point back to the driver skill after a `/clear`.
+const SKILL: &str = "/eom:eom-drive";
+
+/// When a line first printed at `first` and printed `count` times is due again.
+pub fn next_due(first: i64, count: i64) -> i64 {
+    match count {
+        ..=0 => first,
+        1 => first + REANNOUNCE_FIRST_MS,
+        2 => first + REANNOUNCE_FIRST_MS + REANNOUNCE_SECOND_MS,
+        n => first + REANNOUNCE_FIRST_MS + REANNOUNCE_SECOND_MS + (n - 2) * REANNOUNCE_EVERY_MS,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Live {
+    id: String,
+    host_pid: Option<i64>,
+    host_start: Option<i64>,
+}
+
+/// A listener, as `project_status` shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListenerView {
+    pub id: String,
+    pub started_at: String,
+    /// Whether an agent session that drives items runs it.
+    pub paired: bool,
+}
+
+/// One thing to announce.
+struct Subject {
+    key: String,
+    item_id: i64,
+    item_key: String,
+    owner: Option<String>,
+    /// Ended items are announced once.
+    once: bool,
+    line: String,
+}
+
+impl Engine {
+    /// Registers this `eom wait` process as a listener in the session `host`.
+    pub fn register_listener(&self, host: Option<&proc::Info>) -> Result<String> {
+        let now = self.now();
+        let id = ids::random_id("l_", 10);
+        let me = proc::me();
+        self.conn().execute(
+            "INSERT INTO listeners (id, pid, pid_start_time, host, host_pid, host_pid_start_time, started_at, heartbeat_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id,
+                me as i64,
+                proc::start_time(me),
+                host.map(|h| h.name.clone()),
+                host.map(|h| h.pid as i64),
+                host.map(|h| h.start),
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn listener_heartbeat(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE listeners SET heartbeat_at = ?1 WHERE id = ?2",
+            params![self.now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn end_listener(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE listeners SET ended_at = ?1 WHERE id = ?2 AND ended_at IS NULL",
+            params![self.now(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether this driver's session has a live `eom wait`, so `next` can
+    /// tell it to wait for a line instead of running `eom job wait`.
+    pub fn has_listener(&self, driver: &str) -> Result<bool> {
+        let live = self.store.live_listeners(self.now())?;
+        Ok(self.store.driver_listener(driver, &live)?.is_some())
+    }
+
+    fn subjects(&self, now: i64) -> Result<Vec<Subject>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn().prepare(
+            "SELECT o.id, o.generation, i.id, i.key, i.owner_driver_id FROM orders o JOIN items i ON i.id = o.item_id
+             WHERE o.state = 'open' AND i.state IN ('open', 'blocked') ORDER BY o.created_at, o.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (order, generation, item_id, key, owner) = row?;
+            out.push(Subject {
+                key: format!("order:{order}:{generation}"),
+                item_id,
+                line: format!(
+                    "EO Mini: {key} has work for an agent. Call the eom next tool (driver skill: {SKILL})."
+                ),
+                item_key: key,
+                owner,
+                once: false,
+            });
+        }
+        drop(stmt);
+        let mut stmt = self.conn().prepare(
+            "SELECT d.id, i.id, i.key, i.owner_driver_id FROM decisions d JOIN items i ON i.id = d.item_id
+             WHERE d.state = 'pending' ORDER BY d.created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, item_id, key, owner) = row?;
+            out.push(Subject {
+                key: format!("decision:{id}"),
+                item_id,
+                line: format!(
+                    "EO Mini: {key} needs the person to decide. Call the eom next tool (driver skill: {SKILL})."
+                ),
+                item_key: key,
+                owner,
+                once: false,
+            });
+        }
+        drop(stmt);
+        let mut stmt = self.conn().prepare(
+            "SELECT id, key, owner_driver_id, outcome FROM items
+             WHERE state = 'done' AND ended_at > ?1 ORDER BY ended_at",
+        )?;
+        let rows = stmt.query_map([now - ENDED_WINDOW_MS], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (item_id, key, owner, outcome) = row?;
+            let how = match outcome.as_deref() {
+                Some("success") => "is done",
+                Some("abandoned") => "was abandoned",
+                _ => "has ended",
+            };
+            out.push(Subject {
+                key: format!("ended:{item_id}"),
+                item_id,
+                line: format!(
+                    "EO Mini: {key} {how}. Call the eom next tool for what's left (driver skill: {SKILL})."
+                ),
+                item_key: key,
+                owner,
+                once: true,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The lines due for this listener now, recorded as printed. Each
+    /// subject goes to its owner's listener, else to the oldest live one.
+    pub fn due_lines(&self, listener: &str) -> Result<Vec<String>> {
+        let now = self.now();
+        self.tx(|| {
+            let live = self.store.live_listeners(now)?;
+            if !live.iter().any(|l| l.id == listener) {
+                return Ok(Vec::new());
+            }
+            let mut lines = Vec::new();
+            let mut items_seen = HashSet::new();
+            for s in self.subjects(now)? {
+                let target = match &s.owner {
+                    Some(d) => self.store.driver_listener(d, &live)?.or(live.first()),
+                    None => live.first(),
+                };
+                if target.map(|t| t.id.as_str()) != Some(listener) {
+                    continue;
+                }
+                let seen: Option<(i64, i64)> = self
+                    .conn()
+                    .query_row(
+                        "SELECT first_at, count FROM announcements WHERE subject = ?1",
+                        [&s.key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let due = match seen {
+                    None => true,
+                    Some(_) if s.once => false,
+                    Some((first, count)) => now >= next_due(first, count),
+                };
+                if !due {
+                    continue;
+                }
+                match seen {
+                    None => self.conn().execute(
+                        "INSERT INTO announcements (subject, item_id, first_at, last_at, count, listener_id)
+                         VALUES (?1, ?2, ?3, ?3, 1, ?4)",
+                        params![s.key, s.item_id, now, listener],
+                    )?,
+                    Some(_) => self.conn().execute(
+                        "UPDATE announcements SET last_at = ?1, count = count + 1, listener_id = ?2 WHERE subject = ?3",
+                        params![now, listener, s.key],
+                    )?,
+                };
+                // One line per item per round: the first is enough to send
+                // the driver to `next`, which sees everything.
+                if items_seen.insert(s.item_key.clone()) {
+                    lines.push(s.line);
+                }
+            }
+            Ok(lines)
+        })
+    }
+}
+
+impl Store {
+    /// Listeners whose heart beats and whose process is still there, oldest first.
+    pub fn live_listeners(&self, now: i64) -> Result<Vec<Live>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, pid, pid_start_time, host_pid, host_pid_start_time FROM listeners
+             WHERE ended_at IS NULL AND heartbeat_at > ?1 ORDER BY started_at, id",
+        )?;
+        let rows = stmt.query_map([now - LISTENER_STALE_MS], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, pid, start, host_pid, host_start) = row?;
+            if proc::alive(pid as u32, start) {
+                out.push(Live {
+                    id,
+                    host_pid,
+                    host_start,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The live listener running in the same session as `driver`, if any.
+    pub(crate) fn driver_listener<'a>(
+        &self,
+        driver: &str,
+        live: &'a [Live],
+    ) -> Result<Option<&'a Live>> {
+        let host: Option<(Option<i64>, Option<i64>)> = self
+            .conn()
+            .query_row(
+                "SELECT pid, pid_start_time FROM drivers WHERE id = ?1 AND ended_at IS NULL",
+                [driver],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(pid), start)) = host else {
+            return Ok(None);
+        };
+        Ok(live
+            .iter()
+            .find(|l| l.host_pid == Some(pid) && l.host_start == start))
+    }
+
+    /// The live listeners, and whether each runs in a session that drives items.
+    pub fn listener_views(&self, now: i64) -> Result<Vec<ListenerView>> {
+        let live = self.live_listeners(now)?;
+        let mut out = Vec::new();
+        for l in &live {
+            let started: i64 = self.conn().query_row(
+                "SELECT started_at FROM listeners WHERE id = ?1",
+                [&l.id],
+                |r| r.get(0),
+            )?;
+            let paired = match l.host_pid {
+                Some(pid) => self
+                    .conn()
+                    .query_row(
+                        "SELECT 1 FROM drivers WHERE pid = ?1 AND pid_start_time IS ?2 AND ended_at IS NULL",
+                        params![pid, l.host_start],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some(),
+                None => false,
+            };
+            out.push(ListenerView {
+                id: l.id.clone(),
+                started_at: ids::format_ms(started),
+                paired,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Open items whose session has no live listener, so their lines go to
+    /// another session's listener, or nowhere.
+    pub fn items_without_listener(&self, now: i64) -> Result<Vec<String>> {
+        let live = self.live_listeners(now)?;
+        let mut stmt = self.conn().prepare(
+            "SELECT key, owner_driver_id FROM items WHERE state IN ('open', 'blocked') ORDER BY id",
+        )?;
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for (key, owner) in rows {
+            let heard = match owner {
+                Some(d) => self.driver_listener(&d, &live)?.is_some(),
+                None => false,
+            };
+            if !heard {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reannounce_schedule() {
+        let m = 60_000;
+        assert_eq!(next_due(0, 0), 0);
+        assert_eq!(next_due(0, 1), 30 * m);
+        assert_eq!(next_due(0, 2), 90 * m);
+        assert_eq!(next_due(0, 3), 90 * m + 240 * m);
+        assert_eq!(next_due(0, 4), 90 * m + 480 * m);
+    }
+}

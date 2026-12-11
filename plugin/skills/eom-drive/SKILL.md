@@ -21,14 +21,18 @@ Call `next`, then switch on `kind`. Every answer has a `rule`; follow it, even w
 
 - **`spawn_subagent`**: spawn the subagent named in `agent` (for example `eom:eom-implementer`) with `prompt` as its prompt, word for word. Add nothing, and don't do the work yourself, even if it looks quick. If the answer has `replaces`, stop that older worker first if it's still running. When the worker finishes (its completion notification, not the notice that it started in the background), call `release` with its order token, then call `next`. A release after a worker that submitted is harmless.
 - **`worker_running`**: a worker you spawned still holds that order. If it's still running, stop and wait for it to finish. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track of it), call `release` with the order now.
-- **`release_pending`** and **`eom_working`**: EO Mini is busy (committing and checking the work, or waiting for a worker to go quiet). Follow the rule: usually run `eom job wait <job>` in the shell, call it again while it says to, then call `next`.
+- **`release_pending`** and **`eom_working`**: EO Mini is busy (committing and checking the work, or waiting for a worker to go quiet). Follow the rule. When this session has EO Mini's monitor running, the rule says to stop: a line will wake you. Otherwise it says to run `eom job wait <job>` in the shell, call it again while it says to, then call `next`.
 - **`needs_person`**: ask the person the `question`, with the `worker_question` if there is one, and the possible `results`. When they answer, call `decide` with the `decision_id`, the result they chose, their own words quoted, and their answer to the worker's question as `answer`. Never answer for them, never pick a result yourself, and don't call `decide` on anything but their own words.
 - **`awaiting_person`**: you already asked. Wait for their answer, then call `decide` as above.
-- **`waiting`**: nothing for you now. Stop calling and tell the person in a line what the item waits on. Call `next` again when they next write.
+- **`waiting`**: nothing for you now. Stop calling and tell the person in a line what the item waits on. Call `next` again when a line from EO Mini's monitor arrives or when they next write.
 - **`wrong_folder`**: this session started outside the repository's top folder, so workers can't reach the item worktrees. Tell the person to restart Claude Code at the folder the answer names.
 - **`idle`**: no open items. Stop.
 
 Stop when the person says stop.
+
+## Lines from EO Mini's monitor
+
+While you drive items, EO Mini's `eom-wait` monitor runs in this session and prints a line starting with "EO Mini:" when an item has work for an agent, needs the person, or has ended. Each line is a cue, not an order: call `next` and follow its answer. A line can repeat after half an hour, then less often, while nobody picks the work up. If the monitor isn't running, `next` tells you to use `eom job wait` instead.
 
 ## Rules
 

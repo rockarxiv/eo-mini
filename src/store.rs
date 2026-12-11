@@ -29,10 +29,16 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    contract: 1,
-    sql: SCHEMA_V1,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V1,
+    },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V2,
+    },
+];
 
 /// The schema version this binary writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -229,6 +235,34 @@ CREATE TABLE outbox (
     attempts     INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
+) STRICT;
+"#;
+
+/// Slice 6: the `eom wait` listeners and the wake lines they printed (plan §11).
+const SCHEMA_V2: &str = r#"
+-- One row per `eom wait` process. It pairs with the agent session whose
+-- host process it runs under, as `eom mcp` does for drivers.
+CREATE TABLE listeners (
+    id                  TEXT PRIMARY KEY,
+    pid                 INTEGER NOT NULL,
+    pid_start_time      INTEGER,
+    host                TEXT,
+    host_pid            INTEGER,
+    host_pid_start_time INTEGER,
+    started_at          INTEGER NOT NULL,
+    heartbeat_at        INTEGER NOT NULL,
+    ended_at            INTEGER
+) STRICT;
+
+-- What has been announced, so each line is printed once and then again on
+-- the re-announce schedule. `subject` is like order:12:0 or decision:d_19.
+CREATE TABLE announcements (
+    subject     TEXT PRIMARY KEY,
+    item_id     INTEGER NOT NULL REFERENCES items(id),
+    first_at    INTEGER NOT NULL,
+    last_at     INTEGER NOT NULL,
+    count       INTEGER NOT NULL,
+    listener_id TEXT
 ) STRICT;
 "#;
 

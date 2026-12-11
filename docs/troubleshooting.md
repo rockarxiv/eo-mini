@@ -59,3 +59,14 @@ Its cleanup didn't finish; `eom doctor` lists these and `eom log <KEY>` says why
 Each edit, command and EO Mini tool call asks you unless a rule allows it. `eom permissions` lists the rules EO Mini proposes and which are missing from `.claude/settings.local.json`; `eom permissions --write` adds them. Start a new session afterwards. A worker that asks while it runs in the background raises the prompt in the main session, so a missing rule makes the driver wait for you rather than fail.
 
 If `next` answers `wrong_folder`, the session started in a folder inside the repository; start it again in the repository's top folder, where the item worktrees under `.eom/worktrees/` are in reach.
+
+## Claude Code: no line wakes the session
+
+The `eom-wait` monitor starts when the session runs `/eom:eom-drive`. Check it:
+
+1. `eom status` says how many monitors run. "No eom wait monitor is running" means none started: plugin monitors need Claude Code 2.1.105 or later, and the plugin must be installed (`eom doctor`). Run `/eom:eom-drive` again in the session.
+2. A monitor "in a session that drives no item" runs in another session than the one that owns the item. Lines still reach it when the owner's session has none; carry on from there with `next`, or restart the owner's session.
+3. `wait.log`, in the folder that holds the project's store (`eom status` prints it), records each line and any error.
+
+Without a monitor nothing is lost: `next` tells the session to wait with `eom job wait`, and calling `next` again any time picks the work up.
+

@@ -135,7 +135,15 @@ pub const HOST_NAMES: &[&str] = &["claude", "codex"];
 /// is a known agent host (plan §7). The plugin's shim `exec`s the binary and a
 /// monitor runs through a shell, so walking up finds the same process from both.
 /// When no ancestor is a known host, the direct parent stands in for it.
+///
+/// `EOM_HOST_PID` names the session process outright, for wrappers and tests
+/// that run EO Mini under a host EO Mini doesn't know.
 pub fn host_session() -> Option<Info> {
+    if let Ok(pid) = std::env::var("EOM_HOST_PID")
+        && let Ok(pid) = pid.trim().parse::<u32>()
+    {
+        return info(pid);
+    }
     let me = info(me())?;
     let parent = info(me.ppid);
     let mut pid = me.ppid;

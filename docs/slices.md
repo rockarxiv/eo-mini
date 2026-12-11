@@ -120,6 +120,9 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 **Proves it.** Listener tests: a killed `eom wait` comes back or its lines reach another listener; two sessions each get only their own items' lines; an unpaired listener falls back to the `eom job wait` rule. A conformance run where the driver is woken by a line, not by the person.
 
+**Built.** `eom wait` registers a listener paired to its session by the host process (the nearest `claude` or `codex` ancestor, the same one `eom mcp` finds), beats every round, ticks the engine and prints lines for open orders, decisions waiting for the person and items that ended in the last 10 minutes. Each line goes to the owner's listener, else the oldest live one, at most one line per item per round. The plugin's `monitors/monitors.json` starts it with `when: on-skill-invoke:eom-drive`; the format follows Claude Code's plugin monitor docs, and an issue reported against 2.1.118 says monitors may not start on their own there, in which case sessions fall back to `eom job wait` as before. `next` checks the session's listener for `eom_working`, `release_pending` and `waiting`. `eom status`, `project_status` and `eom doctor` show the monitors, unpaired ones, and items whose session has none. The proofs are in `tests/listen.rs`. Not done here: watching a real Claude Code session wake on a line.
+
+
 ### Slice 7. Releases and the install guide
 
 **Try it.** On a clean machine, hand an agent `INSTALL.md` and the repository, and let it install EO Mini, connect Claude Code, set up a project and report back what you still need to do.

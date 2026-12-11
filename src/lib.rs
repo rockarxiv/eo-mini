@@ -16,6 +16,7 @@ pub mod git;
 pub mod ids;
 pub mod init;
 pub mod jobs;
+pub mod listen;
 pub mod mcp;
 pub mod orders;
 pub mod paths;
@@ -28,6 +29,7 @@ pub mod snapshot;
 pub mod store;
 pub mod templates;
 pub mod validate;
+pub mod wait;
 
 /// The binary's version, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

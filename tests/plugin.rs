@@ -90,6 +90,17 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
         skill.contains(&format!("contract {CONTRACT}")),
         "the drive skill names the contract it speaks"
     );
+
+    // The monitor runs `eom wait` through the shim once the drive skill is in use.
+    assert_eq!(manifest["monitors"], "./monitors/monitors.json");
+    let monitors = read_json(&root.join("monitors/monitors.json"));
+    let m = &monitors.as_array().expect("monitors.json is a list")[0];
+    assert_eq!(m["command"], "\"${CLAUDE_PLUGIN_ROOT}/bin/eom\" wait");
+    assert_eq!(m["when"], "on-skill-invoke:eom-drive");
+    assert!(
+        skill.contains("EO Mini:"),
+        "the skill says what a wake line looks like"
+    );
 }
 
 #[test]
