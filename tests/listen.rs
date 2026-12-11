@@ -1,0 +1,240 @@
+//! Slice 6: wake lines (plan §11). `eom wait` prints a line when an item
+//! needs a session, to the owner's listener or else to any live one, and
+//! repeats it on the re-announce schedule; `next` tells a session with a
+//! listener to wait for a line instead of running `eom job wait`.
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use common::client::Client;
+use common::*;
+use eom::engine::{Engine, NewItem};
+use eom::listen::{REANNOUNCE_EVERY_MS, REANNOUNCE_FIRST_MS, REANNOUNCE_SECOND_MS};
+use eom::orders::{Host, NextOpts};
+use eom::proc;
+
+/// A process that stands in for an agent session.
+struct Session(Child);
+
+impl Session {
+    fn start() -> Session {
+        Session(Command::new("sleep").arg("600").spawn().unwrap())
+    }
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+    fn info(&self) -> proc::Info {
+        proc::info(self.pid()).unwrap()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn item(engine: &Engine, driver: &str, pipeline: &str) -> String {
+    engine
+        .create_item(&NewItem {
+            title: "Add a greeting".into(),
+            pipeline: Some(pipeline.into()),
+            driver_id: Some(driver.into()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key
+}
+
+fn next(engine: &Engine, driver: &str) -> Value {
+    engine
+        .next(
+            driver,
+            &NextOpts {
+                item: None,
+                force: false,
+                host: Host::ClaudePlugin,
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_line_goes_to_the_owners_listener_then_to_any_live_one() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let (a, b) = (Session::start(), Session::start());
+    let da = engine.register_driver(Some(&a.info())).unwrap();
+    let db = engine.register_driver(Some(&b.info())).unwrap();
+    let la = engine.register_listener(Some(&a.info())).unwrap();
+    let lb = engine.register_listener(Some(&b.info())).unwrap();
+    assert!(engine.has_listener(&da).unwrap());
+
+    let k1 = item(&engine, &da, "loop");
+    let k2 = item(&engine, &db, "loop");
+    let to_b = engine.due_lines(&lb).unwrap();
+    let to_a = engine.due_lines(&la).unwrap();
+    assert_eq!(to_a.len(), 1, "{to_a:?}");
+    assert!(
+        to_a[0].contains(&format!("{k1} has work for an agent")),
+        "{to_a:?}"
+    );
+    assert!(to_a[0].contains("/eom:eom-drive"), "{to_a:?}");
+    assert_eq!(to_b.len(), 1, "{to_b:?}");
+    assert!(to_b[0].contains(&k2), "{to_b:?}");
+    // Printed once: nothing more until the re-announce is due.
+    assert!(engine.due_lines(&la).unwrap().is_empty());
+
+    // A's monitor stops: A's next item's line reaches B's monitor, and A's
+    // session is told to use `eom job wait`.
+    engine.end_listener(&la).unwrap();
+    assert!(!engine.has_listener(&da).unwrap());
+    let k3 = item(&engine, &da, "loop");
+    let to_b = engine.due_lines(&lb).unwrap();
+    assert!(to_b.iter().any(|l| l.contains(&k3)), "{to_b:?}");
+    assert!(engine.due_lines(&la).unwrap().is_empty());
+
+    let st = engine.status().unwrap();
+    assert_eq!(st.listeners.len(), 1);
+    assert!(st.listeners[0].paired);
+    assert!(
+        st.unheard.contains(&k1) && st.unheard.contains(&k3),
+        "{:?}",
+        st.unheard
+    );
+    assert!(!st.unheard.contains(&k2));
+}
+
+#[test]
+fn an_unanswered_line_comes_back_after_30_minutes_then_an_hour_then_every_4_hours() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let s = Session::start();
+    let driver = engine.register_driver(Some(&s.info())).unwrap();
+    let t0 = eom::ids::now_ms();
+    engine.clock.set(Some(t0));
+    let l = engine.register_listener(Some(&s.info())).unwrap();
+    item(&engine, &driver, "loop");
+    let lines_at = |t: i64| {
+        engine.clock.set(Some(t));
+        engine.listener_heartbeat(&l).unwrap();
+        engine.due_lines(&l).unwrap().len()
+    };
+    let first = REANNOUNCE_FIRST_MS;
+    let second = first + REANNOUNCE_SECOND_MS;
+    assert_eq!(lines_at(t0), 1);
+    assert_eq!(lines_at(t0 + first - 1000), 0);
+    assert_eq!(lines_at(t0 + first), 1);
+    assert_eq!(lines_at(t0 + second - 1000), 0);
+    assert_eq!(lines_at(t0 + second), 1);
+    assert_eq!(lines_at(t0 + second + REANNOUNCE_EVERY_MS - 1000), 0);
+    assert_eq!(lines_at(t0 + second + REANNOUNCE_EVERY_MS), 1);
+    assert_eq!(lines_at(t0 + second + 2 * REANNOUNCE_EVERY_MS), 1);
+}
+
+#[test]
+fn next_says_to_wait_for_a_line_only_when_the_session_has_a_listener() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let s = Session::start();
+    let driver = engine.register_driver(Some(&s.info())).unwrap();
+    // The hold pipeline starts with a script job: EO Mini works on its own.
+    let key = item(&engine, &driver, "hold");
+    let v = next(&engine, &driver);
+    assert_eq!(v["kind"], "eom_working", "{v}");
+    assert!(v["rule"].as_str().unwrap().contains("eom job wait"), "{v}");
+
+    let l = engine.register_listener(Some(&s.info())).unwrap();
+    let v = next(&engine, &driver);
+    assert_eq!(v["kind"], "eom_working", "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(
+        rule.contains("monitor") && !rule.contains("eom job wait"),
+        "{v}"
+    );
+
+    // Once the worktree is made the item waits for the person: that's a line too.
+    eventually("the person step", || {
+        let _ = engine.tick();
+        step(&engine, &key).as_deref() == Some("look")
+    });
+    let lines = engine.due_lines(&l).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|x| x.contains(&format!("{key} needs the person to decide"))),
+        "{lines:?}"
+    );
+}
+
+/// Reads `eom wait`'s stdout lines on a thread.
+fn lines_of(child: &mut Child) -> Receiver<String> {
+    let out = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+#[test]
+fn eom_wait_prints_a_line_for_its_session_and_stops_cleanly() {
+    let repo = Repo::new(&[]);
+    let s = Session::start();
+    let mut wait = Command::new(eom_bin())
+        .args(["wait", "--round-ms", "100"])
+        .env("EOM_HOST_PID", s.pid().to_string())
+        .current_dir(&repo.dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = lines_of(&mut wait);
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp").env("EOM_HOST_PID", s.pid().to_string());
+    let mut c = Client::spawn(cmd, &repo.dir, "claude-code");
+    let (v, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err, "{v}");
+
+    // `eom wait` ticks the engine itself, so the worktree job runs and the
+    // implement order opens with no one calling.
+    let line = lines
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a wake line");
+    assert!(
+        line.starts_with("EO Mini: APP-1 has work for an agent"),
+        "{line}"
+    );
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+
+    let (v, _) = c.call("project_status", json!({}));
+    assert_eq!(v["listeners"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["listeners"][0]["paired"], true, "{v}");
+    let doctor = text(&eom(&repo.dir, &["doctor"]));
+    assert!(doctor.contains("1 eom wait monitor(s) running"), "{doctor}");
+
+    // SIGTERM ends it, and it says so in the store.
+    unsafe { libc::kill(wait.id() as i32, libc::SIGTERM) };
+    let status = wait.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let (v, _) = c.call("project_status", json!({}));
+    assert!(v["listeners"].as_array().unwrap().is_empty(), "{v}");
+    let st = text(&eom(&repo.dir, &["status"]));
+    assert!(st.contains("No eom wait monitor is running"), "{st}");
+    let doctor = text(&eom(&repo.dir, &["doctor"]));
+    assert!(
+        doctor.contains("1 open item(s) and no eom wait monitor running"),
+        "{doctor}"
+    );
+}

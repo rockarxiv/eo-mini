@@ -6,5 +6,6 @@
     "name": "rockarxiv"
   },
   "repository": "https://github.com/rockarxiv/eo-mini",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "monitors": "./monitors/monitors.json"
 }

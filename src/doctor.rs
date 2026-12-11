@@ -209,6 +209,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     }
 
     permission_checks(p, checks);
+    monitor_checks(p, checks);
 
     if init::exclude_present(&p.repo) {
         checks.push(ok(".eom/ is excluded from git"));
@@ -301,6 +302,49 @@ fn plugin_checks(checks: &mut Vec<Check>) {
             ),
             "Reinstall the plugin.",
         )),
+    }
+}
+
+/// The `eom wait` monitors that wake quiet sessions (§11). Only worth a
+/// warning while items are open: with none, no monitor is fine.
+fn monitor_checks(p: &Project, checks: &mut Vec<Check>) {
+    let Ok(path) = p.store_path() else { return };
+    let Ok(store) = crate::store::Store::open_read_only(&path) else {
+        return;
+    };
+    if store.ensure_usable().is_err() {
+        return;
+    }
+    let now = crate::ids::now_ms();
+    let (Ok(listeners), Ok(items)) = (store.listener_views(now), store.open_items()) else {
+        return;
+    };
+    let log = path.parent().map(|d| d.join("wait.log"));
+    let log = log
+        .as_deref()
+        .map(|l| l.display().to_string())
+        .unwrap_or_else(|| "wait.log".into());
+    if !listeners.is_empty() {
+        let unpaired = listeners.iter().filter(|l| !l.paired).count();
+        checks.push(ok(format!(
+            "{} eom wait monitor(s) running{}; their log is {log}",
+            listeners.len(),
+            if unpaired > 0 {
+                format!(", {unpaired} in a session that drives no item")
+            } else {
+                String::new()
+            }
+        )));
+    } else if !items.is_empty() {
+        checks.push(warn(
+            format!(
+                "{} open item(s) and no eom wait monitor running, so nothing wakes a quiet session when they need it",
+                items.len()
+            ),
+            format!(
+                "Run /eom:eom-drive in a Claude Code session (2.1.105 or later); the plugin starts the monitor with it. If it still doesn't run, look in {log}. Without it, sessions use `eom job wait`."
+            ),
+        ));
     }
 }
 

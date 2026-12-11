@@ -1,0 +1,8 @@
+[
+  {
+    "name": "eom-wait",
+    "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/eom\" wait",
+    "description": "EO Mini: a line when an item needs this session (work for an agent, a decision for the person, or an item that ended)",
+    "when": "on-skill-invoke:eom-drive"
+  }
+]

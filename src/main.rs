@@ -110,6 +110,12 @@ enum Command {
     },
     /// Serve the MCP tools on stdin and stdout (the plugin starts this).
     Mcp,
+    /// Print a line when an item needs this session (the plugin's monitor runs this).
+    Wait {
+        /// How often to look, in milliseconds.
+        #[arg(long, default_value_t = 5000, hide = true)]
+        round_ms: u64,
+    },
     /// Answer a decision that's waiting for you.
     Decide {
         /// The decision's id, as `eom status` shows it.
@@ -428,6 +434,17 @@ fn main() -> ExitCode {
         }
 
         Command::Mcp => match current_exe().and_then(|bin| mcp::serve(cwd, bin)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
+
+        Command::Wait { round_ms } => match current_exe().and_then(|bin| {
+            eom::wait::run(
+                &cwd,
+                bin,
+                std::time::Duration::from_millis(round_ms.max(50)),
+            )
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(e),
         },

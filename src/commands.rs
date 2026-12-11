@@ -135,6 +135,10 @@ pub struct Status {
     pub orphaned: Vec<String>,
     /// Files under eom/ that differ from the last commit.
     pub uncommitted_rules: Vec<String>,
+    /// The live `eom wait` listeners; an unpaired one runs in no session that drives items.
+    pub listeners: Vec<crate::listen::ListenerView>,
+    /// Open items whose session has no live listener: no line will wake it.
+    pub unheard: Vec<String>,
 }
 
 /// Opens a project's store to read, with a clear message when it can't.
@@ -169,6 +173,8 @@ pub fn status(dir: &Path) -> Result<Status> {
         items: s.open_items()?,
         pending_decisions: s.pending_decisions()?,
         orphaned: s.orphaned()?,
+        listeners: s.listener_views(ids::now_ms())?,
+        unheard: s.items_without_listener(ids::now_ms())?,
         uncommitted_rules: if project.eom_dir.starts_with(&project.repo.toplevel) {
             project.repo.uncommitted(&eom_rel)
         } else {
@@ -217,6 +223,28 @@ pub fn print_status(st: &Status) {
         println!(
             "The agent session driving {} ended. The next session to call next picks them up.",
             st.orphaned.join(", ")
+        );
+    }
+    let unpaired = st.listeners.iter().filter(|l| !l.paired).count();
+    if st.listeners.is_empty() {
+        println!(
+            "No eom wait monitor is running, so no line will wake a session when an item needs it."
+        );
+    } else {
+        println!(
+            "{} eom wait monitor(s) running{}.",
+            st.listeners.len(),
+            if unpaired > 0 {
+                format!(", {unpaired} in a session that drives no item (listener unpaired)")
+            } else {
+                String::new()
+            }
+        );
+    }
+    if !st.unheard.is_empty() && !st.listeners.is_empty() {
+        println!(
+            "The session driving {} has no monitor of its own; their lines go to another session's monitor.",
+            st.unheard.join(", ")
         );
     }
     if !st.uncommitted_rules.is_empty() {

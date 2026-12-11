@@ -182,6 +182,18 @@ fn job_wait_rule(job: &str) -> String {
     format!("Run `eom job wait {job}` in the shell. If it says to call again, do. Then call next.")
 }
 
+/// What to do while EO Mini works on its own: wait for a wake line when this
+/// session has a live `eom wait` listener (plan §11), else run `eom job wait`.
+fn wait_rule(heard: bool, job: &str) -> String {
+    if heard {
+        "Stop here. A line from EO Mini's monitor will wake this session when there is work; then call next. If the person writes first, call next then.".to_string()
+    } else {
+        job_wait_rule(job)
+    }
+}
+
+const HEARD_WAITING_RULE: &str = "Stop calling. A line from EO Mini's monitor will wake this session when there is work. If the person writes before that, call next again.";
+
 fn worker_prompt(role: &str, tok: &str) -> String {
     let work = match role {
         "implementer" => {
@@ -803,9 +815,10 @@ impl Engine {
             return Ok(v);
         }
         // 3. Nothing to act on: what each item waits on.
+        let heard = self.has_listener(driver)?;
         let mut waiting = Vec::new();
         for id in scope {
-            waiting.push(self.passive(*id, opts.host, now)?);
+            waiting.push(self.passive(*id, opts.host, heard, now)?);
         }
         waiting.sort_by_key(Passive::priority);
         let first = &waiting[0];
@@ -822,7 +835,7 @@ impl Engine {
     }
 
     /// What one item waits on, when it has nothing for the driver to do.
-    fn passive(&self, item_id: i64, host: Host, now: i64) -> Result<Passive> {
+    fn passive(&self, item_id: i64, host: Host, heard: bool, now: i64) -> Result<Passive> {
         let item = self.item_by_id(item_id)?;
         let key = item.key.clone();
         let order: Option<Order> = self
@@ -852,7 +865,7 @@ impl Engine {
                 key,
                 state: "release_pending",
                 fields: json!({ "order": tok, "job": job, "applies_in": span(at.unwrap_or(now) - now) }),
-                rule: job_wait_rule(&job),
+                rule: wait_rule(heard, &job),
             });
         }
         let job: Option<(String, String, String)> = self
@@ -877,7 +890,7 @@ impl Engine {
                 key,
                 state: "eom_working",
                 fields: json!({ "job": id, "doing": doing }),
-                rule: job_wait_rule(&id),
+                rule: wait_rule(heard, &id),
             });
         }
         if let Some(o) = order {
@@ -925,7 +938,11 @@ impl Engine {
             key,
             state: "waiting",
             fields: json!({ "on": on }),
-            rule: host.waiting_rule().to_string(),
+            rule: if heard {
+                HEARD_WAITING_RULE.to_string()
+            } else {
+                host.waiting_rule().to_string()
+            },
         })
     }
 
@@ -1608,6 +1625,18 @@ impl Engine {
             params![order.id, RELEASE_JOB],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let driver: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT driver_id FROM leases WHERE order_id = ?1 AND generation = ?2",
+                params![order.id, order.generation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let heard = match driver {
+            Some(d) => self.has_listener(&d)?,
+            None => false,
+        };
         Ok(json!({
             "status": "release_pending",
             "kind": "release_pending",
@@ -1618,7 +1647,7 @@ impl Engine {
             "applies_in": span(at - now),
             "rule": format!(
                 "The worker may still be at work, so EO Mini applies the release once it has been quiet for 3 minutes. {}",
-                job_wait_rule(&job)
+                wait_rule(heard, &job)
             ),
         }))
     }

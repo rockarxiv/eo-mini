@@ -202,6 +202,10 @@ pub struct ProjectStatus {
     pub running_jobs: Vec<JobView>,
     /// Open items whose agent session ended; the next session to call `next` picks them up.
     pub orphaned: Vec<String>,
+    /// The live `eom wait` listeners; an unpaired one runs in no session that drives items.
+    pub listeners: Vec<crate::listen::ListenerView>,
+    /// Open items whose session has no live listener: no line will wake it.
+    pub unheard: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1338,6 +1342,8 @@ impl Engine {
             recently_ended,
             running_jobs: self.job_views(None, true)?,
             orphaned: self.orphaned()?,
+            listeners: self.store.listener_views(self.now())?,
+            unheard: self.store.items_without_listener(self.now())?,
         })
     }
 
