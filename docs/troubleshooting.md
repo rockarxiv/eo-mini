@@ -102,3 +102,11 @@ When a test fails because of that (it couldn't resolve a host, or couldn't write
 - the tests need an environment variable: add its name to `verify.env`.
 
 `eom doctor` checks that the sandbox starts. If it can't (no `bwrap` on Linux, or user namespaces turned off), every verify fails until it's fixed. `verify.sandbox: false` turns it off and runs setup and tests in your normal environment; `eom validate` warns about that.
+
+## Publishing to GitHub fails
+
+`publish` runs `gh`, signed in as you (`gh auth status`). It needs `origin` to be the GitHub repository; when `origin`'s URL isn't a `github.com` one (a mirror, or a host alias in your SSH config), set `github_repo: owner/name` in `eom/project.yaml` on the base branch, commit it, and retry: an item keeps the settings it started with, so `retry` at `needs-attention` reads the item's own copy, and an item started before the change needs `rework` or a new item. A push refused by the remote (a protected branch, or no write access) fails the step with git's own words. EO Mini never force-pushes: when someone pushed to the item's branch, `publish` answers `remote_changed` and `sync` merges their commits first.
+
+## `publish` found a secret or a large file
+
+`publish` scans every commit it would push that isn't already on GitHub. A `publish_blocked` entry names the file and line (never the value). Choose `rework` to have the worker remove it, or `allow_finding` if it isn't a real secret; nothing was pushed.

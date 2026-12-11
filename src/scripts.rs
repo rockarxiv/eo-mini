@@ -98,7 +98,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 600,
         needs: &["git"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.3",
     },
     Manifest {
         name: "publish",
@@ -122,7 +122,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 600,
         needs: &["git", "gh"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.3",
     },
     Manifest {
         name: "ready-pr",
@@ -135,7 +135,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 120,
         needs: &["gh"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.4",
     },
     Manifest {
         name: "reply-pr",
@@ -148,7 +148,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 300,
         needs: &["gh"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.5",
     },
     Manifest {
         name: "reopen-pr",
@@ -161,7 +161,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 120,
         needs: &["gh"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.4",
     },
     Manifest {
         name: "watch-pr",
@@ -183,7 +183,7 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 120,
         needs: &["gh"],
         secrets: &[],
-        runnable_from: "phase 2",
+        runnable_from: "slice 2.4",
     },
 ];
 

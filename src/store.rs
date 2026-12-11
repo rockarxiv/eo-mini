@@ -42,6 +42,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V3,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V4,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -242,7 +246,15 @@ CREATE TABLE outbox (
 ) STRICT;
 "#;
 
-/// Slice 6: the `eom wait` listeners and the wake lines they printed (plan §11).
+/// Slice 2.3: the item's pull request and what EO Mini last pushed (plan §5).
+const SCHEMA_V4: &str = r#"
+ALTER TABLE items ADD COLUMN pr_number INTEGER;
+ALTER TABLE items ADD COLUMN pr_url TEXT;
+-- The last verified commit EO Mini pushed to the item's branch on the remote.
+ALTER TABLE items ADD COLUMN pushed_commit TEXT;
+"#;
+
+/// Slice 2.2: secret-scan findings and the secret store's names (plan §4).
 const SCHEMA_V3: &str = r#"
 -- Secret-scan findings on an item's commits (plan §4). `open` until a later
 -- commit passes the scan or the person allows it; `allowed` findings are
@@ -275,6 +287,7 @@ CREATE TABLE secrets (
 ) STRICT;
 "#;
 
+/// Slice 6: the `eom wait` listeners and the wake lines they printed (plan §11).
 const SCHEMA_V2: &str = r#"
 -- One row per `eom wait` process. It pairs with the agent session whose
 -- host process it runs under, as `eom mcp` does for drivers.

@@ -1,0 +1,181 @@
+//! `eom:sync@1`: brings the item's branch up to date before a push (plan §5).
+//!
+//! It starts from the last verified commit (leftovers in the worktree are
+//! archived first, plan §7), fetches, then merges the PR branch's new commits
+//! (a collaborator's) and the base branch. It merges and never rebases, so a
+//! pushed branch is never rewritten. On a conflict it leaves the merge in
+//! progress, with the markers in the files, for the implementer.
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use super::{Input, Output, check_pointer, cleanup, find_admin_dir};
+use crate::git::Safe;
+
+pub fn run(input: &Input) -> Output {
+    match sync(input) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+fn sync(input: &Input) -> Result<Output> {
+    let path = &input.worktree;
+    let Some(admin) = find_admin_dir(&input.repo.common_dir, path) else {
+        bail!(
+            "the item's worktree at {} is gone; retry from worktree to make it again",
+            path.display()
+        );
+    };
+    check_pointer(path, &admin)?;
+    let remote = input.remote.clone().unwrap_or_default();
+    let wt = Safe::worktree(&admin, path);
+    let head = wt.run(&["rev-parse", "HEAD"])?;
+    let start = input
+        .remote
+        .as_ref()
+        .and_then(|r| r.last_verified.clone())
+        .or_else(|| input.base_commit.clone())
+        .unwrap_or_else(|| head.clone());
+
+    // Leftovers beyond the last verified commit are archived, then the
+    // worktree goes back to that commit (plan §7).
+    let merging = admin.join("MERGE_HEAD").exists();
+    let dirty = !wt
+        .run(&["status", "--porcelain", "--untracked-files=normal"])?
+        .is_empty();
+    let mut archived = Value::Null;
+    if head != start || dirty || merging {
+        let mut arch = input.clone();
+        arch.remove = Vec::new();
+        arch.expect_tip = None;
+        arch.reason = Some("leftovers in the worktree before sync".into());
+        let out = cleanup::run(&arch);
+        if out.result != "done" {
+            bail!(
+                "can't archive the worktree's leftovers before syncing: {}",
+                out.comment.unwrap_or_default()
+            );
+        }
+        archived = out.entry["archive"].clone();
+        if merging {
+            let _ = wt.try_run(&["merge", "--abort"]);
+        }
+        wt.run(&["reset", "--hard", "--quiet", &start])?;
+        wt.run(&["clean", "-fd", "--quiet"])?;
+    }
+
+    // Fetch the base branch and the item's branch, when the remote has it.
+    let mut fetched: Vec<String> = Vec::new();
+    let mut merge_from: Vec<(String, &'static str)> = Vec::new();
+    if remote.name.is_empty() {
+        let base = format!("refs/heads/{}", remote.base_branch);
+        merge_from.push((base, "base"));
+    } else {
+        let name = &remote.name;
+        let base = &remote.base_branch;
+        let base_ref = format!("refs/remotes/{name}/{base}");
+        let branch_ref = format!("refs/remotes/{name}/{}", input.branch);
+        fetch(&wt, name, base, &base_ref)?;
+        fetched.push(base.clone());
+        let has_branch = wt
+            .try_run(&[
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                name,
+                &format!("refs/heads/{}", input.branch),
+            ])
+            .is_some();
+        if has_branch {
+            fetch(&wt, name, &input.branch, &branch_ref)?;
+            fetched.push(input.branch.clone());
+            merge_from.push((branch_ref, "branch"));
+        }
+        merge_from.push((base_ref, "base"));
+    }
+
+    let mut merged: Vec<Value> = Vec::new();
+    for (from, what) in &merge_from {
+        let Some(tip) = wt.try_run(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{from}^{{commit}}"),
+        ]) else {
+            continue;
+        };
+        if wt
+            .try_run(&["merge-base", "--is-ancestor", &tip, "HEAD"])
+            .is_some()
+        {
+            continue;
+        }
+        let short = from
+            .strip_prefix("refs/remotes/")
+            .or_else(|| from.strip_prefix("refs/heads/"))
+            .unwrap_or(from);
+        let message = format!("Merge {short} into {}", input.branch);
+        let mut args = vec!["merge", "--no-ff", "--no-edit", "-m", &message];
+        let sign = remote.sign;
+        if !sign {
+            args.push("--no-gpg-sign");
+        }
+        args.push(&tip);
+        let out = wt.command(&args).output().context("can't run git merge")?;
+        if !out.status.success() {
+            let conflicted: Vec<String> = wt
+                .run(&["diff", "--name-only", "--diff-filter=U", "-z"])
+                .unwrap_or_default()
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+            if conflicted.is_empty() {
+                let _ = wt.try_run(&["merge", "--abort"]);
+                bail!(
+                    "git couldn't merge {short}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            return Ok(Output::ok(
+                "conflict",
+                json!({
+                    "merging": short,
+                    "what": what,
+                    "files": conflicted,
+                    "previous": start,
+                    "merged": merged,
+                    "archived": archived,
+                    "fetched": fetched,
+                }),
+            ));
+        }
+        merged.push(json!({ "from": short, "what": what, "tip": tip }));
+    }
+    let commit = wt.run(&["rev-parse", "HEAD"])?;
+    Ok(Output::ok(
+        "synced",
+        json!({
+            "commit": commit,
+            "previous": start,
+            "merged": merged,
+            "archived": archived,
+            "fetched": fetched,
+        }),
+    ))
+}
+
+/// Fetches one branch of the remote into a remote-tracking ref.
+fn fetch(wt: &Safe, remote: &str, branch: &str, into: &str) -> Result<()> {
+    wt.run(&[
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        remote,
+        &format!("+refs/heads/{branch}:{into}"),
+    ])
+    .with_context(|| format!("can't fetch {branch} from {remote}"))?;
+    Ok(())
+}

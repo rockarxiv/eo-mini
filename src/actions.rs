@@ -47,6 +47,7 @@ pub const ENTRY_KINDS: &[&str] = &[
     "approved_plan",     // the person approved a planner's plan
     "secret_finding",    // a scan found something that looks like a secret
     "pr_comments",       // new pull request comments
+    "publish_blocked",   // publish found a secret or a large file before pushing
 ];
 
 /// The placeholders a brief template may use.

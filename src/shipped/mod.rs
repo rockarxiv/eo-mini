@@ -10,6 +10,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod cleanup;
+pub mod forge;
+pub mod publish;
+pub mod sync;
 pub mod verify;
 pub mod worktree;
 
@@ -66,6 +69,50 @@ pub struct Input {
     /// starts the script; never stored with the job.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
+    /// For the scripts that talk to the remote and GitHub (phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteInput>,
+}
+
+/// The remote, the base branch on it and the item's pull request (plan §5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteInput {
+    /// The git remote, `origin`.
+    pub name: String,
+    /// The base branch, by its name on the remote.
+    pub base_branch: String,
+    /// The GitHub repository as `owner/name`, when there is one.
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    /// The last verified commit, which is what gets pushed.
+    #[serde(default)]
+    pub last_verified: Option<String>,
+    /// The last verified commit EO Mini pushed.
+    #[serde(default)]
+    pub pushed: Option<String>,
+    /// The item's pull request, once there is one.
+    #[serde(default)]
+    pub pr_number: Option<i64>,
+    /// The item's text, for a new pull request.
+    #[serde(default)]
+    pub body: String,
+    /// The project's id, for the hidden marker on what EO Mini posts.
+    #[serde(default)]
+    pub project_id: String,
+    /// The outbox row's nonce for this step's outside effect (plan §7).
+    #[serde(default)]
+    pub nonce: Option<String>,
+    /// For the scans before a push: allowed fingerprints and the size limit.
+    #[serde(default)]
+    pub allowed_findings: Vec<String>,
+    #[serde(default)]
+    pub size_limit_mb: Option<u64>,
+    /// Agent settings the item's change edits, for the PR's description.
+    #[serde(default)]
+    pub agent_config: Vec<String>,
+    /// Sign the merge commits `sync` makes.
+    #[serde(default)]
+    pub sign: bool,
 }
 
 /// What the commit and verify job needs besides the item's worktree.
@@ -169,6 +216,8 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("worktree", 1) => worktree::run(input),
         ("cleanup", 1) => cleanup::run(input),
         ("verify", 1) => verify::run(input),
+        ("sync", 1) => sync::run(input),
+        ("publish", 1) => publish::run(input),
         _ => {
             if crate::scripts::shipped(name, version).is_some() {
                 bail!("eom:{name}@{version} isn't runnable in this version of eom yet");
@@ -179,7 +228,13 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
 }
 
 /// The shipped scripts this binary can run.
-pub const RUNNABLE: &[(&str, u32)] = &[("worktree", 1), ("cleanup", 1), ("verify", 1)];
+pub const RUNNABLE: &[(&str, u32)] = &[
+    ("worktree", 1),
+    ("cleanup", 1),
+    ("verify", 1),
+    ("sync", 1),
+    ("publish", 1),
+];
 
 pub fn runnable(name: &str, version: u32) -> bool {
     RUNNABLE.contains(&(name, version))

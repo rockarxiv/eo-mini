@@ -1,0 +1,135 @@
+//! A fake GitHub for the publishing tests: a bare repository as `origin`, and
+//! the fake `gh` in `tests/fake_gh`, whose pull requests live in a JSON file
+//! in the project's git folder.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Repo, git};
+
+pub const SLUG: &str = "acme/app";
+
+pub struct Github {
+    _tmp: tempfile::TempDir,
+    /// The bare repository standing in for GitHub's copy.
+    pub remote: PathBuf,
+    state: PathBuf,
+}
+
+impl Github {
+    /// Makes `origin` a bare repository holding the project's `main`, and
+    /// starts the fake GitHub with no pull requests.
+    pub fn attach(repo: &Repo) -> Github {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("app.git");
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", "-b", "main", "app.git"],
+        );
+        git(
+            &repo.dir,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo.dir, &["push", "-q", "origin", "main"]);
+        let common = git(
+            &repo.dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let state = Path::new(&common).join("fake-github.json");
+        let gh = Github {
+            _tmp: tmp,
+            remote,
+            state,
+        };
+        gh.save(&json!({
+            "repo": SLUG,
+            "login": "me",
+            "prs": [],
+            "next": 1,
+            "remote": gh.remote,
+            "drafts": true,
+        }));
+        gh
+    }
+
+    pub fn load(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&self.state).unwrap()).unwrap()
+    }
+
+    pub fn save(&self, v: &Value) {
+        std::fs::write(&self.state, serde_json::to_string_pretty(v).unwrap()).unwrap();
+    }
+
+    pub fn pr(&self, n: i64) -> Value {
+        self.load()["prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["number"] == n)
+            .cloned()
+            .unwrap_or_else(|| panic!("no PR #{n}"))
+    }
+
+    pub fn prs(&self) -> Vec<Value> {
+        self.load()["prs"].as_array().unwrap().clone()
+    }
+
+    /// Changes PR `n`'s fields, as someone on GitHub would.
+    pub fn set_pr(&self, n: i64, f: impl FnOnce(&mut Value)) {
+        let mut st = self.load();
+        let pr = st["prs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["number"] == n)
+            .unwrap();
+        f(pr);
+        self.save(&st);
+    }
+
+    pub fn set(&self, key: &str, v: Value) {
+        let mut st = self.load();
+        st[key] = v;
+        self.save(&st);
+    }
+
+    /// The remote's commit for `branch`, if it has the branch.
+    pub fn tip(&self, branch: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                self.remote.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+            ])
+            .arg(format!("refs/heads/{branch}"))
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Commits `files` on `branch` from a separate clone and pushes, as a
+    /// collaborator would.
+    pub fn push_commit(&self, branch: &str, files: &[(&str, &str)], message: &str) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        git(
+            tmp.path(),
+            &["clone", "-q", self.remote.to_str().unwrap(), "clone"],
+        );
+        git(&clone, &["checkout", "-q", branch]);
+        for (path, body) in files {
+            let p = clone.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", message]);
+        git(&clone, &["push", "-q", "origin", branch]);
+        git(&clone, &["rev-parse", "HEAD"])
+    }
+}

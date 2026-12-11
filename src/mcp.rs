@@ -52,7 +52,7 @@ pub struct ItemCreateParams {
     /// Any string unique to this request; repeating a call with the same one returns the item made the first time.
     #[serde(default)]
     pub request_id: Option<String>,
-    /// Keys of items this one waits on (from phase 2).
+    /// Keys of items this one waits on.
     #[serde(default)]
     pub blocked_by: Vec<String>,
 }

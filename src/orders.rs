@@ -1842,6 +1842,24 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 }
             }
         }
+        "conflict" => {
+            let e = &p["entry"];
+            lines.push(format!(
+                "EO Mini merged {} into the item's branch to bring it up to date, and the merge stopped on conflicts in: {}.",
+                e["merging"].as_str().unwrap_or("the base branch"),
+                e["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            lines.push(
+                "The merge is still in progress in the worktree. Resolve the conflict markers in those files, keeping both sides' intent, and change nothing else. Then submit done; EO Mini finishes the merge as a merge commit and checks it. Don't run git merge, commit or reset yourself."
+                    .to_string(),
+            );
+        }
         "rework" => {
             if let Some(why) = p["stopped"].as_str() {
                 lines.push(format!("The item had stopped for the person: {why}"));

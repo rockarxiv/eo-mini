@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod github;
 pub mod work;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,13 @@ pub fn shared() -> &'static Path {
             std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("gitconfig"));
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::remove_var("EOM_CONTRACT_RANGE");
+            // A fake `gh` first on the path: it answers only in repositories
+            // a test set up as fake GitHub ones (see `github.rs`).
+            let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_gh");
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs = vec![fake];
+            dirs.extend(std::env::split_paths(&path));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
         }
         dir
     })

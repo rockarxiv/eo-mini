@@ -28,6 +28,8 @@ fn create(input: &Input) -> Result<Output> {
     let repo = Safe::worktree(&input.repo.common_dir, &input.repo.toplevel);
 
     let mut reused = false;
+    let mut base_commit = input.base_commit.clone();
+    let mut notes: Vec<String> = Vec::new();
     if path.exists() {
         match find_admin_dir(&input.repo.common_dir, path) {
             Some(admin) => {
@@ -76,7 +78,15 @@ fn create(input: &Input) -> Result<Output> {
         if exists {
             repo.run(&["worktree", "add", "--", &path_s, &input.branch])?;
         } else {
-            let Some(base) = input.base_commit.as_deref() else {
+            let fetched = fetch_base(&repo, input);
+            if let Some(Ok(commit)) = &fetched {
+                base_commit = Some(commit.clone());
+            } else if let Some(Err(e)) = &fetched {
+                notes.push(format!(
+                    "couldn't fetch the base branch, so the branch starts from the local one: {e:#}"
+                ));
+            }
+            let Some(base) = base_commit.as_deref() else {
                 bail!("there's no base commit to start {} from", input.branch);
             };
             repo.run(&[
@@ -144,12 +154,32 @@ fn create(input: &Input) -> Result<Output> {
         json!({
             "worktree": path,
             "branch": input.branch,
-            "base_commit": input.base_commit,
+            "base_commit": base_commit,
             "reused": reused,
             "copied": copied,
             "setup": setup,
+            "notes": notes,
         }),
     ))
+}
+
+/// From phase 2 a new branch starts from the base branch as the remote has
+/// it, so dependent work starts from merged code (plan §7). `None` when the
+/// repository has no remote.
+fn fetch_base(repo: &Safe, input: &Input) -> Option<Result<String>> {
+    let remote = input.remote.as_ref().filter(|r| !r.name.is_empty())?;
+    let tracking = format!("refs/remotes/{}/{}", remote.name, remote.base_branch);
+    Some(
+        repo.run(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            &remote.name,
+            &format!("+refs/heads/{}:{tracking}", remote.base_branch),
+        ])
+        .and_then(|_| repo.run(&["rev-parse", "--verify", &format!("{tracking}^{{commit}}")])),
+    )
 }
 
 fn check_inputs(input: &Input) -> Result<()> {

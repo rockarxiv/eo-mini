@@ -79,8 +79,15 @@ fn request_id_makes_one_item() {
 #[test]
 fn pipelines_this_slice_cant_run_are_refused() {
     let repo = Repo::new(&[]);
+    std::fs::write(
+        repo.dir.join("eom/pipelines/delivery.yaml"),
+        include_str!("../templates/pipelines/delivery.yaml"),
+    )
+    .unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "delivery"]);
     let engine = repo.engine();
-    // Slice 4 runs the minimal pipeline, verify checks and all.
+    // The minimal pipeline runs, verify checks and all.
     let made = engine
         .create_item(&NewItem {
             title: "Agent work".into(),
@@ -88,6 +95,16 @@ fn pipelines_this_slice_cant_run_are_refused() {
         })
         .unwrap();
     assert!(made.created);
+    // Delivery watches the PR, which comes in slice 2.4.
+    let err = engine
+        .create_item(&NewItem {
+            title: "On GitHub".into(),
+            pipeline: Some("delivery".into()),
+            ..NewItem::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("yet"), "{err}");
     let err = engine
         .create_item(&NewItem {
             title: "Waits".into(),
@@ -97,7 +114,7 @@ fn pipelines_this_slice_cant_run_are_refused() {
         })
         .unwrap_err()
         .to_string();
-    assert!(err.contains("phase 2"), "{err}");
+    assert!(err.contains("isn't an item here"), "{err}");
 }
 
 /// Waits for the item's running job to record its process, and returns it.

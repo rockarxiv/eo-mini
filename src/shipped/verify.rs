@@ -670,7 +670,7 @@ fn status_output(mut c: Command) -> Result<String> {
 /// The paths the item's side changed between `from` and `to`, optionally
 /// only those with a diff status (`A` for new files). When `to` is a merge
 /// commit, paths whose content matches the merged-in side are left out.
-fn item_paths(
+pub(super) fn item_paths(
     wt: &Safe,
     from: &str,
     to: &str,
@@ -703,7 +703,7 @@ fn item_paths(
 }
 
 /// Paths git treats as binary between two commits.
-fn binary_paths(wt: &Safe, from: &str, to: &str) -> Result<Vec<String>> {
+pub(super) fn binary_paths(wt: &Safe, from: &str, to: &str) -> Result<Vec<String>> {
     let out = wt.run(&["diff", "--numstat", "-z", "--no-renames", from, to, "--"])?;
     Ok(out
         .split('\0')
@@ -751,7 +751,7 @@ fn added_lines(wt: &Safe, from: &str, to: &str, path: &str) -> Vec<(u64, String)
 /// What looks like a secret in the lines the item introduced since `previous`
 /// (plan §4). On a merge commit, lines that the other side already had came
 /// from the base branch, which the item can't change, so they're skipped.
-fn scan_item(
+pub(super) fn scan_item(
     wt: &Safe,
     previous: &str,
     commit: &str,
