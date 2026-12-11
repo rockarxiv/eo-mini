@@ -132,6 +132,23 @@ fn clean(input: &Input) -> Result<Output> {
         });
     }
 
+    // A `done` step: the branch must end at the last reviewed, verified
+    // commit. A stray commit on top was archived above; move the branch back
+    // before anything is removed, so a failed removal leaves it right.
+    let mut moved_back = serde_json::Value::Null;
+    if let (Some(expect), Some(tip)) = (input.expect_tip.as_deref(), branch_tip.as_deref())
+        && expect != tip
+        && !input.remove.iter().any(|r| r == "branch")
+    {
+        if archive.is_null() {
+            bail!(
+                "the branch {} is at {tip}, not at the last verified commit {expect}, and nothing archived it, so it stays",
+                input.branch
+            );
+        }
+        repo.run(&["update-ref", &branch_ref, expect, tip])?;
+        moved_back = json!({ "from": tip, "to": expect });
+    }
     let mut removed = Vec::new();
     // The verify checkout is EO Mini's own; it goes whenever the worktree does.
     if input.remove.iter().any(|r| r == "worktree")
@@ -156,22 +173,6 @@ fn clean(input: &Input) -> Result<Output> {
             removed.push("worktree");
         }
         let _ = repo.try_run(&["worktree", "prune"]);
-    }
-    // A `done` step: the branch must end at the last reviewed, verified
-    // commit. A stray commit on top was archived above; move the branch back.
-    let mut moved_back = serde_json::Value::Null;
-    if let (Some(expect), Some(tip)) = (input.expect_tip.as_deref(), branch_tip.as_deref())
-        && expect != tip
-        && !input.remove.iter().any(|r| r == "branch")
-    {
-        if archive.is_null() {
-            bail!(
-                "the branch {} is at {tip}, not at the last verified commit {expect}, and nothing archived it, so it stays",
-                input.branch
-            );
-        }
-        repo.run(&["update-ref", &branch_ref, expect, tip])?;
-        moved_back = json!({ "from": tip, "to": expect });
     }
     if input.remove.iter().any(|r| r == "branch") && branch_tip.is_some() {
         if archive.is_null() {

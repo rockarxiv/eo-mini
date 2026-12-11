@@ -101,16 +101,27 @@ fn create(engine: &Engine, driver: &Driver, title: &str) -> String {
 }
 
 /// Ticks until the item's jobs are over and it's on `want`.
+fn busy(engine: &Engine, key: &str) -> bool {
+    engine
+        .detail(key)
+        .unwrap()
+        .jobs
+        .iter()
+        .any(|j| j.kind != "release" && (j.state == "running" || j.state == "queued"))
+}
+
 fn wait_for_step(engine: &Engine, key: &str, want: &str) {
     eventually(&format!("{key} at {want}"), || {
         let _ = engine.tick();
-        let busy = engine
-            .detail(key)
-            .unwrap()
-            .jobs
-            .iter()
-            .any(|j| j.kind != "release" && (j.state == "running" || j.state == "queued"));
-        !busy && step(engine, key).as_deref() == Some(want)
+        !busy(engine, key) && step(engine, key).as_deref() == Some(want)
+    });
+}
+
+/// Ticks until the item's jobs, cleanup included, have all finished.
+fn wait_for_jobs(engine: &Engine, key: &str) {
+    eventually(&format!("{key}'s jobs"), || {
+        let _ = engine.tick();
+        !busy(engine, key)
     });
 }
 
@@ -249,6 +260,7 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
         let _ = engine.tick();
         !wt.exists() && !checkout.exists()
     });
+    wait_for_jobs(&engine, &a);
 }
 
 #[test]
@@ -344,10 +356,8 @@ fn a_stray_commit_on_the_branch_tip_is_archived_at_done() {
     engine
         .submit(&tok, &json!({ "result": "approved", "summary": "Good." }))
         .unwrap();
-    eventually("the cleanup", || {
-        let _ = engine.tick();
-        !wt.exists()
-    });
+    wait_for_jobs(&engine, &key);
+    assert!(!wt.exists(), "the worktree is removed");
     let branch = format!("refs/heads/eom/{key}");
     assert_eq!(git(&repo.dir, &["rev-parse", &branch]), verified);
     let archive = git(
