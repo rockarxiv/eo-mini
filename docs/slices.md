@@ -166,6 +166,8 @@ Settle the open points listed in §16 before slice 2.3. Six slices:
 ## Phase 3: Codex
 
 1. **The experiment** (§11): MCP outside the sandbox, tools without approval, the 10-minute schedule, how the Codex app hosts chats, whether a tick's workers outlive its run, and the shell timeout. Its results can change the next two slices.
+
+   **Built.** The experiment needs a real Codex app, so this slice builds what records it. Every `eom mcp` writes a row about the host it runs under (schema 7, `host_runs`): the client and its version, the host process, whether it could write the data folder, any sandbox marker in its environment, whether it reached GitHub, and the tools called with their `_meta` keys. `eom hosts` lists the runs; `eom doctor` shows the last one per kind of host and warns when one looks sandboxed. [watches.md](watches.md) holds the protocol, what the Codex documentation says (read December 11, 2026) and the results table, with every Codex line still to run. The next two slices follow the documentation where the experiment hasn't spoken. The proofs are in `tests/hosts.rs`.
 2. **Driving from Codex.** `eom install --agent codex`, the agent files, skills and tool annotations. *Try it:* `$eom-drive` runs `minimal.yaml` in a Codex chat.
 3. **The scheduled watcher.** The `poll` and `item_park` tools, the watcher driver lease and the scheduled task that `eom-setup` creates. *Try it:* a review comment is picked up by the 10-minute tick with no chat open.
 

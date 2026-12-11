@@ -54,6 +54,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V6,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V7,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -255,6 +259,34 @@ CREATE TABLE outbox (
 "#;
 
 /// Slice 2.5: replies the person approved, waiting to be posted (plan §5).
+/// Slice 3.1: what each `eom mcp` saw of the agent host it ran under, for
+/// the Codex experiment (plan §11) and `eom hosts`.
+const SCHEMA_V7: &str = r#"
+-- One row per `eom mcp` process in this project: the client it answered,
+-- the host process it ran under, whether it could write the data folder and
+-- reach GitHub (so whether it ran outside the host's sandbox), and which
+-- tools were called and with which `_meta` keys.
+CREATE TABLE host_runs (
+    id             TEXT PRIMARY KEY,
+    started_at     INTEGER NOT NULL,
+    pid            INTEGER NOT NULL,
+    client         TEXT,
+    client_version TEXT,
+    protocol       TEXT,
+    host           TEXT,
+    host_pid       INTEGER,
+    data_writable  INTEGER NOT NULL,
+    sandbox_env    TEXT NOT NULL DEFAULT '',
+    network        TEXT,
+    calls          INTEGER NOT NULL DEFAULT 0,
+    tools          TEXT NOT NULL DEFAULT '{}',
+    meta_keys      TEXT NOT NULL DEFAULT '[]',
+    first_call_at  INTEGER,
+    last_call_at   INTEGER
+) STRICT;
+CREATE INDEX host_runs_started ON host_runs(started_at);
+"#;
+
 const SCHEMA_V6: &str = r#"
 -- A reply to a PR comment. `approved` waits for `eom:reply-pr`; `blocked`
 -- held a secret the scan found; `posted` went out; `dropped` the person

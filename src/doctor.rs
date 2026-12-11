@@ -199,6 +199,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 )));
                 job_checks(&path, checks);
                 order_checks(&path, checks);
+                host_checks(&path, checks);
             }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(
                 format!("the store is at schema {from}; this eom needs {SCHEMA_VERSION}"),
@@ -623,6 +624,34 @@ fn order_checks(store_path: &Path, checks: &mut Vec<Check>) {
         )),
         Ok(_) => checks.push(ok("every open item has a live agent session")),
         Err(_) => {}
+    }
+}
+
+/// What the last `eom mcp` of each kind of host saw (plan §11's experiment):
+/// one that ran sandboxed can't start jobs or reach GitHub.
+fn host_checks(store_path: &Path, checks: &mut Vec<Check>) {
+    let Ok(store) = Store::open_read_only(store_path) else {
+        return;
+    };
+    let Ok(runs) = store.host_runs(200) else {
+        return;
+    };
+    let mut seen = Vec::new();
+    for r in &runs {
+        let kind = crate::hosts::host_kind(r.client.as_deref());
+        if seen.contains(&kind) {
+            continue;
+        }
+        seen.push(kind);
+        let line = format!("Last {kind} session: {}", crate::hosts::describe(r));
+        if r.outside_sandbox == Some(false) {
+            checks.push(warn(
+                line,
+                "EO Mini's MCP server has to run outside the agent's sandbox to start jobs and reach GitHub. See docs/watches.md.",
+            ));
+        } else {
+            checks.push(ok(line));
+        }
     }
 }
 

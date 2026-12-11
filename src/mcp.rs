@@ -13,8 +13,8 @@ use anyhow::Result;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities,
-    ServerConfig,
+    CallToolResult, Implementation, InitializeRequestParams, InitializeResult, RequestMetaObject,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, NewItem};
+use crate::hosts;
 use crate::orders::{Host, NextOpts};
 use crate::proc;
 use crate::project::{Found, Project};
@@ -141,6 +142,8 @@ pub struct Server {
     host: Option<proc::Info>,
     driver: Arc<Mutex<Option<String>>>,
     client: Arc<Mutex<Option<String>>>,
+    /// This run's row in `host_runs`, once the client has said hello.
+    run: Arc<Mutex<Option<String>>>,
     set_up: bool,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
@@ -192,6 +195,7 @@ impl Server {
             host: proc::host_session(),
             driver: Arc::new(Mutex::new(None)),
             client: Arc::new(Mutex::new(None)),
+            run: Arc::new(Mutex::new(None)),
             set_up,
             plugin: crate::claude::from_plugin(),
             wrong_folder,
@@ -206,20 +210,56 @@ impl Server {
         )
     }
 
-    /// Runs `f` on a fresh engine, off the async thread, after a tick.
-    async fn with_engine<F>(&self, f: F) -> Result<CallToolResult, McpError>
+    /// Runs `f` on a fresh engine, off the async thread, after a tick, and
+    /// counts the call as `tool`'s in this run's `host_runs` row.
+    async fn with_engine<F>(
+        &self,
+        tool: &'static str,
+        meta: Option<RequestMetaObject>,
+        f: F,
+    ) -> Result<CallToolResult, McpError>
     where
         F: FnOnce(&Server, &Engine) -> Result<Value> + Send + 'static,
     {
         let me = self.clone();
         let out = tokio::task::spawn_blocking(move || -> Result<Value> {
             let engine = me.engine()?;
+            me.note_call(&engine, tool, meta.as_ref());
             let _ = engine.tick();
             f(&me, &engine)
         })
         .await
         .map_err(|e| McpError::internal_error(format!("the call stopped: {e}"), None))?;
         result(out)
+    }
+
+    /// Records the call for `eom hosts`. Never fails the call.
+    fn note_call(&self, engine: &Engine, tool: &str, meta: Option<&RequestMetaObject>) {
+        let run = self.run.lock().expect("run lock").clone();
+        if let Some(run) = run {
+            let keys = meta.map(|m| hosts::meta_keys(&m.0.0)).unwrap_or_default();
+            let _ = engine.record_host_call(&run, tool, &keys);
+        }
+    }
+
+    /// Records this run once the client has said who it is, and probes the
+    /// network on a thread of its own so the handshake stays quick.
+    fn start_host_run(&self, hello: hosts::Hello) {
+        if !self.set_up {
+            return;
+        }
+        let Ok(engine) = self.engine() else { return };
+        let Ok(id) = engine.record_host_run(&hello, self.host.as_ref()) else {
+            return;
+        };
+        *self.run.lock().expect("run lock") = Some(id.clone());
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let network = hosts::probe_network();
+            if let Ok(engine) = me.engine() {
+                let _ = engine.record_host_network(&id, &network);
+            }
+        });
     }
 
     fn driver_id(&self, engine: &Engine) -> Result<String> {
@@ -249,8 +289,9 @@ impl Server {
     async fn item_create(
         &self,
         Parameters(p): Parameters<ItemCreateParams>,
+        meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |me, engine| {
+        self.with_engine("item_create", Some(meta), move |me, engine| {
             let driver = me.driver_id(engine).ok();
             let created = engine.create_item(&NewItem {
                 title: p.title,
@@ -278,7 +319,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<ItemCancelParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| {
+        self.with_engine("item_cancel", None, move |_, engine| {
             let c = engine.cancel_item(&p.key, p.reason.as_deref(), p.quote.as_deref())?;
             Ok(serde_json::to_value(c)?)
         })
@@ -294,8 +335,10 @@ impl Server {
         &self,
         Parameters(p): Parameters<ItemKeyParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| Ok(serde_json::to_value(engine.detail(&p.key)?)?))
-            .await
+        self.with_engine("item_detail", None, move |_, engine| {
+            Ok(serde_json::to_value(engine.detail(&p.key)?)?)
+        })
+        .await
     }
 
     #[tool(
@@ -303,7 +346,7 @@ impl Server {
         description = "The project's open items, the decisions waiting for the person, recently ended items and running jobs.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn project_status(&self) -> Result<CallToolResult, McpError> {
+    async fn project_status(&self, meta: RequestMetaObject) -> Result<CallToolResult, McpError> {
         if !self.set_up {
             let msg = match Project::find(&self.cwd) {
                 Found::NotARepo(_) => "This folder isn't in a git repository. EO Mini works in a git repository: open the agent session in one.".to_string(),
@@ -312,7 +355,7 @@ impl Server {
             };
             return result(Ok(json!({ "set_up": false, "message": msg })));
         }
-        self.with_engine(|_, engine| {
+        self.with_engine("project_status", Some(meta), |_, engine| {
             let mut v = serde_json::to_value(engine.status()?)?;
             v["set_up"] = json!(true);
             Ok(v)
@@ -332,8 +375,9 @@ impl Server {
     async fn next(
         &self,
         Parameters(p): Parameters<NextParams>,
+        meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |me, engine| {
+        self.with_engine("next", Some(meta), move |me, engine| {
             if let Some(top) = &me.wrong_folder {
                 return Ok(json!({
                     "kind": "wrong_folder",
@@ -369,7 +413,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<TokenParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| engine.brief(&p.order_token))
+        self.with_engine("brief", None, move |_, engine| engine.brief(&p.order_token))
             .await
     }
 
@@ -386,7 +430,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<SubmitParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| {
+        self.with_engine("submit", None, move |_, engine| {
             let v = engine.submit(&p.order_token, &p.answer)?;
             if v["status"] == "invalid" {
                 anyhow::bail!(
@@ -424,8 +468,10 @@ impl Server {
         )
     )]
     async fn ask(&self, Parameters(p): Parameters<AskParams>) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| engine.ask(&p.order_token, &p.question))
-            .await
+        self.with_engine("ask", None, move |_, engine| {
+            engine.ask(&p.order_token, &p.question)
+        })
+        .await
     }
 
     #[tool(
@@ -441,8 +487,10 @@ impl Server {
         &self,
         Parameters(p): Parameters<TokenParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| engine.heartbeat(&p.order_token))
-            .await
+        self.with_engine("heartbeat", None, move |_, engine| {
+            engine.heartbeat(&p.order_token)
+        })
+        .await
     }
 
     #[tool(
@@ -458,8 +506,10 @@ impl Server {
         &self,
         Parameters(p): Parameters<ReleaseParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |_, engine| engine.release(&p.order_token, p.reason.as_deref()))
-            .await
+        self.with_engine("release", None, move |_, engine| {
+            engine.release(&p.order_token, p.reason.as_deref())
+        })
+        .await
     }
 
     #[tool(
@@ -475,7 +525,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<DecideParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine(move |me, engine| {
+        self.with_engine("decide", None, move |me, engine| {
             if p.quote.trim().is_empty() {
                 anyhow::bail!("decide needs the person's own words in quote");
             }
@@ -521,6 +571,11 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
         *self.client.lock().expect("client lock") = Some(request.client_info.name.clone());
+        self.start_host_run(hosts::Hello {
+            client: Some(request.client_info.name.clone()),
+            client_version: Some(request.client_info.version.clone()),
+            protocol: Some(request.protocol_version.to_string()),
+        });
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }

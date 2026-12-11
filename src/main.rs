@@ -141,6 +141,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What each agent session's `eom mcp` saw of its host: the client, whether
+    /// it ran outside the host's sandbox, and the tools it was called with
+    /// (the phase 3 experiment, docs/watches.md).
+    Hosts {
+        /// How many runs to show, newest first.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the Claude Code permission rules EO Mini proposes for this repository.
     Permissions {
         /// Add the missing rules to .claude/settings.local.json. Only with the person's yes.
@@ -602,6 +612,30 @@ fn main() -> ExitCode {
                 ExitCode::from(exit::PROBLEMS as u8)
             } else {
                 ExitCode::SUCCESS
+            }
+        }
+
+        Command::Hosts { limit, json } => {
+            let runs = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| s.host_runs(limit));
+            match runs {
+                Ok(runs) => {
+                    if json {
+                        print_json(&runs);
+                    } else if runs.is_empty() {
+                        println!(
+                            "No agent session has started eom mcp in this project yet (since schema 7). Open one, call a tool, and look again."
+                        );
+                    } else {
+                        for r in &runs {
+                            println!("{}", eom::hosts::describe(r));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
             }
         }
 
