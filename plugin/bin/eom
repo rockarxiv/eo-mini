@@ -1,0 +1,45 @@
+#!/bin/sh
+# EO Mini's plugin shim: runs the one installed `eom` and tells it which
+# contracts this plugin speaks, so a plugin and a binary that don't match
+# refuse to run instead of misbehaving (plan §3, §13).
+#
+# It runs, in order: the binary `eom install` recorded, then `eom` in the
+# usual install folders, then `eom` on PATH.
+
+# The contracts this plugin's skills and agents speak. eom refuses outside them.
+contracts=1
+
+root=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+self="$root/bin/eom"
+
+config=${EOM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/eom}
+bin=
+if [ -r "$config/binary-path" ]; then
+  recorded=$(head -n 1 "$config/binary-path")
+  if [ -n "$recorded" ] && [ -x "$recorded" ]; then
+    bin=$recorded
+  fi
+fi
+if [ -z "$bin" ]; then
+  for candidate in "$HOME/.local/bin/eom" "$HOME/.cargo/bin/eom" /opt/homebrew/bin/eom /usr/local/bin/eom; do
+    if [ -x "$candidate" ] && [ ! "$candidate" -ef "$self" ]; then
+      bin=$candidate
+      break
+    fi
+  done
+fi
+if [ -z "$bin" ]; then
+  found=$(command -v eom 2>/dev/null || true)
+  if [ -n "$found" ] && [ -x "$found" ] && [ ! "$found" -ef "$self" ]; then
+    bin=$found
+  fi
+fi
+if [ -z "$bin" ]; then
+  echo "EO Mini's plugin can't find the eom binary. Install it (see INSTALL.md), run \`eom install\`, then restart this Claude Code session." >&2
+  exit 127
+fi
+
+EOM_CONTRACT_RANGE=$contracts
+EOM_PLUGIN_ROOT=$root
+export EOM_CONTRACT_RANGE EOM_PLUGIN_ROOT
+exec "$bin" "$@"

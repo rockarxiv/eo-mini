@@ -47,11 +47,13 @@ jobs:
           mkdir "$tmp/repo" && cd "$tmp/repo"
           git init -q -b main
           "$eom" install
+          "$GITHUB_WORKSPACE/plugin/bin/eom" --version   # the plugin's shim finds the recorded binary
           "$eom" init --yes --test-cmd "true"
           "$eom" validate
           "$eom" status
           "$eom" log
           "$eom" doctor
+          "$eom" permissions
           "$eom" gc --dry-run
 
   build:

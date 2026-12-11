@@ -44,6 +44,8 @@ pub const RELEASE_JOB: &str = "release";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host {
     ClaudeCode,
+    /// Claude Code with EO Mini's plugin, whose agents it can spawn.
+    ClaudePlugin,
     Codex,
     Other,
 }
@@ -60,19 +62,28 @@ impl Host {
         }
     }
 
-    /// The agent to spawn for a role. EO Mini's own agent definitions come
-    /// with the plugin (slice 5); until then a general subagent does the work
-    /// from the prompt alone.
-    pub fn agent(self, _role: &str) -> &'static str {
+    /// The same host, knowing whether `eom` runs from EO Mini's Claude Code plugin.
+    pub fn with_plugin(self, plugin: bool) -> Host {
+        match self {
+            Host::ClaudeCode if plugin => Host::ClaudePlugin,
+            other => other,
+        }
+    }
+
+    /// The agent to spawn for a role: the plugin's own definition when the
+    /// plugin ships one, otherwise a general subagent that works from the
+    /// prompt alone.
+    pub fn agent(self, role: &str) -> &'static str {
         match self {
             Host::Codex => "default",
+            Host::ClaudePlugin => crate::claude::agent(role).unwrap_or("general-purpose"),
             Host::ClaudeCode | Host::Other => "general-purpose",
         }
     }
 
     fn spawn_rule(self, agent: &str) -> String {
         match self {
-            Host::ClaudeCode => format!(
+            Host::ClaudeCode | Host::ClaudePlugin => format!(
                 "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token only when the worker has finished: on Claude Code that is its completion notification, not the notice that it started in the background."
             ),
             _ => format!(
@@ -1819,6 +1830,11 @@ mod tests {
         assert_eq!(Host::from_client(Some("claude-code")), Host::ClaudeCode);
         assert_eq!(Host::from_client(Some("codex-mcp-client")), Host::Codex);
         assert_eq!(Host::from_client(None), Host::Other);
+        let plugin = Host::from_client(Some("claude-code")).with_plugin(true);
+        assert_eq!(plugin, Host::ClaudePlugin);
+        assert_eq!(plugin.agent("implementer"), "eom:eom-implementer");
+        assert_eq!(plugin.agent("planner"), "general-purpose");
+        assert_eq!(Host::Codex.with_plugin(true), Host::Codex);
     }
 
     #[test]

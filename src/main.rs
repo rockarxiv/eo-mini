@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use eom::commands::{self, exit};
 use eom::contract::{self, CONTRACT_ENV};
 use eom::engine::Engine;
-use eom::{actions, doctor, gc, ids, init, jobs, mcp, validate};
+use eom::{actions, claude, doctor, gc, ids, init, jobs, mcp, validate};
 
 #[derive(Parser)]
 #[command(
@@ -97,6 +97,14 @@ enum Command {
     },
     /// Check the setup and say what to fix.
     Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the Claude Code permission rules EO Mini proposes for this repository.
+    Permissions {
+        /// Add the missing rules to .claude/settings.local.json. Only with the person's yes.
+        #[arg(long)]
+        write: bool,
         #[arg(long)]
         json: bool,
     },
@@ -340,6 +348,81 @@ fn main() -> ExitCode {
             if checks.iter().any(|c| c.level == doctor::Level::Fail) {
                 ExitCode::from(exit::PROBLEMS as u8)
             } else {
+                ExitCode::SUCCESS
+            }
+        }
+
+        Command::Permissions { write, json } => {
+            let p = match commands::require_project(&cwd) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let top = &p.repo.toplevel;
+            let rules = claude::proposed_rules(top, p.config.test_cmd.as_deref());
+            let missing = match claude::missing_rules(top, &rules) {
+                Ok(m) => m,
+                Err(e) => return fail(e),
+            };
+            let file = top.join(claude::LOCAL_SETTINGS);
+            if write {
+                match claude::write_rules(&p.repo, &missing) {
+                    Ok(w) => {
+                        if json {
+                            print_json(&w);
+                        } else if w.added.is_empty() {
+                            println!("{} already has every rule.", file.display());
+                        } else {
+                            println!(
+                                "Added {} rule(s) to {}. Restart any Claude Code session open in this repository.",
+                                w.added.len(),
+                                file.display()
+                            );
+                            if w.excluded {
+                                println!(
+                                    "Also added it to .git/info/exclude, so git leaves it alone."
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                if json {
+                    print_json(&serde_json::json!({
+                        "file": file,
+                        "rules": rules,
+                        "missing": missing,
+                    }));
+                    return ExitCode::SUCCESS;
+                }
+                println!("Claude Code permission rules for {}:", top.display());
+                for r in &rules.allow {
+                    let mark = if missing.allow.contains(r) {
+                        "missing"
+                    } else {
+                        "present"
+                    };
+                    println!("  {mark}  allow {r}");
+                }
+                for r in &rules.deny {
+                    let mark = if missing.deny.contains(r) {
+                        "missing"
+                    } else {
+                        "present"
+                    };
+                    println!("  {mark}  deny  {r}");
+                }
+                println!();
+                if missing.is_empty() {
+                    println!("{} has them all.", file.display());
+                } else {
+                    println!(
+                        "They let EO Mini's tools run, workers edit the item worktrees (never their .git file) and run the tests and read-only git, without asking each time. Add the {} missing rule(s) to {} with `eom permissions --write`, only if the person says yes.",
+                        missing.len(),
+                        file.display()
+                    );
+                }
                 ExitCode::SUCCESS
             }
         }
@@ -603,6 +686,13 @@ fn print_init(r: &init::InitReport) {
         for n in &r.notes {
             println!("- {n}");
         }
+    }
+    if r.permissions_written {
+        println!();
+        println!(
+            "Added the Claude Code permission rules to {}.",
+            claude::LOCAL_SETTINGS
+        );
     }
     println!();
     println!("Next:");

@@ -1,0 +1,13 @@
+{
+  "name": "eo-mini",
+  "owner": {
+    "name": "rockarxiv"
+  },
+  "plugins": [
+    {
+      "name": "eom",
+      "source": "./plugin",
+      "description": "EO Mini: drive work items through a pipeline from a Claude Code session."
+    }
+  ]
+}

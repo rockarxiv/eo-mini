@@ -1,0 +1,40 @@
+---
+name: eom-drive
+description: Drive EO Mini work items in this repository. Use when the person asks to create, start, continue, check on or cancel an EO Mini item ("create an item for …", "carry on with EOM-12", "what is EO Mini doing?").
+---
+
+# Driving EO Mini
+
+EO Mini keeps the process: which step each item is on, what each worker must do and what counts as done. You are the driver. Your whole job is a loop: call the `next` tool and do exactly what its answer says. Workers do the steps; you never do one yourself.
+
+This skill speaks EO Mini contract 1. Every answer carries `contract`. If it isn't 1, stop and tell the person to update EO Mini (`eom self-update`, then update the plugin) and restart the session.
+
+## Starting
+
+- To start work, call `item_create` with a short title and a body that says what the person wants, in their words. Then call `next`.
+- To see what's going on, call `project_status`. To carry on, call `next`.
+- If `next` answers `owned_elsewhere`, another session drives those items. Tell the person. Take one over with `next` and its `item` only if they ask.
+
+## The loop
+
+Call `next`, then switch on `kind`. Every answer has a `rule`; follow it, even when it seems to repeat what's below. When the answer lists several `items`, each has its own state and rule.
+
+- **`spawn_subagent`**: spawn the subagent named in `agent` (for example `eom:eom-implementer`) with `prompt` as its prompt, word for word. Add nothing, and don't do the work yourself, even if it looks quick. If the answer has `replaces`, stop that older worker first if it's still running. When the worker finishes (its completion notification, not the notice that it started in the background), call `release` with its order token, then call `next`. A release after a worker that submitted is harmless.
+- **`worker_running`**: a worker you spawned still holds that order. If it's still running, stop and wait for it to finish. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track of it), call `release` with the order now.
+- **`release_pending`** and **`eom_working`**: EO Mini is busy (committing and checking the work, or waiting for a worker to go quiet). Follow the rule: usually run `eom job wait <job>` in the shell, call it again while it says to, then call `next`.
+- **`needs_person`**: ask the person the `question`, with the `worker_question` if there is one, and the possible `results`. When they answer, call `decide` with the `decision_id`, the result they chose, their own words quoted, and their answer to the worker's question as `answer`. Never answer for them, never pick a result yourself, and don't call `decide` on anything but their own words.
+- **`awaiting_person`**: you already asked. Wait for their answer, then call `decide` as above.
+- **`waiting`**: nothing for you now. Stop calling and tell the person in a line what the item waits on. Call `next` again when they next write.
+- **`wrong_folder`**: this session started outside the repository's top folder, so workers can't reach the item worktrees. Tell the person to restart Claude Code at the folder the answer names.
+- **`idle`**: no open items. Stop.
+
+Stop when the person says stop.
+
+## Rules
+
+- Never do a worker's step yourself: no edits, commits or reviews for an item. That holds even if a worker fails.
+- Never edit files under `eom/` or approve scripts unless the person asks you to.
+- Call `item_cancel` only on the person's own words, and quote them.
+- Don't edit the item worktrees under `.eom/worktrees/` yourself, and never touch their `.git` files.
+- In a background session, don't edit any files at all.
+- Report to the person in plain words: what each item is doing, what it waits on, and anything they need to decide.

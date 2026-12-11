@@ -103,6 +103,8 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 **Proves it.** The first conformance run with a real Claude Code session (§17): count paraphrased prompts, steps done by the driver itself, early stops and answers given for the person; check workers edit only in the worktree, on their own model, and list what host context reached them. Run it in Manual, `auto` and `acceptEdits` modes.
 
+**Built.** The plugin lives in `plugin/`, published by `.claude-plugin/marketplace.json` (`claude plugin install eom@eo-mini`). Its shim runs the binary `eom install` recorded, then `eom` in the usual folders or on `PATH`, passes `contracts=1` and tells `eom` it runs from the plugin, so `next` names `eom:eom-implementer` and `eom:eom-reviewer` (a plain MCP setup still gets general subagents). Both agents set `model: sonnet`; the planner comes with phase 2. `eom permissions` shows the rules and `eom permissions --write` adds them; `eom init` offers them only on a terminal. A session started in a subfolder gets `wrong_folder` from `next`. `eom doctor` checks the plugin and its contracts, the permission mode the settings files set, and the rules. `tests/plugin.rs` checks the plugin's files against the binary. Not done here: the conformance run with a real Claude Code session in Manual, `auto` and `acceptEdits` modes, which needs a person's machine.
+
 ### Slice 6. Wake lines
 
 **Try it.** Start an item whose tests take a few minutes and leave the session alone. When the job ends, a line from the monitor wakes Claude and it carries on. A question for you shows up the same way, and answering it from a terminal with `eom decide` also wakes the session.

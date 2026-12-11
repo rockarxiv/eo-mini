@@ -1,0 +1,338 @@
+//! The Claude Code plugin (slice 5): its files agree with the binary, the
+//! shim finds and runs `eom` with the right contracts, the server names the
+//! plugin's agents, and the permission rules are written only when asked.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::client::Client;
+use common::*;
+use eom::contract::CONTRACT;
+use serde_json::{Value, json};
+
+fn plugin_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin")
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap())
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The YAML front matter of a Markdown file, and its body.
+fn front_matter(path: &Path) -> (serde_yaml_ng::Value, String) {
+    let text = fs::read_to_string(path).unwrap();
+    let rest = text.strip_prefix("---\n").expect("front matter");
+    let (yaml, body) = rest.split_once("\n---\n").expect("end of front matter");
+    (serde_yaml_ng::from_str(yaml).unwrap(), body.to_string())
+}
+
+/// A config folder whose recorded binary is this build's `eom`.
+fn config_with_binary() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("binary-path"),
+        eom_bin().to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    dir
+}
+
+/// Runs the shim at `shim` with `args`, in `dir`, with a bare environment.
+fn shim(shim: &Path, dir: &Path, config: Option<&Path>, args: &[&str]) -> std::process::Output {
+    shared();
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(shim);
+    cmd.args(args)
+        .current_dir(dir)
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("EOM_PLUGIN_ROOT");
+    match config {
+        Some(c) => cmd.env("EOM_CONFIG_DIR", c),
+        None => cmd.env("EOM_CONFIG_DIR", home.path().join("nothing")),
+    };
+    cmd.output().unwrap()
+}
+
+#[test]
+fn the_plugin_files_agree_with_each_other_and_the_binary() {
+    let root = plugin_dir();
+    let manifest = read_json(&root.join(".claude-plugin/plugin.json"));
+    assert_eq!(manifest["name"], eom::claude::PLUGIN);
+
+    let market =
+        read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude-plugin/marketplace.json"));
+    assert_eq!(market["name"], eom::claude::MARKETPLACE);
+    assert_eq!(market["plugins"][0]["name"], eom::claude::PLUGIN);
+    assert_eq!(market["plugins"][0]["source"], "./plugin");
+
+    let mcp = read_json(&root.join(".mcp.json"));
+    assert_eq!(
+        mcp["mcpServers"]["eom"]["command"],
+        "${CLAUDE_PLUGIN_ROOT}/bin/eom"
+    );
+    assert_eq!(mcp["mcpServers"]["eom"]["args"], json!(["mcp"]));
+    // Claude Code names the server's tools mcp__plugin_<plugin>_<server>__<tool>.
+    assert_eq!(
+        eom::claude::MCP_SERVER,
+        format!("mcp__plugin_{}_eom", manifest["name"].as_str().unwrap())
+    );
+
+    let range = eom::claude::shim_contracts(&root).expect("the shim's contracts line");
+    assert!(range.contains(CONTRACT), "the shim passes {range}");
+    let skill = fs::read_to_string(root.join("skills/eom-drive/SKILL.md")).unwrap();
+    assert!(
+        skill.contains(&format!("contract {CONTRACT}")),
+        "the drive skill names the contract it speaks"
+    );
+}
+
+#[test]
+fn the_agents_name_only_real_tools_and_set_a_model() {
+    let repo = Repo::new(&[]);
+    let mut c = Client::start(&repo.dir);
+    let tools: Vec<String> = c
+        .tools()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    for role in ["implementer", "reviewer"] {
+        let agent = eom::claude::agent(role).unwrap();
+        let name = agent.strip_prefix("eom:").unwrap();
+        let (fm, body) = front_matter(&plugin_dir().join(format!("agents/{name}.md")));
+        assert_eq!(fm["name"].as_str(), Some(name));
+        assert!(fm["model"].as_str().is_some(), "{name} sets its model");
+        assert_eq!(fm["omitClaudeMd"].as_bool(), Some(true), "{name}");
+        let listed: Vec<&str> = fm["tools"].as_str().unwrap().split(", ").collect();
+        let prefix = format!("{}__", eom::claude::MCP_SERVER);
+        for t in &listed {
+            if let Some(tool) = t.strip_prefix(&prefix) {
+                assert!(tools.iter().any(|x| x == tool), "{name} lists {t}");
+            }
+        }
+        for needed in ["brief", "submit", "ask"] {
+            assert!(
+                listed.contains(&format!("{prefix}{needed}").as_str()),
+                "{name} needs {needed}"
+            );
+        }
+        let edits = listed.contains(&"Edit");
+        assert_eq!(edits, role == "implementer", "only the implementer edits");
+        assert!(body.contains("Call `brief` first"), "{name}");
+        assert!(body.contains("Submit once"), "{name}");
+    }
+}
+
+#[test]
+fn the_drive_skill_covers_every_kind_next_can_answer() {
+    let (fm, body) = front_matter(&plugin_dir().join("skills/eom-drive/SKILL.md"));
+    assert_eq!(fm["name"].as_str(), Some("eom-drive"));
+    for kind in [
+        "spawn_subagent",
+        "worker_running",
+        "release_pending",
+        "eom_working",
+        "needs_person",
+        "awaiting_person",
+        "waiting",
+        "wrong_folder",
+        "owned_elsewhere",
+        "idle",
+    ] {
+        assert!(
+            body.contains(&format!("`{kind}`")),
+            "the skill says what to do on {kind}"
+        );
+    }
+}
+
+#[test]
+fn the_shim_runs_the_recorded_binary_with_its_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_with_binary();
+    let out = shim(
+        &plugin_dir().join("bin/eom"),
+        dir.path(),
+        Some(config.path()),
+        &["--version"],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(eom::VERSION), "{}", text(&out));
+
+    // Run from the plugin, doctor sees the plugin it runs from.
+    let out = shim(
+        &plugin_dir().join("bin/eom"),
+        dir.path(),
+        Some(config.path()),
+        &["doctor", "--json"],
+    );
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["level"] == "ok" && c["what"].as_str().unwrap().contains("running from it")),
+        "{checks}"
+    );
+
+    // Nothing recorded and nothing installed: a message, not a mystery.
+    let out = shim(
+        &plugin_dir().join("bin/eom"),
+        dir.path(),
+        None,
+        &["--version"],
+    );
+    assert_eq!(out.status.code(), Some(127));
+    assert!(
+        text(&out).contains("can't find the eom binary"),
+        "{}",
+        text(&out)
+    );
+
+    // A plugin that speaks other contracts is refused by the binary.
+    let other = tempfile::tempdir().unwrap();
+    fs::create_dir_all(other.path().join("bin")).unwrap();
+    let src = fs::read_to_string(plugin_dir().join("bin/eom")).unwrap();
+    let changed = src.replace(
+        "\ncontracts=1\n",
+        &format!("\ncontracts={}\n", CONTRACT + 5),
+    );
+    assert_ne!(src, changed, "the shim has a contracts=1 line");
+    let path = other.path().join("bin/eom");
+    fs::write(&path, changed).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = shim(&path, dir.path(), Some(config.path()), &["doctor"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("This eom speaks contract"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn through_the_plugin_next_names_the_plugins_agents() {
+    let repo = Repo::new(&[]);
+    let config = config_with_binary();
+    let start = |client: &str| {
+        let mut cmd = Command::new(plugin_dir().join("bin/eom"));
+        cmd.arg("mcp").env("EOM_CONFIG_DIR", config.path());
+        Client::spawn(cmd, &repo.dir, client)
+    };
+    let mut c = start("claude-code");
+    let (_, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err);
+    let engine = repo.engine();
+    eventually("the implement step", || {
+        let _ = engine.tick();
+        step(&engine, "APP-1").as_deref() == Some("implement")
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+    assert_eq!(v["agent"], "eom:eom-implementer", "{v}");
+    assert!(
+        v["rule"].as_str().unwrap().contains("eom:eom-implementer"),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_session_started_in_a_subfolder_is_told_to_restart_at_the_top() {
+    let repo = Repo::new(&[]);
+    let sub = repo.dir.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    let mut c = Client::start_as(&sub, "claude-code");
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_eq!(v["kind"], "wrong_folder", "{v}");
+    let top = fs::canonicalize(&repo.dir).unwrap();
+    let said = fs::canonicalize(v["top"].as_str().unwrap()).unwrap();
+    assert_eq!(said, top);
+    assert_eq!(v["contract"], CONTRACT);
+}
+
+#[test]
+fn permission_rules_are_shown_and_written_only_when_asked() {
+    let repo = Repo::new(&["--test-cmd", "npm test"]);
+    let settings = repo.dir.join(".claude/settings.local.json");
+    assert!(!settings.exists(), "eom init --yes writes no rules");
+
+    let out = eom(&repo.dir, &["permissions", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let allow = shown["missing"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&json!("Bash(npm test)")), "{shown}");
+    assert!(allow.contains(&json!(eom::claude::MCP_SERVER)), "{shown}");
+    assert!(!settings.exists(), "showing writes nothing");
+
+    let out = eom(&repo.dir, &["doctor", "--json"]);
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rules_check = |checks: &Value| {
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["what"].as_str().unwrap().contains("permission rules"))
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(rules_check(&checks)["level"], "warn", "{checks}");
+
+    // The person's own settings stay as they were, in their order.
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        r#"{ "zeta": 1, "permissions": { "allow": ["Bash(make)"], "defaultMode": "acceptEdits" }, "alpha": true }"#,
+    )
+    .unwrap();
+    let out = eom(&repo.dir, &["permissions", "--write"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let written = read_json(&settings);
+    assert_eq!(written["zeta"], 1);
+    assert_eq!(written["alpha"], true);
+    let allow = written["permissions"]["allow"].as_array().unwrap();
+    assert_eq!(allow[0], "Bash(make)");
+    assert!(allow.contains(&json!("Bash(npm test *)")));
+    assert_eq!(
+        written["permissions"]["deny"],
+        json!(["Edit(/.eom/worktrees/*/.git)"])
+    );
+    let raw = fs::read_to_string(&settings).unwrap();
+    assert!(
+        raw.find("zeta").unwrap() < raw.find("alpha").unwrap(),
+        "{raw}"
+    );
+    let status = git(&repo.dir, &["status", "--porcelain"]);
+    assert!(
+        !status.contains(".claude"),
+        "the local settings stay out of git: {status}"
+    );
+
+    // Writing again adds nothing; doctor sees the rules and the mode.
+    let out = eom(&repo.dir, &["permissions", "--write", "--json"]);
+    let again: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(again["added"]["allow"], json!([]), "{again}");
+    let out = eom(&repo.dir, &["doctor", "--json"]);
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rules_check(&checks)["level"], "ok", "{checks}");
+    assert!(
+        checks.as_array().unwrap().iter().any(|c| c["what"]
+            .as_str()
+            .unwrap()
+            .contains("start in acceptEdits mode")),
+        "{checks}"
+    );
+
+    // A file EO Mini can't read is left alone.
+    fs::write(&settings, "{ not json").unwrap();
+    let out = eom(&repo.dir, &["permissions", "--write"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{ not json");
+}
