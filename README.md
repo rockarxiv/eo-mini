@@ -28,7 +28,7 @@ eom doctor                  # checks the setup
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
-Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-implementer` and `eom-reviewer` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors):
+Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors):
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini

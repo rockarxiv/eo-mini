@@ -1,7 +1,7 @@
 //! `eom init`: makes a repository an EO Mini project (plan §3, §14 step 4).
 //!
-//! It writes `eom/project.yaml`, `eom/pipelines/minimal.yaml` and the default
-//! actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`,
+//! It writes `eom/project.yaml`, `eom/pipelines/minimal.yaml`, `delivery.yaml`
+//! and the default actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`,
 //! the project's git hooks and commit signing, fills in the verify sandbox's
 //! caches, creates the project's store, and runs the setup and tests once
 //! under the sandbox. It never overwrites a file that's already there, and it
@@ -503,10 +503,16 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         config
     };
 
-    for (sub, files) in [
-        ("pipelines", templates::INIT_PIPELINES),
-        ("actions", templates::INIT_ACTIONS),
-    ] {
+    let (delivery, mut delivery_notes) = delivery_pipeline(&repo);
+    let pipelines: Vec<(&str, String)> = vec![
+        ("minimal.yaml", templates::MINIMAL.to_string()),
+        ("delivery.yaml", delivery),
+    ];
+    let actions: Vec<(&str, String)> = templates::INIT_ACTIONS
+        .iter()
+        .map(|(n, s)| (*n, s.to_string()))
+        .collect();
+    for (sub, files) in [("pipelines", pipelines), ("actions", actions)] {
         let d = eom_dir.join(sub);
         fs::create_dir_all(&d).with_context(|| format!("can't create {}", d.display()))?;
         for (name, src) in files {
@@ -521,6 +527,9 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         }
     }
 
+    if written.iter().any(|w| w == "eom/pipelines/delivery.yaml") {
+        notes.append(&mut delivery_notes);
+    }
     let exclude_added = add_exclude(&repo)?;
 
     let store_path = crate::paths::store_path(&config.project_id, &repo.common_dir)?;
@@ -630,6 +639,32 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         permissions_written,
         dry_run,
     })
+}
+
+/// `delivery.yaml` for this repository, and what to tell the person: with
+/// `approve-push` when origin is a public GitHub repository, or when GitHub
+/// can't say whether it is (plan §4).
+fn delivery_pipeline(repo: &Repo) -> (String, Vec<String>) {
+    let mut notes = vec!["New items use the `minimal` pipeline, which stays on this computer. `delivery` pushes the item's branch, opens a draft pull request on GitHub and answers its comments; choose it per item, or set `default_pipeline: delivery` in eom/project.yaml.".to_string()];
+    let Some(slug) = crate::github::origin_slug(repo) else {
+        return (templates::DELIVERY.to_string(), notes);
+    };
+    let path = format!("repos/{slug}");
+    let private = crate::github::gh(
+        &["api", &path, "--jq", ".private"],
+        std::time::Duration::from_secs(10),
+    );
+    match private.as_deref() {
+        Some("true") => (templates::DELIVERY.to_string(), notes),
+        Some("false") => {
+            notes.push(format!("{slug} is public, so `delivery` asks you before each push (its `approve-push` step)."));
+            (templates::delivery_with_approve_push(), notes)
+        }
+        _ => {
+            notes.push(format!("GitHub didn't say whether {slug} is public, so `delivery` asks you before each push (its `approve-push` step); remove that step from eom/pipelines/delivery.yaml if the repository is private."));
+            (templates::delivery_with_approve_push(), notes)
+        }
+    }
 }
 
 fn dry_run_note(r: &crate::shipped::verify::DryRun) -> String {

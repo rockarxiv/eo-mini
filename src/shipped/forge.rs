@@ -210,6 +210,32 @@ impl Gh {
         Ok(())
     }
 
+    /// Posts a comment on the PR's conversation; answers its address.
+    pub fn comment(&self, number: i64, body: &str) -> Result<String> {
+        let field = format!("body={body}");
+        let v = self.api(&[
+            "-X",
+            "POST",
+            &format!("repos/{}/issues/{number}/comments", self.repo),
+            "-f",
+            &field,
+        ])?;
+        Ok(v["html_url"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Replies in the thread of inline review comment `id`.
+    pub fn reply_inline(&self, number: i64, id: &str, body: &str) -> Result<String> {
+        let field = format!("body={body}");
+        let v = self.api(&[
+            "-X",
+            "POST",
+            &format!("repos/{}/pulls/{number}/comments/{id}/replies", self.repo),
+            "-f",
+            &field,
+        ])?;
+        Ok(v["html_url"].as_str().unwrap_or_default().to_string())
+    }
+
     /// Reopens a closed PR.
     pub fn reopen(&self, number: i64) -> Result<Pr> {
         let v = self.api(&[

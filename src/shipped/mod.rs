@@ -13,6 +13,7 @@ pub mod cleanup;
 pub mod forge;
 pub mod pr;
 pub mod publish;
+pub mod reply_pr;
 pub mod sync;
 pub mod verify;
 pub mod watch_pr;
@@ -119,12 +120,29 @@ pub struct RemoteInput {
     /// new PR after the person chose `new_pr`).
     #[serde(default)]
     pub pr_branch: Option<String>,
+    /// For `reply-pr`: the approved replies not yet posted.
+    #[serde(default)]
+    pub replies: Vec<ReplyInput>,
     /// For a watch: the state the script returned last time, and when the
     /// person last decided anything on the item (ms).
     #[serde(default)]
     pub watch_state: serde_json::Value,
     #[serde(default)]
     pub last_decision_at: Option<i64>,
+}
+
+/// A reply the person approved, for `reply-pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReplyInput {
+    pub id: i64,
+    /// The comment it answers: `c<id>`, `r<id>` or `i<id>` (inline), as
+    /// `watch-pr` reported it.
+    pub comment_id: String,
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 impl RemoteInput {
@@ -245,6 +263,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
         ("watch-pr", 1) => watch_pr::run(input),
+        ("reply-pr", 1) => reply_pr::run(input),
         ("publish", 1) => publish::run(input),
         _ => {
             if crate::scripts::shipped(name, version).is_some() {
@@ -266,6 +285,7 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("reopen-pr", 1),
     ("pr-state", 1),
     ("watch-pr", 1),
+    ("reply-pr", 1),
 ];
 
 pub fn runnable(name: &str, version: u32) -> bool {

@@ -114,3 +114,7 @@ When a test fails because of that (it couldn't resolve a host, or couldn't write
 ## The item sits on its PR watch
 
 An item on a `watch` step waits for GitHub. `eom log <KEY>` shows each check; the next one runs when it's due, on the next tick (`eom wait`, a session's `next`, or the poller from slice 6). Comments from people who can't push to the repository are recorded as news (`eom log <KEY>`, `pr_news`) and never turn into work; add them as collaborators on GitHub if their comments should. When three checks in a row fail (usually `gh` signed out or missing access to the repository), the item goes to the person with the last error; fix `gh auth status` and choose `retry`. After `give_up_after` with nothing happening on the PR, the item goes to the person with `timed_out`. If the PR was closed, the person can `reopen` it or ask for a `new_pr` on a fresh branch; if it was merged while they decided, `finish` ends the item.
+
+## A reply wasn't posted
+
+`reply-pr` posts only replies the person approved, after the push when the plan also changed code. `eom log <KEY>` shows each one and where it went. A reply that looks like it holds a secret is never posted: the item waits at `approve-reply` with the finding (never the value), and the person can send their own text with `edited` (`eom decide <id> edited --answer "…"`), say the finding isn't a secret with `allow_finding`, or drop the reply with `rejected`. A retry never posts a reply twice: each carries EO Mini's marker, and `reply-pr` looks for it on the PR first.

@@ -50,6 +50,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V5,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V6,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -247,6 +251,26 @@ CREATE TABLE outbox (
     attempts     INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
+) STRICT;
+"#;
+
+/// Slice 2.5: replies the person approved, waiting to be posted (plan §5).
+const SCHEMA_V6: &str = r#"
+-- A reply to a PR comment. `approved` waits for `eom:reply-pr`; `blocked`
+-- held a secret the scan found; `posted` went out; `dropped` the person
+-- replaced or turned down.
+CREATE TABLE replies (
+    id          INTEGER PRIMARY KEY,
+    item_id     INTEGER NOT NULL REFERENCES items(id),
+    comment_id  TEXT NOT NULL,
+    author      TEXT,
+    comment_url TEXT,
+    body        TEXT NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('approved', 'blocked', 'posted', 'dropped')),
+    decision_id TEXT,
+    created_at  INTEGER NOT NULL,
+    posted_at   INTEGER,
+    url         TEXT
 ) STRICT;
 "#;
 

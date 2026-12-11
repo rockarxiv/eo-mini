@@ -77,15 +77,10 @@ fn request_id_makes_one_item() {
 }
 
 #[test]
-fn pipelines_this_slice_cant_run_are_refused() {
+fn delivery_runs_and_unknown_blockers_are_refused() {
+    // `eom init` writes delivery.yaml too.
     let repo = Repo::new(&[]);
-    std::fs::write(
-        repo.dir.join("eom/pipelines/delivery.yaml"),
-        include_str!("../templates/pipelines/delivery.yaml"),
-    )
-    .unwrap();
-    git(&repo.dir, &["add", "eom"]);
-    git(&repo.dir, &["commit", "-q", "-m", "delivery"]);
+    assert!(repo.dir.join("eom/pipelines/delivery.yaml").exists());
     let engine = repo.engine();
     // The minimal pipeline runs, verify checks and all.
     let made = engine
@@ -95,16 +90,15 @@ fn pipelines_this_slice_cant_run_are_refused() {
         })
         .unwrap();
     assert!(made.created);
-    // Delivery watches the PR, which comes in slice 2.4.
-    let err = engine
+    // Delivery runs from slice 2.5, with every shipped script it names.
+    let made = engine
         .create_item(&NewItem {
             title: "On GitHub".into(),
             pipeline: Some("delivery".into()),
             ..NewItem::default()
         })
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("yet"), "{err}");
+        .unwrap();
+    assert!(made.created);
     let err = engine
         .create_item(&NewItem {
             title: "Waits".into(),
