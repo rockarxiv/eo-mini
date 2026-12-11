@@ -39,6 +39,8 @@ An agent asks a person through the `comment` tool with `blocking` and a mention.
 
 ## Where the Rust port is heading
 
+*Note (December 11): the `rust/` paths below are on EO's `rust` branch, not `main`. The crates there are generated bridges that copy JavaScript behaviour over JSON values, so EO Mini, written in Rust, uses EO's TypeScript as its reference rather than copying them (plan §2).*
+
 `rust/CORE.md`: the end state is a Tauri shell hosting `eo-core` (a single-threaded actor that owns the database and state), `eo-providers` (both adapters, already in `rust/eo-provider-host`), `eo-mcp-host` and `eo-pack-developer`. Node survives only as `node moduleHost.mjs` per module run. This matters here: the provider boundary is already a process protocol (`eo-provider-host/PROTOCOL.md`), which is exactly the seam an `external` backend plugs into.
 
 ---

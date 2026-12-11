@@ -10,7 +10,7 @@ EO Mini is **the control**, and the agent is **the engine**.
 - **The agent drives.** The agent session the person is already in (Claude Code or Codex) calls EO Mini's MCP tools in a loop: "what's next?", spawn the subagent it is told to spawn, hand the answer back, ask again. When nobody calls, nothing moves, except checks and jobs that cost no model tokens (§6, §11).
 - **EO Mini never starts an agent on its own.** Every agent session is started by the person, by an agent the person is running, or, for a sealed step, by EO Mini at the driver's explicit request (§9). Otherwise EO Mini starts plain processes only: its own scripts and jobs.
 
-So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It owns no sign-ins, no runtimes, no desktop window and no long-running daemon.
+So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It owns no sign-ins, no runtimes, no desktop window and no long-running daemon. A minimal UI may come later (§16), reading the same SQLite store, so it needs no daemon either.
 
 ## 2. What it is and isn't, compared with EO
 
@@ -20,16 +20,16 @@ So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It 
 | Who decides the next step, the schema, the route | EO | EO Mini |
 | How rules hold | EO gives each run only the tools it may use | EO Mini instructs and checks; it can't limit the agent's tools (§4) |
 | Background process | Desktop app with a scheduler tick | None of its own. Short jobs it starts, and a zero-token poller the agent's host runs (§11) |
-| UI | Electron/Tauri app, board, chat | None at first: CLI `eom status`, `eom log`, and the agent's chat. Later a minimal UI on top of the Rust backend (§18) |
+| UI | Electron/Tauri app, board, chat | None at first: CLI `eom status`, `eom log`, and the agent's chat. Later a minimal UI that reads the same store (§16, §18) |
 | Memory | Selected per run, learning review, consolidation | EO Mini adds none. Host context still reaches `in_session` workers (§9) |
 | Scripts | Approved JS modules in a Node host | Executables in any language, JSON in and out |
 | Organisation mode, Jira, gallery, assistant | Yes | No |
 
-**What it reuses from EO** (Apache 2.0, same owner, so copying is fine with the NOTICE kept; sizes checked December 11, 2026):
+**What it reuses from EO** (Apache 2.0, same owner, so copying is fine with the NOTICE kept; sizes checked December 11, 2026). EO Mini is written in Rust (§18), and its code is written fresh: EO's TypeScript is the reference for behaviour. EO's `rust/` crates (on EO's `rust` branch, not `main`) are generated bridges that copy JavaScript behaviour over JSON values, not typed libraries, so they aren't copied in; the cases they recorded (`cases.jsonl.br`) can seed EO Mini's tests.
 
-- Routing rules: the Rust port `rust/routing-rs` (EO Mini is written in Rust, §18), with `packages/engine/src/routing.ts` (148 lines) as the reference.
-- Dependency graph: `packages/engine/src/dag.ts` (239 lines) / `rust/dag-rs`, for `blocked_by` (§5).
-- Pipeline validation ideas: `pipelineValidation.ts` (1,417 lines) / `rust/pipelinevalidation-rs`, cut down to the step kinds below.
+- Routing rules: `packages/engine/src/routing.ts` (148 lines), as the reference. EO Mini's own routing (per-step `routes:`, `$return`, entries, two loop limits) is simpler and different.
+- Dependency graph: `packages/engine/src/dag.ts` (239 lines), for `blocked_by` (§5).
+- Pipeline validation ideas: `pipelineValidation.ts` (1,417 lines), cut down to the step kinds below. (EO's Rust crate of that name holds only one small helper.)
 - The seeded-context shape from `context.ts` (EO ARCHITECTURE.md §7.5): item, newest comment per step, human comments since, a census of what was left out.
 - The pull-request logic in `apps/desktop/src/main/packs/developer/forge/`: `watchPullRequest.ts` (995 lines), `replyOnPullRequest.ts` (430), `openPullRequest.ts` (364), rewritten as shipped scripts.
 - The verifier for `implement`: commits beyond base, clean tree, tests ran.
@@ -52,8 +52,8 @@ So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It 
  Subagent (implementer, reviewer, planner)  ─── a worker for one step
 ```
 
-- **One binary.** The `eom` binary is installed once per machine (§14 step 2) and is the only real copy. Everything else calls it.
-- **Claude Code** gets a **plugin**: the MCP server, the skills, the agent definitions and a monitor. The plugin's `.mcp.json` and `monitors/monitors.json` call `${CLAUDE_PLUGIN_ROOT}/bin/eom`, a shim that runs the installed binary by the absolute path recorded at install in `~/.config/eom/` (never by looking it up on `PATH`, where it would find itself, and not in the plugin folder, which changes with each plugin update) and refuses to start only if the binary's contract is outside the range the plugin supports (§7). Because plugin `bin/` folders are on every Bash tool's `PATH`, `eom` is also a plain command for the driver and its workers. The plugin is installed once per user; a project becomes an EO Mini project with `eom init`.
+- **One binary.** The `eom` binary is installed once per machine (§14 step 2) and is the only real copy. Everything else calls it. The shipped scripts are built into it (§10), and the MCP server uses the official Rust MCP SDK (`rmcp`). `eom install` records the binary's absolute path in `~/.config/eom/` and runs the migrations.
+- **Claude Code** gets a **plugin**: the MCP server, the skills, the agent definitions and a monitor. The plugin's `.mcp.json` and `monitors/monitors.json` call `${CLAUDE_PLUGIN_ROOT}/bin/eom`, a shim that runs the installed binary by the absolute path recorded in `~/.config/eom/` (not kept in the plugin folder, which changes with each plugin update) and passes along the contract range the plugin supports. The binary itself refuses to start outside that range (§7), so the check holds however `eom` is called. Plugin `bin/` folders are added to every Bash tool's `PATH` after the person's own entries, so `eom` is also a plain command for the driver and its workers, whichever copy is found first. The plugin is installed once per user; a project becomes an EO Mini project with `eom init`.
 - **Codex** gets an MCP entry in the project's `.codex/config.toml`, agent files in `.codex/agents/`, and skills in `.agents/skills/`, all written by `eom install --agent codex`.
 - **Which project.** `eom mcp` finds the repository with `git rev-parse --git-common-dir`, so a linked worktree of the same repository is the same project. `eom init` writes `eom/project.yaml` with a stable project id. The database is named by that id plus the real path of the git common directory, so two clones of the same repository on one machine don't share state. In a repository without it, the server exposes only `project_status`, which says the project isn't set up.
 - **Where things live.**
@@ -89,7 +89,9 @@ EO Mini is an **instructor, not an enforcer**. It can't control which tools an a
 - **EO Mini's own git commands** name the repository explicitly (`--git-dir` and `--work-tree`), not through the worktree's `.git` pointer file, which a worker could rewrite to point git at a config it controls. Before each job, EO Mini checks that the pointer file still says what it wrote. Git runs with `core.hooksPath=/dev/null`, `core.fsmonitor=false` and no filter drivers or custom transports, unless `project.yaml` opts in. In the verify sandbox, the repository's `.git` folder is read-only. Turning hooks off would silently skip the project's own checks (a `gitleaks` or lint pre-commit hook, say), so `eom init` lists the hooks it finds and asks whether to run them as a verify check inside the sandbox. It also detects commit signing (`commit.gpgsign`): if a signed commit can't be made from a detached process without a prompt, it says so and, on the person's yes, turns signing off for EO Mini's commits only, and it warns when the base branch requires signed commits.
 - **Agent-written host settings.** A worker can write `.claude/`, `.mcp.json`, `CLAUDE.md`, `.codex/`, `.agents/` or `AGENTS.md` in its worktree. The `agent-config-edits` verify check doesn't fail the commit, but puts those changes in the entry and in the PR's description for the person to see. EO Mini never starts a run (a sealed review, §9) with project settings loaded from agent-written content.
 
-**Publishing is careful by default.** Pull requests open as drafts, and the person marks them ready (§5). The commit job scans each commit's content for secrets and unusually large files (the `secret-scan` verify check), so a worker gets `verify_failed` before a secret reaches history. `publish` scans the new commits again before any push, and `reply-pr` scans its reply text. If `publish` still finds something, the person can choose `rework`, and because nothing has been pushed, the commit job may rebuild the unpushed commits as one commit from the fixed tree. A blocked reply goes back to the person to edit or drop. An optional `approve-push` person step can sit in front of `publish`; `eom init` adds it when the remote repository is public.
+**Publishing is careful by default.** Pull requests open as drafts, and the person marks them ready (§5). The commit job scans for secrets and unusually large files (the `secret-scan` verify check), so a worker gets `verify_failed` before a secret reaches history. `publish` scans again before any push, and `reply-pr` scans its reply text. Every scan covers **only what the item introduces**: its own commits and its conflict resolutions, never content that came from the base branch, which other people wrote and the item can't change. The size limit (configurable, 5 MB by default) applies to new and binary files; lockfiles are exempt by default.
+
+**False positives.** A finding that isn't a real secret (a test fixture, an example key in the docs) can be allowed by the person with the `allow_finding` result, at `needs-attention` or `approve-reply`, with their words quoted. EO Mini records its fingerprint in `eom/allowed-findings.yaml`, which `no-rule-edits` protects. If `publish` finds a real secret, the person can choose `rework`, and because nothing has been pushed, the commit job may rebuild the item's unpushed commits on the last pushed commit (or the base branch) as one commit from the fixed tree, then `sync` runs again, so a merge isn't flattened. A blocked reply goes back to the person to edit, drop or allow. An optional `approve-push` person step can sit in front of `publish`; `eom init` adds it when the remote repository is public.
 
 **Secrets.** EO Mini passes a script only the secrets it declares, and never puts one in a brief. They're stored in the macOS keychain, or the Secret Service on Linux, or failing that in a `0600` file, with a warning. Job output is passed through a redactor (declared secret values and common token patterns) before it reaches the event log or an entry. But the agent runs as the same OS user, so it can read the secrets as well as EO Mini can. The docs say so. A cautious person can run the agent as another user.
 
@@ -113,7 +115,7 @@ Steps are listed in order. A route to an earlier step in the list is a **backwar
 - `needs_input` on every `agent` step, because any worker can `ask`;
 - `verify_failed` on every step with `verify:`;
 - `failed` on every `script`, `watch` and sealed step, and on every step with `verify:` (a crash, a timeout, a sandbox problem, or a sealed run that ended without submitting);
-- `attempts_exhausted` on any step with `max_attempts`;
+- `attempts_exhausted` on every `agent` step and any other step with `max_attempts`;
 - `cycles_exhausted` on every step that has a backward move out of it;
 - `timed_out` on any `watch` step with `give_up_after`.
 
@@ -127,7 +129,7 @@ A watch script's "nothing new" answer, `waiting`, isn't a result. It keeps the i
 
 **Loops are bounded, and only the person resets them.**
 
-- `max_attempts` counts how often a step re-enters itself in a row (a `verify_failed` loop), plus orders that expired or were released without an answer. Entering it from another step starts the count again.
+- `max_attempts` counts how often a step re-enters itself in a row (a `verify_failed` loop), plus orders that expired or were released without an answer. Entering it from another step starts the count again. Every `agent` step has it, 3 by default, so a worker that keeps returning without submitting can't be re-offered forever.
 - `max_cycles` on the pipeline (default 6) counts **backward moves since the last person decision**. Review ping-pong, failing CI laps and repeated conflicts all count. A watch step doesn't reset it; only a person's decision does.
 
 When either runs out, the item goes to `needs-attention`, and the person sees why.
@@ -166,6 +168,7 @@ steps:
       changes_requested: implement
       needs_input: needs-attention
       failed: needs-attention            # required once this step is sealed
+      attempts_exhausted: needs-attention
       cycles_exhausted: needs-attention
 
   - id: sync
@@ -205,7 +208,7 @@ steps:
   - id: ready-pr
     kind: script
     run: eom:ready-pr@1                  # marks the PR ready for review
-    routes: { done: watch-pr, failed: needs-attention }
+    routes: { done: reply-pr, failed: needs-attention }   # replies approved meanwhile still get posted
 
   - id: reply-pr
     kind: script
@@ -218,7 +221,8 @@ steps:
     every: 10m                           # default; how often the poller checks (§11)
     give_up_after: 14d                   # counted from the last PR activity or person decision
     routes:                              # one result per check, in this order of priority
-      merged: merged
+      merged: merged                     # only when the last verified commit is on the remote
+      merged_unpushed: needs-attention   # merged while newer verified work waited
       closed: needs-attention            # the person decides: reopen, rework or abandon
       conflict: sync
       checks_failed: implement
@@ -238,6 +242,7 @@ steps:
       planned_reply: approve-reply
       nothing_to_do: watch-pr
       needs_input: needs-attention
+      attempts_exhausted: needs-attention
 
   - id: approve-change
     kind: person
@@ -246,13 +251,14 @@ steps:
 
   - id: approve-reply
     kind: person
-    results: [approved, edited, rejected]   # `edited` carries the person's own reply text as its answer
-    routes: { approved: reply-pr, edited: reply-pr, rejected: watch-pr }
+    results: [approved, edited, allow_finding, rejected]   # `edited` carries the person's own reply text; after a block, `approved` is hidden
+    routes: { approved: reply-pr, edited: reply-pr, allow_finding: reply-pr, rejected: watch-pr }
 
   - id: needs-attention
     kind: person
-    results: [retry, rework, reopen, new_pr, abandon]
-    routes: { retry: $return, rework: implement, reopen: reopen-pr, new_pr: publish, abandon: abandoned }   # new_pr lets publish open a fresh PR on a new branch name
+    results: [retry, rework, reopen, new_pr, finish, allow_finding, abandon]
+    routes: { retry: $return, rework: implement, reopen: reopen-pr, new_pr: publish, finish: merged, allow_finding: $return, abandon: abandoned }
+    # new_pr: publish opens a fresh PR on a new branch, recorded on the item. finish: the PR merged; keep the leftovers archived and end as merged.
 
   - id: reopen-pr
     kind: script
@@ -261,20 +267,59 @@ steps:
 
   - id: merged
     kind: done
-    cleanup: [worktree]                  # keeps the local branch; archives first (§7)
+    cleanup: [worktree]                  # keeps the local branch; archives first (§7); a done step never routes out
 
   - id: abandoned
     kind: done
     cleanup: [worktree, branch]          # local branch only; the PR is left as it is
 ```
 
-`eom validate` also checks that every route points somewhere, every action has a schema, every `run:` names a shipped script version or an approved custom one, that no step uses a feature the installed version doesn't have yet (such as `sealed` before phase 4), and that `reopen` and `new_pr` are only offered where the item has a PR (`needs-attention` hides results that can't apply). CI runs `eom validate` on every shipped template.
+Phase 1's pipeline is the same shape, cut down:
+
+```yaml
+# eom/pipelines/minimal.yaml
+name: Minimal
+max_cycles: 6
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: implement, failed: needs-attention }
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    verify: [commit, staged-files, no-rule-edits, agent-config-edits, tests]
+    max_attempts: 3
+    routes: { done: review, no_change: review, verify_failed: implement, failed: needs-attention,
+              needs_input: needs-attention, attempts_exhausted: needs-attention }
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    routes: { approved: done, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+  - id: needs-attention
+    kind: person
+    results: [retry, rework, abandon]
+    routes: { retry: $return, rework: implement, abandon: abandoned }
+  - id: done
+    kind: done
+    cleanup: [worktree]                  # the local branch stays; that's the result
+  - id: abandoned
+    kind: done
+    cleanup: [worktree, branch]
+```
+
+`eom validate` also checks that every route points somewhere, every action has a schema, every `run:` names a shipped script version or an approved custom one, that no step uses a feature the installed version doesn't have yet (such as `sealed` before phase 4), and that every result a person step offers is routed. CI runs `eom validate` on every shipped template.
+
+At run time, a person step shows only the results that can apply: `reopen` only for a closed PR, `new_pr` only where there was a PR, `finish` only for a merged PR, `allow_finding` only after a scan finding, and not `approved` on a reply the scan blocked. While an item waits at `needs-attention`, `project_status` and the poller still check its PR, so a merge on GitHub is noticed and the person is offered `finish`.
 
 **Actions** (`implement`, `review`, …) live in `eom/actions/<name>.yaml`: the brief template, the JSON schema of the answer, the results the answer maps to, and the kinds of entry they handle. EO Mini ships defaults, and a project can override them. The `implement` answer carries a commit message, or `no_change` with a reason.
 
-**Merge conflicts.** Once a branch has been pushed, EO Mini never rewrites it: `sync` merges, it doesn't rebase, so a collaborator's commits are kept and every push is a fast-forward. On a conflict, `sync` leaves the merge in progress, with conflict markers in the files, and the entry lists the files. The implementer's brief says to resolve the markers and nothing else. When it submits, EO Mini's commit job refuses leftover conflict markers (`git diff --check` and a marker scan), sees the merge in progress and finishes it as a merge commit, then verifies it. On a merge commit, `staged-files`, `no-rule-edits` and `agent-config-edits` look only at what the item's side changed (the conflict resolution and the item's own commits), not at what came in from the base branch, so the person changing a pipeline on the base branch doesn't fail the merge. A `no_change` answer is refused while a merge is in progress.
+**Merge conflicts.** Once a branch has been pushed, EO Mini never rewrites it: `sync` merges, it doesn't rebase, so a collaborator's commits are kept and every push is a fast-forward. On a conflict, `sync` leaves the merge in progress, with conflict markers in the files, and the entry lists the files. The implementer's brief says to resolve the markers and nothing else. When it submits, EO Mini's commit job refuses leftover conflict markers (`git diff --check` and a marker scan), sees the merge in progress and finishes it as a merge commit, then verifies it. On a merge commit, `staged-files`, `secret-scan`, `no-rule-edits` and `agent-config-edits` look only at what the item's side changed (the conflict resolution and the item's own commits), not at what came in from the base branch, so the person changing a pipeline on the base branch doesn't fail the merge. A `no_change` answer is refused while a merge is in progress.
 
-**Blocked items.** `item_create(..., blocked_by)` holds an item before its first step, recorded as waiting on its blockers, until they reach a `done` step. Its `worktree` step then fetches the base branch, so dependent work starts from the merged code. If a blocker ends as `abandoned`, the blocked item goes to `needs-attention`, where `retry` starts it anyway.
+**Blocked items.** `item_create(..., blocked_by)` holds an item before its first step, recorded as waiting on its blockers, until they reach a `done` step. Its `worktree` step then fetches the base branch, so dependent work starts from the merged code. If a blocker ends as `abandoned`, the blocked item goes to `needs-attention`, where `retry` starts it anyway. `blocked_by` starts in phase 2, since phase 1's branches never reach the base branch.
 
 ## 6. The MCP tool surface
 
@@ -293,7 +338,7 @@ steps:
 | `project_status()` | Items, the step each is on and what each is waiting on, in the same words the router uses. Also flags changed pipeline files, stale items and anything that needs the person. |
 | `item_create(title, body, pipeline?, fields?, blocked_by?, allow_rule_edits?, request_id?)` | Files an item, owned by this session, and returns its key. The same `request_id` twice returns the same item. |
 | `item_cancel(item, reason, quote)` | Ends an item as abandoned: fences its orders, stops its jobs, archives its work, then cleans up (§7). Like `decide`, only on the person's own words. |
-| `next(item?, driver?)` | Leases the next order the driver should act on and returns an **instruction** (below). Never waits. Without `item`, it considers the items this driver owns (§7). With `item`, it takes that item over; the driver skill says to do that only when the person asks. `driver: "watcher"` is for the Codex scheduled tick (§11). |
+| `next(item?, driver?, force?)` | Leases the next order the driver should act on and returns an **instruction** (below). Never waits. Without `item`, it considers the items this driver owns (§7). With `item`, it takes that item over; the driver skill says to do that only when the person asks, and `force` (needed while another live driver holds a lease on it) only on their words. `driver: "watcher"` is for the Codex scheduled tick (§11). |
 | `start_sealed(order_token)` | Starts the sealed run for an order as an EO Mini job (§9). |
 | `poll()` | Runs one round of due watch checks and queued jobs, and reports which items have work. Never waits for the jobs. Used by the Codex watcher (§11). |
 | `decide(decision_id, result, quote, answer?)` | Records a person's decision on one specific pending question, with their words quoted and, optionally, their answer (§5). A stale `decision_id` is refused. The person can also run `eom decide <decision_id> <result> [--answer …]`, which shows the question before it records anything. |
@@ -333,7 +378,8 @@ Every answer says the one rule that matters for its kind, so a driver that lost 
   // with a live listener in this session:
   "rule": "Stop here. A line from the eom wait monitor will tell you when there is work." }
   // without one, on Claude Code: "Run `eom job wait j_44` in the shell. If it says to call again, do. Then call next."
-  // on Codex: "Stop here. The scheduled tick will carry on when the job ends." (no turn every 50 seconds during a long test run)
+  // when a watcher tick has held the driver lease in the last 20 minutes (Codex app):
+  //   "Stop here. The scheduled tick will carry on when the job ends."  (no turn every 50 seconds during a long test run)
 
 // the person has to decide
 { "kind": "needs_person", "contract": 1, "item": "EOM-12", "decision_id": "d_19",
@@ -344,7 +390,8 @@ Every answer says the one rule that matters for its kind, so a driver that lost 
 // nothing for the driver now; the poller will bring work back
 { "kind": "waiting", "contract": 1, "items": [{ "item": "EOM-12", "on": "PR review" }],
   "rule": "Stop calling. The eom wait monitor will wake this session when there is work." }
-  // without a listener: "Stop calling. Load the eom-drive skill to start the monitor, or run it again later."
+  // without a listener on Claude Code: "Stop calling. Run /reload-plugins or restart the session to start the monitor."
+  // on Codex: "Stop calling. Run $eom-drive again later, or install the OS timer (eom timer install)."
 
 // open items exist, but another live driver owns them
 { "kind": "owned_elsewhere", "contract": 1,
@@ -355,27 +402,27 @@ Every answer says the one rule that matters for its kind, so a driver that lost 
 { "kind": "idle", "contract": 1 }
 ```
 
-`eom job wait` only reads a plain result file, never the database, so it works inside the Codex sandbox. It returns when the job ends, or after 50 seconds with "call again", to stay inside shell-command time limits.
+`eom job wait` only reads a plain result file, never the database, so it works inside a host's command sandbox. The rule is chosen by what EO Mini sees (a live listener, a recent watcher tick), not by the host's name, since neither host tells an MCP server which of its apps it runs in. It returns when the job ends, or after 50 seconds with "call again", to stay inside shell-command time limits.
 
 The driver's whole job is a `switch` on `kind`. That is what the driver skill teaches.
 
 ## 7. Orders, leases, jobs and failures
 
 - **Orders and leases.** An order is one entry of an item into a step. Each time it's leased, its lease generation goes up, and the token carries both (`tok_81a.3`). `submit`, `heartbeat` and `ask` with an older generation's token are refused with "this order was handed to someone else".
-- **Leases measure silence.** A lease is renewed by any call with its token, and by EO Mini itself while one of its own jobs for that order runs. The default lease is 2 hours of silence. The worker definition says to run long commands in the background and heartbeat between them. A lease that expires re-offers the same order with a new generation and tells the driver to stop the old worker if it's still running. Expired and released-without-answer orders count toward `max_attempts` (§5).
-- **Item ownership.** An item belongs to the **driver** that created it, or last took it over. A driver is the host's conversation id where the client gives one, so `claude --resume` or a restart of the same conversation keeps its items; otherwise it's the `eom mcp` process. Its orders go to that driver's `next` and its wake lines to its listener (§11). An item whose owner has no live listener and no live `eom mcp` for 15 minutes may be picked up by any driver, and an `eom mcp` that exits cleanly gives up its items at once. The Codex scheduled tick is the **watcher** driver: while it holds the project's driver lease, `next(driver: "watcher")` may lease any item whose owner has no live listener, so ticks that each start a new chat can carry work forward. If a driver's `next` finds open items that only other live drivers own, it answers `owned_elsewhere` instead of `idle` (§6).
+- **Leases measure silence.** A lease is renewed by any call with its token, and by EO Mini itself while one of its own jobs for that order runs. The default lease is 2 hours of silence. The worker definition says to run long commands in the background and heartbeat between them. Any `eom` process that finds a lease past its time marks it expired. An expired order goes back to the same driver while that driver's `eom mcp` is alive, with a new generation and an instruction to stop the old worker if it's still running, because only the session that spawned a worker can stop it. Other drivers, the watcher included, get `owned_elsewhere` for it. When a driver's `eom mcp` exits cleanly, or is taken over after it's gone, its leases expire at once. Taking over an item from a live driver that holds a lease on it is refused unless the person confirms (`next(item, force: true)`, only on their words). Expired and released-without-answer orders count toward `max_attempts` (§5).
+- **Item ownership.** An item belongs to the **driver** that created it, or last took it over. Neither host documents passing a conversation id to a local MCP server, so in practice a driver is the `eom mcp` process; if a client does give a conversation id, EO Mini uses it instead, so a restart of the same conversation keeps its items. Its orders go to that driver's `next` and its wake lines to its listener (§11). An item whose owner has no live listener and no live `eom mcp` for 15 minutes may be picked up by any driver, and an `eom mcp` that exits cleanly gives up its items at once. The Codex scheduled tick is the **watcher** driver: while it holds the project's driver lease, `next(driver: "watcher")` may lease orders of any item whose owner has no live `eom mcp` (an interactive Codex chat that's still open keeps its own items), so ticks that each start a new chat can carry work forward. A watcher lease doesn't change who owns the item. If a driver's `next` finds open items that only other live drivers own, it answers `owned_elsewhere` instead of `idle` (§6).
 - **The verify checkout.** Each item has one, outside the worktree, in EO Mini's data folder. Before each verify, EO Mini moves it to the commit (`checkout --force`, then `clean -fdx` keeping the dependency folders `verify.keep` lists, such as `node_modules` and `.venv`). It then runs `verify.setup` (by default the worktree setup command), offline from EO Mini's caches, with the network only when the lockfile differs from the one at the last successful setup. Untracked inputs the tests need, like `.env`, are copied from the main checkout only if `verify.copy` lists them, which `eom init` asks about. Phase 1 uses the same checkout, without the sandbox. A conformance case covers a Node project whose `node_modules` isn't committed.
 - **Commits and verification.** On `submit`, a job commits the worktree with the worker's message. It stages tracked changes and new files that `.gitignore` doesn't exclude, refuses files over the size limit or matching secret patterns, and lists the new files in the entry for the reviewer (the `staged-files` check). If a merge is in progress, it finishes it as a merge commit. Then it runs the step's checks on that commit in the verify checkout, inside the verify sandbox (§4). `commit` passes if there are changes beyond the last verified commit. A `no_change` answer means "the last verified commit stands": it needs a reason, and it's refused while the worktree holds unverified commits or changes, with a note to build on them and submit, or reset them. If a check fails, the order ends with `verify_failed`, the commit stays as a leftover, and the failing output (trimmed, redacted) goes into the next entry. A crash, timeout or sandbox problem in the job itself is `failed`. The last verified commit is recorded on the item.
-- **Leftovers.** When an order is re-offered, `brief` tells the new worker what's in the worktree beyond the last verified commit: unverified commits and uncommitted changes. The `implement` brief says to build on them, or reset them if they're broken. Every other step works from the last verified commit: `sync` first resets the worktree to it (recording any leftovers in the entry), and the reviewer's brief names that commit and gives the diff from the base branch to it.
+- **Leftovers.** When an order is re-offered, `brief` tells the new worker what's in the worktree beyond the last verified commit: unverified commits and uncommitted changes. The `implement` brief says to build on them, or reset them if they're broken. Every other step works from the last verified commit: `sync` first archives any leftovers (as cleanup does) and resets the worktree to it, noting them in the entry, and the reviewer's brief names that commit and gives the diff from the base branch to it.
 - **Jobs.** A job is a detached process, `eom job run <id>`, in its own process group. It writes its output and exit status to a result file under the project's data folder, and records its PID and start time. Any `eom` process that finds a job whose process is gone (PID absent, or reused with another start time) and no result file marks it dead at once, without waiting for its time limit. A host may kill jobs when a session ends; a dead job that's safe to repeat (a check, a verification, a script marked idempotent) is retried once, others go to `failed`. A commit job clears its own stale `index.lock` before retrying. A job with no result past its time limit is marked failed and its process group is killed.
 - **One transaction per step change.** Recording an answer, routing the item, recording the entry, queuing the next job and queuing any outside effect (a PR comment, a push) happen in one SQLite transaction.
 - **Outside effects: at least once, deduplicated.** Effects go through an **outbox** that a job drains. Each comment EO Mini posts carries a hidden marker with the project, the thing it answers (the plan and the comment), and a random nonce, made in the step-change transaction and stored on the outbox row so a retry reuses it. Before posting, the job looks for a comment with that marker **by the signed-in `gh` account**, across issue comments, review comments and review bodies, and skips the post if it's there; markers on anyone else's comments are ignored. A push sends the last verified commit as a fast-forward. If the remote moved, `publish` answers `remote_changed`, and `sync` merges the new commits first. So a crash doesn't post twice, and a collaborator's commits are never overwritten.
 - **Claims.** Two `eom` processes never run the same job or route the same item at once. A claim row with an expiry decides who does. The Codex watcher's "driver lease" (§11) is one such claim, held by a scheduled tick while it works.
-- **Cancel and clean up.** `item_cancel` first fences the item's orders and stops or waits for its jobs. Before any cleanup, EO Mini keeps the work: a ref `refs/eom/archive/<KEY>/<n>` at the branch tip, plus a commit of any uncommitted changes, which `eom gc` prunes after 30 days. Then `item_cancel` and the `abandoned` step remove the worktree and the local branch, and `merged` removes the worktree. `merged` refuses to clean up a worktree with commits that aren't on the remote, and sends the item to `needs-attention` instead. None of them delete a remote branch or close a PR. That's the person's call.
+- **Cancel and clean up.** `item_cancel` first fences the item's orders and stops or waits for its jobs. Before any cleanup, EO Mini keeps the work: a ref `refs/eom/archive/<KEY>/<n>` at the branch tip, plus a commit of the worktree's tree with any uncommitted changes (if a merge is in progress, the conflicted files are archived as they are, then the merge is aborted), which `eom gc` prunes after 30 days. Then `item_cancel` and the `abandoned` step remove the worktree and the local branch, and a `merged` or `done` step removes the worktree and keeps the branch. Because everything is archived or kept first, cleanup never loses work, and a `done` step never routes out. Reviewed work that never reached a merged PR is caught earlier, as `publish: pr_merged_unpushed` or `watch-pr: merged_unpushed`, and the person decides. None of them delete a remote branch or close a PR. That's the person's call.
 - **Audit.** `eom log EOM-12` prints the item's event log: every route and entry, answer, commit, verification, decision (with its channel and quote), job and outside effect, after redaction (§4).
 - **Versions and upgrades.**
   - The database carries a schema version, and migrations only add. `eom migrate` runs them, from `eom self-update` and `eom install`, never at `eom mcp` startup, which has to be quick (Codex gives an MCP server 10 seconds to start by default). An `eom mcp` that finds the database newer but within its contract keeps working; one that finds it outside its contract stops and says to restart the session.
-  - Shipped scripts are versioned (§10). `eom self-update` refuses to remove a script version an item in flight uses, unless the person passes `--force`, which moves those items to `needs-attention`. It also warns about running `eom mcp` processes, which pick up the new binary when their session restarts.
+  - Shipped scripts are versioned (§10). `eom self-update` refuses a release that drops a script version an item in flight uses, unless the person passes `--force`, which moves those items to `needs-attention`. It also warns about running `eom mcp` processes, which pick up the new binary when their session restarts.
 
 ## 8. One lap, end to end
 
@@ -435,7 +482,7 @@ EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its
 - **Every script runs as a job** (§7), never inside a call, with git called as §4 describes.
 - **Item text is untrusted input.** Shipped scripts pass titles, branch names and comment text as arguments or files, never by building a shell string. The script guide says the same for custom scripts.
 - **Approval.** A custom script runs only at a content hash the person approved with `eom script approve` on an interactive terminal. That's a record of intent, not a lock (§4).
-- **Shipped scripts are versioned.** A release carries `eom:watch-pr@1` and, once it changes in a breaking way, `@2` alongside it. Items keep the version they started with (§7).
+- **Shipped scripts are built into `eom`** and run as `eom script-run <name>@<version>` in a job. Each version is a frozen module with its manifest embedded in the binary; the item's snapshot records the manifest's hash. A release carries `eom:watch-pr@1` and, once it changes in a breaking way, `@2` alongside it. Items keep the version they started with (§7).
 - **Shipped scripts:** `worktree`, `sync`, `publish`, `ready-pr`, `reply-pr`, `reopen-pr`, `watch-pr`, `cleanup`. They need `git` and `gh`. `publish` never opens a second PR for a branch that already had one; it answers `pr_closed` or `pr_merged` instead.
 
 Trade-off accepted: the agent and EO Mini must be on the same machine, because EO Mini needs to see the worktree. Cloud agents are out of scope for the first version.
@@ -446,7 +493,7 @@ The goal: no model turn while a PR is quiet, no agent started by EO Mini, and no
 
 **Noticing costs no tokens.** `eom wait` is a plain process. Every minute it starts due `watch` checks (each at its step's `every`, by default 10 minutes) and queued jobs, and finishes the bookkeeping of ended ones. `eom poll --once` and the `poll` MCP tool do one round.
 
-**When it prints.** `eom wait` prints a line when an order becomes ready for an agent or a person decision arrives. If that order is still unleased 30 minutes later, it prints again, then after an hour, then every 4 hours. So a missed or ignored line isn't lost work, and a busy session isn't flooded.
+**When it prints.** Every line `eom wait` writes to stdout reaches the agent as a notification, so stdout carries wake lines only; its logs go to a file. It prints a line when an order becomes ready for an agent or a person decision arrives. If that order is still unleased 30 minutes later, it prints again, then after an hour, then every 4 hours. So a missed or ignored line isn't lost work, and a busy session isn't flooded.
 
 **Which session gets the line.** Each `eom wait` registers as a listener with a heartbeat, tagged with the agent session it runs in (it and that session's `eom mcp` find the same parent host process; how reliable that is, is to check). Lines for an item go to its owner's listener (§7). Routing goes by the listener's own heartbeat, not the session's: if the owner has no live listener (its monitor crashed, or the skill was never loaded), lines go at once to any live listener, and `project_status` says that driver has no listener. `eom wait` supervises itself (it catches and logs errors and restarts its own loop rather than exiting), since the docs describe no restart for a plugin monitor that exits. `next` gives the "a line will tell you" rule only when this session has a live listener; otherwise it gives the `eom job wait` rule, or tells the person to run `/reload-plugins` or restart the session. Whether a crashed monitor comes back is part of the experiment.
 
@@ -532,7 +579,7 @@ eo-mini/
 ├─ templates/
 │  ├─ pipelines/minimal.yaml (phase 1), delivery.yaml (phase 2)
 │  └─ actions/implement.yaml, review.yaml, plan_comment_response.yaml
-├─ scripts/                shipped script steps, versioned
+├─ src/scripts/            shipped script steps, built into eom, versioned
 ├─ src/                    the server and CLI (§18 decision 2)
 ├─ tests/                  unit tests, a scripted fake driver, a fake GitHub, and conformance runs (§17)
 └─ .github/workflows/      ci.yml, release.yml
@@ -574,17 +621,18 @@ Later, when the matching features exist: `eom-pipelines` (changing a process, wi
 
 Each phase ends with something the person can use and a test that proves it.
 
-1. **Thin slice, Claude Code only, local.** `minimal.yaml`: worktree → implement → review (`in_session`) → done, on a local branch, with no pushes and no outside text. Tools: `item_create`, `item_cancel`, `next`, `brief`, `item_detail`, `submit` with EO Mini's commit and verify, `ask`, `heartbeat`, `release`, `project_status`, `decide`. CLI: `eom init`, `validate`, `status`, `log`, `decide`, `doctor`, `job wait`, and the plugin shim with its contract check. The `worktree` and `cleanup` scripts, `needs-attention` with `$return`, and the verify checkout with `verify.setup` (§7). Tests run without the OS sandbox in this phase, since only the person's own requests reach the workers; the docs say so. Shipped scripts only. The plugin with `eom-drive`, the implementer and reviewer, and the `eom wait` monitor (it wakes the driver when jobs finish). In the data model from day one, because they're hard to add later: orders, lease generations, item ownership, entries, `$return`, both loop limits, jobs that start themselves forward, the event log, and the outbox table (nothing drains it until phase 2).
+1. **Thin slice, Claude Code only, local.** `minimal.yaml`: worktree → implement → review (`in_session`) → done, on a local branch, with no pushes and no outside text. Tools: `item_create`, `item_cancel`, `next`, `brief`, `item_detail`, `submit` with EO Mini's commit and verify, `ask`, `heartbeat`, `release`, `project_status`, `decide`. CLI: `eom install`, `init`, `validate`, `status`, `log`, `decide`, `doctor`, `wait`, `job run`, `job wait`, and the plugin shim; the binary's contract check. The `worktree` and `cleanup` scripts, `needs-attention` with `$return`, and the verify checkout with `verify.setup` (§7), which in this phase runs in the person's normal environment, since EO Mini's own caches come with the sandbox. Release builds for macOS (arm64 and x86_64) and Linux. Tests run without the OS sandbox in this phase, since only the person's own requests reach the workers; the docs say so. Shipped scripts only. The plugin with `eom-drive`, the implementer and reviewer, and the `eom wait` monitor (it wakes the driver when jobs finish). In the data model from day one, because they're hard to add later: orders, lease generations, item ownership, entries, `$return`, both loop limits, jobs that start themselves forward, the event log, and the outbox table (nothing drains it until phase 2).
 2. **PRs.** `delivery.yaml`: `sync`, `publish`, `mark-ready`, `ready-pr`, `reply-pr`, `reopen-pr`, `watch-pr` with watch state and the collaborator filter, the planner, the outbox drain, the secret scan, the redactor and the secret store, `approve-push` for public remotes, the verify sandbox with EO Mini's own caches, hook and signing checks, archived work on cleanup, re-announced lines, `eom poll --notify` and the timer.
 3. **Codex.** First the Codex checks from §11's experiment (MCP outside the sandbox, tools without approval, the 10-minute schedule); then agent files, the project config, the `poll` tool and the scheduled-task watcher.
 4. **Sealed runs.**
 5. **Custom scripts and pipeline editing skills.**
+6. **A minimal UI** (optional): a small window or local page that reads the same SQLite store and calls the same commands as `eom status` and `eom decide`. No daemon.
 
 ## 17. Testing
 
 - **Unit tests** for routing (including `$return`, entries and backward moves), validation, both loop limits, lease generations, ownership, jobs that start themselves forward and dead-job detection, watch state and its priority order, the outbox's deduplication, redaction and migrations.
-- **A scripted fake driver** that plays the driver's part, including its likely mistakes: stopping early, calling `submit` twice, a stale token, a stale `decision_id`, ignoring a wake line, a worker that keeps returning without submitting, a stale worker that keeps editing after its order expired, a worker that rewrites the worktree's `.git` file. EO Mini must stay correct in each case.
-- **A fake GitHub** for the PR scripts: a collaborator pushing a suggestion commit, a merge conflict with the base branch, a PR closed while the item is in review, CI failing at the same time as new comments, CI failing lap after lap, a reply-only plan, rework while the PR is a draft, a PR merged or closed while newer verified work waits to be pushed, the base branch changing `eom/` while an item is in a conflict, and a blocked reply.
+- **A scripted fake driver** that plays the driver's part, including its likely mistakes: stopping early, a reviewer that keeps returning without submitting, a takeover while another driver's worker still runs, calling `submit` twice, a stale token, a stale `decision_id`, ignoring a wake line, a worker that keeps returning without submitting, a stale worker that keeps editing after its order expired, a worker that rewrites the worktree's `.git` file. EO Mini must stay correct in each case.
+- **A fake GitHub** for the PR scripts: a collaborator pushing a suggestion commit, a merge conflict with the base branch, a PR closed while the item is in review, CI failing at the same time as new comments, CI failing lap after lap, a reply-only plan, rework while the PR is a draft, a PR merged or closed while newer verified work waits to be pushed, the base branch changing `eom/` while an item is in a conflict, the base branch adding a fixture that looks like a secret (the item must still publish), a false positive the person allows, and a blocked reply.
 - **Conformance runs with real agents.** The thin slice run end to end by a real Claude Code session, and later a real Codex session. Count driver errors: paraphrased spawn prompts, doing a worker's step itself, stopping early, answering for the person. Check that workers edit only in the worktree, without permission prompts, on their own model, and list what host context actually reached each worker. This is the honest comparison with EO.
 - **The verify sandbox** on sample projects for each build tool `eom init` knows, with and without a dependency change.
 - **The watch experiment** in §11.
@@ -592,7 +640,7 @@ Each phase ends with something the person can use and a test that proves it.
 ## 18. Decisions
 
 1. **Name.** "EO Mini" and `eom` are placeholders. Open.
-2. **Language.** Rust. Decided December 11. It gives one static binary, the easiest thing to install, and a fast backend for the minimal UI EO Mini will probably get later. EO's Rust ports of routing, the graph and validation (`rust/routing-rs`, `rust/dag-rs`, `rust/pipelinevalidation-rs`) can be copied in; the TypeScript originals are the reference where the ports differ.
+2. **Language.** Rust. Decided December 11. It gives one static binary, the easiest thing to install, and a fast backend for the minimal UI EO Mini will probably get later. The code is written fresh, with EO's TypeScript as the reference (§2); EO's Rust crates are generated JavaScript bridges, not libraries to copy. The MCP server uses `rmcp`, the official Rust SDK. Release builds use a pure-Rust D-Bus client (`zbus`) for the Linux Secret Service, so the Linux binary stays static; macOS binaries can't be fully static and don't need to be.
 3. **Who runs scripts and makes commits.** EO Mini, as jobs (§7, §10). Decided.
 4. **Default isolation.** `in_session` for workers, `sealed` for the reviewer once phase 4 lands (§16). Decided.
 5. **How PR review reaches the agent.** A zero-token poller, `eom wait`, woken into the owning Claude Code session by the plugin monitor. A scheduled task per project in the Codex app. An OS timer with notifications for when nobody is there. 10 minutes by default. EO Mini never starts an agent on its own. Decided December 11; the Codex and background parts are to be tested (§11).
@@ -605,7 +653,7 @@ Each phase ends with something the person can use and a test that proves it.
 
 **To check before building on them:**
 
-- Codex: that stdio MCP servers run outside the sandbox (still undocumented); whether a standalone scheduled task can run every 10 minutes, and whether a skill can set its model and effort; what `codex exec`'s flags still load; whether the client passes a conversation id that EO Mini can use for ownership.
+- Codex: that stdio MCP servers run outside the sandbox (still undocumented); whether a standalone scheduled task can run every 10 minutes, and whether a skill can set its model and effort; what `codex exec`'s flags still load; whether the client passes a conversation id (not documented; phase 1 assumes not).
 - Claude Code: how the `auto` mode classifier treats EO Mini's tools and worker edits without allow rules; whether a plugin monitor starts in a `claude --bg` session, and whether it restarts after it exits; whether the client passes a conversation id; whether `eom wait` and `eom mcp` can reliably find the same parent session process; whether jobs started by `eom mcp` survive the session ending; the exact sealed-run flags and what still loads with them.
 - Whether `sandbox-exec` (deprecated on macOS, still shipped) and `bwrap` are good enough for the verify sandbox, or a container is needed.
 - The real token cost of a Codex scheduled tick, and of a wake in a long driver session.
@@ -646,7 +694,7 @@ Each phase ends with something the person can use and a test that proves it.
   - Item ownership for `next`; dead jobs noticed at once and retried when safe; unanswered releases count as attempts.
   - Phase 1 trimmed: local only, sandbox and outbox drain moved to phase 2, tool list completed.
   - Smaller fixes: staged-file checks, redaction, timer environment, shim path, first-run snapshots, install flags.
-- **December 11, round 5.** Fifth independent review: 1 critical, 3 high, 12 medium, 12 low. This was the last round of the loop. Changes:
+- **December 11, round 5.** Fifth independent review: 1 critical, 3 high, 12 medium, 12 low. Changes:
   - Each item gets a verify checkout that keeps its dependency folders and runs a setup step, so tests can find their dependencies; phase 1 has it too.
   - The verify sandbox writes only to build caches EO Mini owns, never the person's own.
   - Ownership belongs to a driver (the conversation where the host says which), survives restarts, and a Codex tick acts as the watcher driver; `owned_elsewhere` replaces a misleading `idle`.
@@ -657,4 +705,15 @@ Each phase ends with something the person can use and a test that proves it.
   - Wake lines follow live listeners; only long-lived `eom` processes start jobs; hooks and commit signing are asked about at init; the sealed reviewer runs in a fresh checkout without project settings; Claude Code's `auto` mode is described.
   - Codex approval set to `auto`, the tick's decisions shown in the Scheduled inbox, and smaller fixes.
 
-**Left open after the last review:** the questions under "To check" above, which only the phase 1 and phase 3 experiments can answer, and decision 1, the name. Rust was chosen as the language after the reviews. The round 5 review is the last one; its fixes haven't been reviewed again.
+- **December 11, language.** The person chose Rust, with a minimal UI likely later.
+- **December 11, round 6.** Sixth independent review, which also checked round 5's fixes and the Rust decision: no critical, 1 high, 8 medium, 13 low. Its verdict: phase 1 can start once three short points are settled, which they now are. Changes:
+  - Secret and size scans cover only what the item introduces, never base-branch content; the person can allow a false positive, and lockfiles are exempt from the size limit.
+  - The reuse list is honest about Rust: code is written fresh with EO's TypeScript as the reference; `rmcp` for the MCP server.
+  - Shipped scripts are built into the binary; `eom install` records the path; phase 1 lists every command it needs and its release builds.
+  - Every agent step has `max_attempts` (3 by default).
+  - Expired orders go back to the driver that can stop the old worker; takeovers of a live driver need the person.
+  - A merged PR can end as `merged` with leftovers archived (`finish`); done steps never route out; cleanup always archives first, so phase 1's local branches pass; `minimal.yaml` is written out.
+  - Codex rules follow what EO Mini observes, not the host's name.
+  - Smaller fixes: `ready-pr` posts pending replies, leftovers archived before `sync`, merges archived before abort, `PATH` order, stdout only for wake lines, `blocked_by` moved to phase 2, a minimal UI as a later phase.
+
+**Left open:** the questions under "To check" above, which only the phase 1 and phase 3 experiments can answer, and decision 1, the name.
