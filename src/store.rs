@@ -58,6 +58,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V7,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V8,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -261,6 +265,14 @@ CREATE TABLE outbox (
 /// Slice 2.5: replies the person approved, waiting to be posted (plan §5).
 /// Slice 3.1: what each `eom mcp` saw of the agent host it ran under, for
 /// the Codex experiment (plan §11) and `eom hosts`.
+const SCHEMA_V8: &str = r#"
+-- An item its owner's chat parked for the Codex scheduled tick (the watcher
+-- driver), which may then work on it while the chat is still open.
+ALTER TABLE items ADD COLUMN watcher_parked_at INTEGER;
+-- When a scheduled tick put this decision in its reply, so it does so once.
+ALTER TABLE decisions ADD COLUMN watcher_reported_at INTEGER;
+"#;
+
 const SCHEMA_V7: &str = r#"
 -- One row per `eom mcp` process in this project: the client it answered,
 -- the host process it ran under, whether it could write the data folder and
@@ -634,7 +646,8 @@ impl Store {
                     (SELECT d.id FROM decisions d WHERE d.item_id = i.id AND d.state IN ('pending', 'relayed') ORDER BY d.created_at LIMIT 1),
                     (SELECT j.kind FROM jobs j WHERE j.item_id = i.id AND j.state IN ('queued', 'running') ORDER BY j.created_at LIMIT 1),
                     (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
-                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done')
+                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done'),
+                    i.watcher_parked_at IS NOT NULL
              FROM items i
              WHERE i.state IN ('open', 'blocked')
              ORDER BY i.id",
@@ -645,6 +658,7 @@ impl Store {
             let job: Option<String> = r.get(6)?;
             let order: Option<String> = r.get(7)?;
             let blockers: i64 = r.get(8)?;
+            let parked: bool = r.get(9)?;
             let waiting_on = if state == "blocked" {
                 format!("{blockers} other item(s) to finish")
             } else if let Some(d) = decision {
@@ -655,6 +669,7 @@ impl Store {
                 match order.as_deref() {
                     Some("leased") => "a worker".to_string(),
                     Some("release_pending") => "a worker to go quiet".to_string(),
+                    Some("open") if parked => "the scheduled tick (parked)".to_string(),
                     Some("open") => "the agent session to pick it up".to_string(),
                     _ => "nothing yet".to_string(),
                 }

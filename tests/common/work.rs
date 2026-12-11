@@ -32,6 +32,7 @@ impl Driver {
                     item: Some(item),
                     force: false,
                     host: Host::ClaudeCode,
+                    watcher: false,
                 },
             )
             .unwrap()

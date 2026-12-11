@@ -84,6 +84,17 @@ pub struct NextParams {
     /// Take the item over even though another live agent session has a worker on it. Only when the person asks.
     #[serde(default)]
     pub force: bool,
+    /// "watcher" only for the Codex scheduled tick, which carries on items whose chat is gone or that were parked for it. Leave it out in a chat.
+    #[serde(default)]
+    pub driver: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ParkParams {
+    /// The item to park, like EOM-12.
+    pub item: String,
+    /// The person's own words asking for it, quoted.
+    pub quote: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -141,6 +152,8 @@ pub struct Server {
     eom_bin: PathBuf,
     host: Option<proc::Info>,
     driver: Arc<Mutex<Option<String>>>,
+    /// This process's watcher driver, once a scheduled tick called next as one.
+    watcher: Arc<Mutex<Option<String>>>,
     client: Arc<Mutex<Option<String>>>,
     /// This run's row in `host_runs`, once the client has said hello.
     run: Arc<Mutex<Option<String>>>,
@@ -191,6 +204,8 @@ impl Server {
                 "heartbeat",
                 "release",
                 "decide",
+                "poll",
+                "item_park",
             ] {
                 tool_router.remove_route(t);
             }
@@ -200,6 +215,7 @@ impl Server {
             eom_bin,
             host: proc::host_session(),
             driver: Arc::new(Mutex::new(None)),
+            watcher: Arc::new(Mutex::new(None)),
             client: Arc::new(Mutex::new(None)),
             run: Arc::new(Mutex::new(None)),
             set_up,
@@ -276,6 +292,16 @@ impl Server {
         }
         let id = engine.register_driver(self.host.as_ref())?;
         *d = Some(id.clone());
+        Ok(id)
+    }
+
+    fn watcher_id(&self, engine: &Engine) -> Result<String> {
+        let mut w = self.watcher.lock().expect("watcher lock");
+        if let Some(id) = w.as_ref() {
+            return Ok(id.clone());
+        }
+        let id = engine.register_watcher()?;
+        *w = Some(id.clone());
         Ok(id)
     }
 
@@ -399,15 +425,62 @@ impl Server {
                     ),
                 }));
             }
-            let driver = me.driver_id(engine)?;
+            let watcher = match p.driver.as_deref() {
+                None | Some("") => false,
+                Some("watcher") => true,
+                Some(other) => anyhow::bail!(
+                    "driver can only be \"watcher\" (for the scheduled tick), not \"{other}\"; leave it out in a chat"
+                ),
+            };
+            let driver = if watcher {
+                me.watcher_id(engine)?
+            } else {
+                me.driver_id(engine)?
+            };
             engine.next(
                 &driver,
                 &NextOpts {
                     item: p.item.as_deref(),
                     force: p.force,
                     host: me.host(),
+                    watcher,
                 },
             )
+        })
+        .await
+    }
+
+    #[tool(
+        name = "poll",
+        description = "For the Codex scheduled tick: runs EO Mini's due checks and jobs and says whether there's work for the tick. Never waits. With no work, stop.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn poll(&self, meta: RequestMetaObject) -> Result<CallToolResult, McpError> {
+        self.with_engine("poll", Some(meta), |_, engine| engine.poll_for_watcher())
+            .await
+    }
+
+    #[tool(
+        name = "item_park",
+        description = "Lets the scheduled tick carry an item on while this chat is open, on the person's words (\"keep going on EOM-12 while I'm away\"). The item stays this chat's; call next with its item to take it back.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn item_park(
+        &self,
+        Parameters(p): Parameters<ParkParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("item_park", Some(meta), move |me, engine| {
+            let driver = me.driver_id(engine).ok();
+            engine.park_for_watcher(driver.as_deref(), &p.item, &p.quote)
         })
         .await
     }

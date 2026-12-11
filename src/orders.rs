@@ -130,6 +130,9 @@ pub struct NextOpts<'a> {
     /// Take the item over even though another live driver holds a lease on it.
     pub force: bool,
     pub host: Host,
+    /// The Codex scheduled tick (`driver: "watcher"`): it carries on items
+    /// whose owner is gone or that were parked for it, and never asks.
+    pub watcher: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +310,8 @@ impl Passive {
             "release_pending" => 0,
             "eom_working" => 1,
             "worker_running" => 2,
-            "awaiting_person" => 3,
+            "watcher_working" => 2,
+            "awaiting_person" | "needs_person" => 3,
             _ => 4,
         }
     }
@@ -575,7 +579,20 @@ impl Engine {
         self.tick_at(now)?;
         let mut answer = self.tx(|| self.next_in_tx(driver, opts, now))?;
         answer["contract"] = json!(CONTRACT);
-        answer["pending_decisions"] = json!(self.owned_pending_decisions(driver)?);
+        answer["pending_decisions"] = if opts.watcher {
+            // A tick reports each question once, in its reply.
+            Value::Array(
+                answer["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| i["state"] == "needs_person")
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            json!(self.owned_pending_decisions(driver)?)
+        };
         Ok(answer)
     }
 
@@ -606,6 +623,9 @@ impl Engine {
             "UPDATE drivers SET last_seen_at = ?1 WHERE id = ?2",
             params![now, driver],
         )?;
+        if opts.watcher {
+            return self.watcher_next(driver, opts, now);
+        }
         let mut adopted: Vec<String> = Vec::new();
         let mut note: Option<String> = None;
         let scope: Vec<i64> = match opts.item {
@@ -657,6 +677,9 @@ impl Engine {
                         adopted.push(item.key.clone());
                     }
                 }
+                if self.watcher_lease(item.id)?.is_none() {
+                    self.unpark(item.id, driver)?;
+                }
                 vec![item.id]
             }
             None => {
@@ -687,6 +710,32 @@ impl Engine {
             answer["rule"] = json!(format!("{prefix}{rule}"));
         }
         Ok(answer)
+    }
+
+    /// `next(driver: "watcher")`: the scheduled tick's answer. It holds the
+    /// project's watcher claim while it works and adopts nothing.
+    fn watcher_next(&self, driver: &str, opts: &NextOpts, now: i64) -> Result<Value> {
+        if opts.item.is_some() {
+            bail!(
+                "the scheduled tick doesn't take items over; call next with driver watcher and no item"
+            );
+        }
+        if !self.take_watcher_claim(driver, now)? {
+            return Ok(json!({ "kind": "watcher_busy", "rule": crate::watcher::BUSY_RULE }));
+        }
+        let scope = self.watcher_scope()?;
+        if scope.is_empty() {
+            return Ok(json!({ "kind": "idle", "rule": crate::watcher::IDLE_RULE }));
+        }
+        self.next_for(driver, &scope, opts, now)
+    }
+
+    fn parked_at(&self, item_id: i64) -> Result<Option<i64>> {
+        Ok(self.conn().query_row(
+            "SELECT watcher_parked_at FROM items WHERE id = ?1",
+            [item_id],
+            |r| r.get(0),
+        )?)
     }
 
     fn item_owner(&self, item_id: i64) -> Result<Option<String>> {
@@ -729,7 +778,9 @@ impl Engine {
                 None => true,
                 Some(o) => !self.driver_alive(o)?,
             };
-            if !orphan {
+            // A scheduled tick working on it carries on; it adopts nothing,
+            // and an open chat takes it once the tick's lease ends.
+            if !orphan || self.watcher_lease(id)?.is_some() {
                 continue;
             }
             // Any lease still open on it belonged to the session that's gone.
@@ -746,6 +797,7 @@ impl Engine {
                 )?;
             }
             self.set_owner(id, driver, "adopted", now)?;
+            self.unpark(id, driver)?;
             adopted.push(key);
         }
         Ok(adopted)
@@ -782,11 +834,14 @@ impl Engine {
         if scope.is_empty() {
             return self.nothing_owned(driver, now);
         }
-        let ids = scope
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+        // An open chat leaves the items it parked for the scheduled tick alone.
+        let mut active = Vec::new();
+        for id in scope {
+            if opts.watcher || self.parked_at(*id)?.is_none() {
+                active.push(id.to_string());
+            }
+        }
+        let ids = active.join(",");
         // 1. A worker to spawn, oldest order first.
         let open: Option<Order> = self
             .conn()
@@ -802,7 +857,8 @@ impl Engine {
         if let Some(order) = open {
             return self.lease(&order, driver, opts.host, now);
         }
-        // 2. A question the driver hasn't put to the person yet.
+        // 2. A question the driver hasn't put to the person yet. The
+        // scheduled tick never asks; it reports questions among its items.
         let pending: Option<(String, i64, String, String, Option<String>)> = self
             .conn()
             .query_row(
@@ -813,7 +869,8 @@ impl Engine {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
-            .optional()?;
+            .optional()?
+            .filter(|_| !opts.watcher);
         if let Some((id, item_id, question, results, worker_question)) = pending {
             self.conn().execute(
                 "UPDATE decisions SET state = 'relayed', relayed_at = ?1, relayed_to_driver_id = ?2 WHERE id = ?3",
@@ -842,7 +899,7 @@ impl Engine {
         let heard = self.has_listener(driver)?;
         let mut waiting = Vec::new();
         for id in scope {
-            waiting.push(self.passive(*id, opts.host, heard, now)?);
+            waiting.push(self.passive(*id, driver, opts, heard, now)?);
         }
         waiting.sort_by_key(Passive::priority);
         let first = &waiting[0];
@@ -859,9 +916,39 @@ impl Engine {
     }
 
     /// What one item waits on, when it has nothing for the driver to do.
-    fn passive(&self, item_id: i64, host: Host, heard: bool, now: i64) -> Result<Passive> {
+    fn passive(
+        &self,
+        item_id: i64,
+        _driver: &str,
+        opts: &NextOpts,
+        heard: bool,
+        now: i64,
+    ) -> Result<Passive> {
+        let host = opts.host;
         let item = self.item_by_id(item_id)?;
         let key = item.key.clone();
+        let ticking = !opts.watcher && self.watcher_lease(item_id)?.is_some();
+        if ticking || (!opts.watcher && self.parked_at(item_id)?.is_some()) {
+            return Ok(if ticking {
+                Passive {
+                    key: key.clone(),
+                    state: "watcher_working",
+                    fields: json!({}),
+                    rule: format!(
+                        "Stop here. The scheduled tick is working on {key} and will carry on when its job ends."
+                    ),
+                }
+            } else {
+                Passive {
+                    key: key.clone(),
+                    state: "parked",
+                    fields: json!({}),
+                    rule: format!(
+                        "{key} is parked for the scheduled tick. Leave it; if the person wants it back in this chat, call next with item {key}."
+                    ),
+                }
+            });
+        }
         let order: Option<Order> = self
             .conn()
             .query_row(
@@ -935,6 +1022,48 @@ impl Engine {
                 },
             });
         }
+        if opts.watcher {
+            let open: Option<(String, String, String, Option<String>)> = self
+                .conn()
+                .query_row(
+                    "SELECT id, question, results, worker_question FROM decisions
+                     WHERE item_id = ?1 AND state IN ('pending', 'relayed') ORDER BY created_at LIMIT 1",
+                    [item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((id, question, results, worker_question)) = open {
+                let results = serde_json::from_str::<Value>(&results).unwrap_or(Value::Null);
+                let command =
+                    crate::watcher::decide_command(&id, &results, worker_question.is_some());
+                if self.report_to_watcher(&id, now)? {
+                    let mut fields = json!({
+                        "decision_id": id,
+                        "question": question,
+                        "results": results,
+                        "command": command,
+                    });
+                    if let Some(q) = worker_question {
+                        fields["worker_question"] = json!(q);
+                    }
+                    return Ok(Passive {
+                        key,
+                        state: "needs_person",
+                        fields,
+                        rule: format!(
+                            "Don't ask here. End your reply with this question about {} and the command the person can run in the repository to answer it: {command}",
+                            item.key
+                        ),
+                    });
+                }
+                return Ok(Passive {
+                    key,
+                    state: "waiting",
+                    fields: json!({ "on": format!("the person's answer to a question already reported; they can run {command}") }),
+                    rule: crate::watcher::WAITING_RULE.to_string(),
+                });
+            }
+        }
         let relayed: Option<(String, String, String)> = self
             .conn()
             .query_row(
@@ -987,7 +1116,9 @@ impl Engine {
             key,
             state: "waiting",
             fields: json!({ "on": on }),
-            rule: if heard {
+            rule: if opts.watcher {
+                crate::watcher::WAITING_RULE.to_string()
+            } else if heard {
                 HEARD_WAITING_RULE.to_string()
             } else {
                 host.waiting_rule().to_string()
@@ -1027,6 +1158,19 @@ impl Engine {
     fn lease(&self, order: &Order, driver: &str, host: Host, now: i64) -> Result<Value> {
         let generation = order.generation + 1;
         let replaces = (order.generation > 0).then(|| token(&order.token_id, order.generation));
+        // Who held the order before: only this driver's own worker can still
+        // be running for it. A worker of an ended chat or tick ended with it.
+        let previous: Option<String> = if replaces.is_some() {
+            self.conn()
+                .query_row(
+                    "SELECT driver_id FROM leases WHERE order_id = ?1 AND generation = ?2",
+                    params![order.id, order.generation],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         let n = self.conn().execute(
             "UPDATE orders SET state = 'leased', generation = ?1, last_worker_call_at = NULL,
                 release_requested_at = NULL, release_reason = NULL
@@ -1056,7 +1200,10 @@ impl Engine {
             .unwrap_or_else(|| "implementer".into());
         let agent = host.agent(&role);
         let mut rule = host.spawn_rule(agent);
-        if let Some(r) = &replaces {
+        if let Some(r) = replaces
+            .as_ref()
+            .filter(|_| previous.as_deref() == Some(driver))
+        {
             rule = format!(
                 "If the worker for {r} is still running, stop it first. Then {}",
                 lowercase_first(&rule)
