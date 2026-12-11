@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod delivery;
 pub mod github;
 pub mod work;
 

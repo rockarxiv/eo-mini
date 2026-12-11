@@ -60,6 +60,17 @@ struct Subject {
     /// Ended items are announced once.
     once: bool,
     line: String,
+    /// What the item needs: `agent`, `person` or `ended`.
+    needs: &'static str,
+}
+
+/// A line `eom poll` announces, for a notification (plan §11).
+#[derive(Debug, Clone, Serialize)]
+pub struct PollLine {
+    pub item: String,
+    /// `agent`, `person` or `ended`.
+    pub needs: &'static str,
+    pub text: String,
 }
 
 impl Engine {
@@ -133,6 +144,7 @@ impl Engine {
                 item_key: key,
                 owner,
                 once: false,
+                needs: "agent",
             });
         }
         drop(stmt);
@@ -159,6 +171,7 @@ impl Engine {
                 item_key: key,
                 owner,
                 once: false,
+                needs: "person",
             });
         }
         drop(stmt);
@@ -190,6 +203,7 @@ impl Engine {
                 item_key: key,
                 owner,
                 once: true,
+                needs: "ended",
             });
         }
         Ok(out)
@@ -214,33 +228,9 @@ impl Engine {
                 if target.map(|t| t.id.as_str()) != Some(listener) {
                     continue;
                 }
-                let seen: Option<(i64, i64)> = self
-                    .conn()
-                    .query_row(
-                        "SELECT first_at, count FROM announcements WHERE subject = ?1",
-                        [&s.key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let due = match seen {
-                    None => true,
-                    Some(_) if s.once => false,
-                    Some((first, count)) => now >= next_due(first, count),
-                };
-                if !due {
+                if !self.announce(&s.key, s.item_id, s.once, Some(listener), now)? {
                     continue;
                 }
-                match seen {
-                    None => self.conn().execute(
-                        "INSERT INTO announcements (subject, item_id, first_at, last_at, count, listener_id)
-                         VALUES (?1, ?2, ?3, ?3, 1, ?4)",
-                        params![s.key, s.item_id, now, listener],
-                    )?,
-                    Some(_) => self.conn().execute(
-                        "UPDATE announcements SET last_at = ?1, count = count + 1, listener_id = ?2 WHERE subject = ?3",
-                        params![now, listener, s.key],
-                    )?,
-                };
                 // One line per item per round: the first is enough to send
                 // the driver to `next`, which sees everything.
                 if items_seen.insert(s.item_key.clone()) {
@@ -248,6 +238,102 @@ impl Engine {
                 }
             }
             Ok(lines)
+        })
+    }
+}
+
+impl Engine {
+    /// Whether an announcement for `subject` is due now, recording it as
+    /// made when it is.
+    fn announce(
+        &self,
+        subject: &str,
+        item_id: i64,
+        once: bool,
+        listener: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        let seen: Option<(i64, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT first_at, count FROM announcements WHERE subject = ?1",
+                [subject],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let due = match seen {
+            None => true,
+            Some(_) if once => false,
+            Some((first, count)) => now >= next_due(first, count),
+        };
+        if !due {
+            return Ok(false);
+        }
+        match seen {
+            None => self.conn().execute(
+                "INSERT INTO announcements (subject, item_id, first_at, last_at, count, listener_id)
+                 VALUES (?1, ?2, ?3, ?3, 1, ?4)",
+                params![subject, item_id, now, listener],
+            )?,
+            Some(_) => self.conn().execute(
+                "UPDATE announcements SET last_at = ?1, count = count + 1, listener_id = ?2 WHERE subject = ?3",
+                params![now, listener, subject],
+            )?,
+        };
+        Ok(true)
+    }
+
+    /// `eom poll`'s lines (plan §11): what needs an agent or the person,
+    /// for a notification while no session listens, again on the same
+    /// schedule as `eom wait`'s lines. Nothing while a session's `eom wait`
+    /// is live, since that session hears the lines instead.
+    pub fn poll_lines(&self) -> Result<(Vec<PollLine>, usize)> {
+        let now = self.now();
+        let folder = self
+            .project
+            .repo
+            .toplevel
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.project.repo.toplevel.display().to_string());
+        self.tx(|| {
+            let live = self.store.live_listeners(now)?;
+            if !live.is_empty() {
+                return Ok((Vec::new(), live.len()));
+            }
+            let mut lines = Vec::new();
+            let mut items_seen = HashSet::new();
+            for s in self.subjects(now)? {
+                if !self.announce(&format!("poll:{}", s.key), s.item_id, s.once, None, now)? {
+                    continue;
+                }
+                if !items_seen.insert(s.item_key.clone()) {
+                    continue;
+                }
+                let key = &s.item_key;
+                let text = match s.needs {
+                    "agent" => format!(
+                        "{key} has work for an agent. Open a session in {folder} and run {SKILL}."
+                    ),
+                    "person" => format!(
+                        "{key} needs you to decide. Run `eom status` in {folder}, or open a session there."
+                    ),
+                    _ => s
+                        .line
+                        .trim_start_matches("EO Mini: ")
+                        .split(". Call")
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                        + ".",
+                };
+                lines.push(PollLine {
+                    item: s.item_key.clone(),
+                    needs: s.needs,
+                    text,
+                });
+            }
+            Ok((lines, 0))
         })
     }
 }
