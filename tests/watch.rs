@@ -382,8 +382,17 @@ fn a_quiet_pr_gives_up_after_give_up_after() {
     let driver = Driver::start(&engine);
     let key = watching(&engine, &driver, &repo, &gh, "Add a greeting");
 
-    // A day and a bit later, with nothing new on the PR.
-    engine.clock.set(Some(eom::ids::now_ms() + 25 * 3_600_000));
+    // A day and a bit later, with nothing new on the PR. The watch job's own
+    // process records its result on the real clock, so the quiet stretch is
+    // moved into the past rather than the test's clock into the future.
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE watches SET since = since - ?1",
+            [25 * 3_600_000_i64],
+        )
+        .unwrap();
     run_now(&engine, &key, "watch");
     assert_at(&engine, &key, "needs-attention");
     let (_, result, payload) = latest(&engine, &key);

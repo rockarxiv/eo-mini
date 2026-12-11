@@ -277,3 +277,66 @@ fn a_reply_with_a_secret_goes_back_to_the_person() {
     wait_for_step(&engine, &key, "watch-pr");
     assert_eq!(posted(&gh).len(), 2);
 }
+
+#[test]
+fn an_approved_plan_moves_on_from_the_persons_older_answer() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = engine
+        .create_item(&eom::engine::NewItem {
+            title: "Add a greeting".into(),
+            body: "Add a greeting, please.".into(),
+            pipeline: Some("delivery".into()),
+            driver_id: Some(driver.id.clone()),
+            ..eom::engine::NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
+    done(&engine, &tok, "Write hello.txt");
+    review(&engine, &driver, &key);
+    wait_for_step(&engine, &key, "mark-ready");
+    let d = decision(&engine, &key);
+    engine
+        .decide(&d, "ready", Some("Leave the code as it is."), "cli")
+        .unwrap();
+    wait_for_step(&engine, &key, "watch-pr");
+
+    gh.add_collaborator("rev");
+    let c = gh.comment(1, "comment", "rev", "Add a test?", json!({}));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    // Nothing newer yet, so the planner still hears the answer.
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("Leave the code as it is."), "{why}");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_change",
+                "summary": "Add a test.",
+                "change": "Add test.txt.",
+                "replies": [{ "comment_id": format!("c{c}"), "body": "Added one." }],
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-change");
+    decide(&engine, &key, "approved");
+
+    // The approval is newer, so the implementer isn't told to leave the code.
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("Add test.txt."), "{why}");
+    assert!(!why.contains("Leave the code"), "{why}");
+}

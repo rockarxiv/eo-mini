@@ -194,13 +194,16 @@ impl Gh {
         self.list(&format!("repos/{}/pulls/{number}/reviews", self.repo))
     }
 
-    /// The check runs on a commit.
+    /// The check runs on a commit: the latest run of each check, so a check
+    /// that failed and then passed on a re-run counts as passing.
     pub fn check_runs(&self, sha: &str) -> Result<Vec<Value>> {
         let v = self.api(&[&format!(
-            "repos/{}/commits/{sha}/check-runs?per_page=100",
+            "repos/{}/commits/{sha}/check-runs?filter=latest&per_page=100",
             self.repo
         )])?;
-        Ok(v["check_runs"].as_array().cloned().unwrap_or_default())
+        Ok(latest_runs(
+            v["check_runs"].as_array().cloned().unwrap_or_default(),
+        ))
     }
 
     /// Marks a draft PR ready for review. GitHub's REST API can't, so this is
@@ -319,4 +322,42 @@ fn parse_pr(v: Value) -> Result<Pr> {
 /// The hidden marker on what EO Mini posts (plan §7).
 pub fn marker(project_id: &str, key: &str, nonce: &str) -> String {
     format!("<!-- eom:{project_id}:{key}:{nonce} -->")
+}
+
+/// Keeps the newest run of each check (by name, and by the app that ran it
+/// when GitHub says), as GitHub's `filter=latest` does.
+fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for r in runs {
+        let key = |v: &Value| (v["name"].clone(), v["app"]["id"].clone());
+        let newer = |a: &Value, b: &Value| {
+            let at = |v: &Value| v["started_at"].as_str().unwrap_or_default().to_string();
+            (at(a), a["id"].as_i64().unwrap_or(0)) > (at(b), b["id"].as_i64().unwrap_or(0))
+        };
+        match out.iter_mut().find(|o| key(o) == key(&r)) {
+            Some(o) if newer(&r, o) => *o = r,
+            Some(_) => {}
+            None => out.push(r),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::latest_runs;
+    use serde_json::json;
+
+    #[test]
+    fn a_rerun_replaces_the_failed_run_of_the_same_check() {
+        let runs = vec![
+            json!({ "id": 1, "name": "test", "conclusion": "failure" }),
+            json!({ "id": 2, "name": "lint", "conclusion": "success" }),
+            json!({ "id": 3, "name": "test", "conclusion": "success" }),
+        ];
+        let latest = latest_runs(runs);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0]["id"], 3);
+        assert_eq!(latest[1]["id"], 2);
+    }
 }
