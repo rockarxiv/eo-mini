@@ -22,7 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
-use crate::shipped::{self, Input, ItemRef, RepoRef};
+use crate::shipped::{self, Input, ItemRef, RepoRef, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
 use crate::validate;
@@ -69,11 +69,19 @@ pub struct Item {
     pub created_at: String,
     pub updated_at: String,
     pub ended_at: Option<String>,
+    /// The item's verify checkout, once it has one.
+    #[serde(skip)]
+    pub verify_path: Option<String>,
+    pub last_verified_commit: Option<String>,
+    pub last_reviewed_commit: Option<String>,
+    #[serde(skip)]
+    pub allow_rule_edits: bool,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
-    created_at, updated_at, ended_at";
+    created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
+    allow_rule_edits";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -96,6 +104,10 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         created_at: ids::format_ms(r.get(16)?),
         updated_at: ids::format_ms(r.get(17)?),
         ended_at: r.get::<_, Option<i64>>(18)?.map(ids::format_ms),
+        verify_path: r.get(19)?,
+        last_verified_commit: r.get(20)?,
+        last_reviewed_commit: r.get(21)?,
+        allow_rule_edits: r.get::<_, i64>(22)? != 0,
     })
 }
 
@@ -224,10 +236,11 @@ pub struct Job {
     pub pid: Option<i64>,
     pub pid_start_time: Option<i64>,
     pub started_at: Option<i64>,
+    pub order_id: Option<i64>,
 }
 
 const JOB_COLUMNS: &str = "id, item_id, kind, spec, state, not_before, safe_to_repeat, attempt,
-    time_limit_secs, pid, pid_start_time, started_at";
+    time_limit_secs, pid, pid_start_time, started_at, order_id";
 
 fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let spec: String = r.get(3)?;
@@ -244,6 +257,7 @@ fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         pid: r.get(9)?,
         pid_start_time: r.get(10)?,
         started_at: r.get(11)?,
+        order_id: r.get(12)?,
     })
 }
 
@@ -858,7 +872,10 @@ impl Engine {
             json!({ "outcome": outcome, "cleanup": cleanup }),
         )?;
         if !cleanup.is_empty() {
-            let input = self.script_input(item, rules, cleanup, reason)?;
+            let mut input = self.script_input(item, rules, cleanup, reason)?;
+            if outcome == "success" {
+                input.expect_tip = item.last_verified_commit.clone();
+            }
             let step = item.step.clone().unwrap_or_default();
             self.queue_job(
                 Some(item.id),
@@ -897,7 +914,54 @@ impl Engine {
             copy: config.verify.copy.clone(),
             remove,
             reason: reason.map(str::to_string),
+            verify_checkout: item.verify_path.clone().map(PathBuf::from),
+            expect_tip: None,
+            verify: None,
         })
+    }
+
+    /// Where an item's verify checkout lives, and the file that records its
+    /// last successful setup.
+    pub fn verify_paths(&self, key: &str) -> (PathBuf, PathBuf) {
+        let dir = self.data_dir.join("verify");
+        (dir.join(key), dir.join(format!("{key}.setup")))
+    }
+
+    /// Queues the commit and verify job for a submitted order (plan §7).
+    /// Runs inside a transaction.
+    pub(crate) fn queue_verify(
+        &self,
+        item: &Item,
+        order_id: i64,
+        step: &Step,
+        message: &str,
+    ) -> Result<String> {
+        let ir = self.item_rules(item)?;
+        let config = ir.rules.config()?;
+        let (checkout, setup_state) = self.verify_paths(&item.key);
+        let mut input = self.script_input(item, &ir.rules, Vec::new(), None)?;
+        input.verify_checkout = Some(checkout.clone());
+        input.verify = Some(VerifyInput {
+            message: message.to_string(),
+            checks: step.verify.clone().unwrap_or_default(),
+            last_verified: item.last_verified_commit.clone(),
+            setup_state,
+            test_cmd: config.test_cmd.clone(),
+            setup: config.verify.setup.clone().or(config.setup_cmd.clone()),
+            keep: config.verify.keep.clone(),
+            setup_inputs: config.verify.setup_inputs.clone(),
+            allow_rule_edits: item.allow_rule_edits,
+        });
+        self.conn().execute(
+            "UPDATE items SET verify_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![checkout.to_string_lossy(), self.now(), item.id],
+        )?;
+        let id = self.queue_job(Some(item.id), "verify", "verify", 1, &step.id, &input, None)?;
+        self.conn().execute(
+            "UPDATE jobs SET order_id = ?1 WHERE id = ?2",
+            params![order_id, id],
+        )?;
+        Ok(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1406,6 +1470,11 @@ impl Engine {
                 "job_finished",
                 json!({ "job": job.id, "kind": job.kind, "result": result, "comment": comment, "entry": entry }),
             )?;
+            if job.kind == "verify"
+                && let Some(item_id) = job.item_id
+            {
+                self.finish_verify(job, item_id, &step, &result, comment.as_deref(), &entry)?;
+            }
             if job.kind == "script"
                 && let Some(item_id) = job.item_id
             {
@@ -1422,6 +1491,89 @@ impl Engine {
             }
             Ok(true)
         })
+    }
+
+    /// Routes the order a commit and verify job was for: by the worker's
+    /// own result once the checks pass, by `verify_failed` or `failed`
+    /// otherwise (plan §7). Runs inside a transaction.
+    fn finish_verify(
+        &self,
+        job: &Job,
+        item_id: i64,
+        step: &str,
+        result: &str,
+        comment: Option<&str>,
+        entry: &Value,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        if item.state != "open" || item.step.as_deref() != Some(step) {
+            return Ok(());
+        }
+        let order: Option<(String, i64, Option<String>, Option<String>)> = match job.order_id {
+            Some(id) => self
+                .conn()
+                .query_row(
+                    "SELECT token_id, generation, answer, result FROM orders WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?,
+            None => None,
+        };
+        let (tok, answer, worker_result) = match &order {
+            Some((t, g, a, r)) => (
+                crate::orders::token(t, *g),
+                a.as_deref()
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    .unwrap_or(Value::Null),
+                r.clone().unwrap_or_default(),
+            ),
+            None => (String::new(), Value::Null, String::new()),
+        };
+        match result {
+            "verified" => {
+                let commit = entry["commit"].as_str().map(str::to_string);
+                self.conn().execute(
+                    "UPDATE items SET last_verified_commit = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![commit, self.now(), item_id],
+                )?;
+                self.event(
+                    Some(item_id),
+                    "verified",
+                    json!({ "commit": commit, "order": tok, "job": job.id }),
+                )?;
+                let mut payload = if answer.is_object() {
+                    answer.clone()
+                } else {
+                    json!({})
+                };
+                payload["order"] = json!(tok);
+                payload["verification"] = entry.clone();
+                payload["verification"]["summary"] = json!(comment);
+                self.route(item_id, step, &worker_result, "handoff", payload)
+            }
+            "verify_failed" => {
+                self.event(
+                    Some(item_id),
+                    "verify_failed",
+                    json!({ "commit": entry["commit"], "failed": entry["failed"], "order": tok, "job": job.id }),
+                )?;
+                self.route(
+                    item_id,
+                    step,
+                    pipeline::VERIFY_FAILED,
+                    "verify_failed",
+                    json!({ "order": tok, "job": job.id, "comment": comment, "verification": entry }),
+                )
+            }
+            _ => self.route(
+                item_id,
+                step,
+                pipeline::FAILED,
+                "handoff",
+                json!({ "order": tok, "job": job.id, "comment": comment, "entry": entry }),
+            ),
+        }
     }
 
     /// A running job's process is gone without a result. Starts it again once
@@ -1470,6 +1622,17 @@ impl Engine {
             .filter(|j| {
                 j.kind != crate::orders::RELEASE_JOB && j.not_before.is_none_or(|t| t <= now)
             })
+            .collect();
+        // Cleanup waits for the item's other jobs, so it never removes a
+        // worktree a commit job is still using.
+        let busy: Vec<i64> = self
+            .jobs_in("running")?
+            .into_iter()
+            .filter_map(|j| j.item_id)
+            .collect();
+        let due: Vec<Job> = due
+            .into_iter()
+            .filter(|j| !(j.kind == "cleanup" && j.item_id.is_some_and(|i| busy.contains(&i))))
             .collect();
         if due.is_empty() {
             return Ok(Vec::new());
@@ -1541,12 +1704,16 @@ impl Engine {
 fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     for s in &pipeline.steps {
         match s.kind() {
-            Some(Kind::Agent) if s.verify.as_ref().is_some_and(|v| !v.is_empty()) => bail!(
-                "pipeline `{name}` verifies the work at `{}`, and EO Mini makes commits and verifies them from slice 4. Use the `try` pipeline for now",
+            Some(Kind::Agent) if s.verify.iter().flatten().any(|c| c == "secret-scan") => bail!(
+                "pipeline `{name}` runs the `secret-scan` check at `{}`, which EO Mini runs from phase 2. Take it out of the step's verify list for now",
                 s.id
             ),
             Some(Kind::Watch) => bail!(
                 "pipeline `{name}` has a watch step (`{}`), which EO Mini runs from phase 2",
+                s.id
+            ),
+            Some(Kind::Script) if s.verify.as_ref().is_some_and(|v| !v.is_empty()) => bail!(
+                "pipeline `{name}` verifies a script step's work at `{}`, which EO Mini does from phase 2",
                 s.id
             ),
             Some(Kind::Script) => {

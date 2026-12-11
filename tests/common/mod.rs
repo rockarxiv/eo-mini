@@ -158,6 +158,38 @@ impl Repo {
         Repo { _tmp: tmp, dir }
     }
 
+    /// A repository whose first commit holds `files`, set up with `eom
+    /// init` and then `project.yaml` changed by `edit` before `eom/` is
+    /// committed.
+    pub fn with(
+        files: &[(&str, &str)],
+        edit: impl FnOnce(&mut eom::project::ProjectConfig),
+    ) -> Repo {
+        shared();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "app\n").unwrap();
+        for (path, body) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "first"]);
+        let out = eom(&dir, &["init", "--yes", "--key-prefix", "APP"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let yaml = dir.join("eom/project.yaml");
+        let mut config =
+            eom::project::ProjectConfig::parse(&std::fs::read_to_string(&yaml).unwrap()).unwrap();
+        edit(&mut config);
+        std::fs::write(&yaml, eom::init::render_project_yaml(&config)).unwrap();
+        git(&dir, &["add", "eom"]);
+        git(&dir, &["commit", "-q", "-m", "eom"]);
+        Repo { _tmp: tmp, dir }
+    }
+
     pub fn engine(&self) -> Engine {
         let Found::Project(p) = Project::find(&self.dir) else {
             panic!("not a project");

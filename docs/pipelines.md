@@ -26,7 +26,7 @@ steps:
 
 Any step that can move back may also route `cycles_exhausted`. A route's target is a step id or `$return`, which sends the item back to the step that sent it here.
 
-`verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`.
+`verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
 
 Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`.
 

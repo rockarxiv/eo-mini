@@ -85,6 +85,8 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 **Proves it.** A Node project whose `node_modules` isn't committed passes; a second item's fresh verify checkout runs setup. A `verify_failed` loop ends at `attempts_exhausted`. A stray commit on the branch tip is archived at `done`. A worker that rewrites the worktree's `.git` file is caught (§17).
 
+**Built.** The commit and verify job is the shipped script `eom:verify@1`, which no pipeline names: `submit` queues it for an agent step with `verify:`. The `try` pipeline is gone; `minimal.yaml` runs. `secret-scan` and verify on script steps come in phase 2. A worker that rewrites the `.git` file sends the item to the person (`failed`), since its work can't be trusted to be in this repository. Commits use the person's git identity, with hooks and signing off. The verify checkout's setup isn't kept offline; that comes with the sandbox. The proofs are in `tests/verify.rs`.
+
 ### Slice 5. The Claude Code plugin
 
 **Try it.** Install the plugin, run `/eom:eom-drive` and say "create an item for …". Claude drives the item to `done` on its own, spawning the shipped implementer and reviewer, with no permission prompts once you've accepted the rules `eom init` showed you.

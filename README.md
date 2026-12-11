@@ -11,7 +11,7 @@ EO Mini never starts an agent on its own; the one exception is a sealed review r
 
 ## Status
 
-Slices 1 to 3 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, and the driver loop, all through `eom mcp`. The agent session calls `next`, spawns the subagent it is told to, and the subagent reads its brief and submits an answer that EO Mini checks and routes. Commits and verification arrive in slice 4, so for now items run on a temporary `try` pipeline: EO Mini makes the item's worktree, a reviewer subagent reads the branch and submits, and the item ends at `done` or waits for you at `needs-attention`.
+Slices 1 to 4 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, the driver loop, and commits with verification, all through `eom mcp`. Items run on `minimal.yaml`: EO Mini makes the item's worktree, an implementer subagent edits it and submits, EO Mini commits the work and runs your tests on that commit in a separate verify checkout, and a reviewer subagent reads the verified change. The item ends at `done`, with the branch at the verified commit, or waits for you at `needs-attention`.
 
 ### Try it
 
@@ -26,7 +26,7 @@ eom validate                # checks eom/: pipelines, actions, project.yaml
 eom doctor                  # checks the setup
 ```
 
-A project set up before slice 3 has slice 2's `try.yaml`: delete `eom/pipelines/try.yaml`, run `eom init` again to get the new one, and commit it.
+`eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
 Add `eom mcp` to Claude Code as a plain MCP server, from the repository:
 
@@ -36,11 +36,12 @@ claude mcp add eom -- "$(command -v eom)" mcp
 
 Then, in Claude Code:
 
-1. Ask Claude to create an item on the `try` pipeline, then to "call `next` and do what it says". A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and `next` has Claude spawn a reviewer subagent with the prompt EO Mini gave.
-2. The reviewer calls `brief`, reads the branch and calls `submit`. With `approved` the item reaches `done`: its worktree goes and its branch stays.
-3. With `changes_requested` (or a question the reviewer `ask`s you), the item waits at `needs-attention`. Claude asks you; you can also answer from a terminal with `eom decide <decision id> retry|keep|abandon`, as `eom status` shows.
-4. Interrupt the reviewer, or end the Claude Code session mid-review, then call `next` again (from a new session too): EO Mini says the worker is running or picks the item up, and offers the review again. `eom release <order token>` gives an order back from a terminal.
-5. Abandon an item, and bring its work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md). `eom gc` prunes archives older than 30 days.
+1. Ask Claude to create an item for a small change, then to "call `next` and do what it says". A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and `next` has Claude spawn an implementer subagent with the prompt EO Mini gave.
+2. The implementer calls `brief`, edits the worktree and calls `submit` with a commit message. EO Mini commits the change (never your `verify.copy` files or anything `.gitignore` excludes), then runs your test command on that commit in the item's verify checkout. Claude waits on that job with `eom job wait`.
+3. Break a test on purpose (or ask for a change that does): the item comes back to the implementer with the failing output, and after three tries it waits for you at `needs-attention`.
+4. When the checks pass, a reviewer subagent reads the change. With `approved` the item reaches `done`: its worktree goes and its branch stays at the verified commit. With `changes_requested` it goes back to the implementer.
+5. Answer a `needs-attention` question in the session, or from a terminal with `eom decide <decision id> retry|rework|abandon`, as `eom status` shows. Interrupt a worker, or end the session mid-item, then call `next` again (from a new session too): EO Mini says the worker is running or picks the item up. `eom release <order token>` gives an order back from a terminal.
+6. Abandon an item, and bring its work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md). `eom gc` prunes archives older than 30 days.
 
 Break `eom/pipelines/minimal.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 

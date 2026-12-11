@@ -15,6 +15,8 @@ pub enum Use {
     Watch,
     /// Runs from a `done` step's `cleanup:` list.
     Cleanup,
+    /// Runs on `submit` for an agent step with `verify:`; never named in a pipeline.
+    Verify,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +63,18 @@ pub static SHIPPED: &[Manifest] = &[
         time_limit_secs: 300,
         needs: &["git"],
         runnable_from: "slice 2",
+    },
+    Manifest {
+        name: "verify",
+        version: 1,
+        used_as: Use::Verify,
+        summary: "Commits the worktree with the worker's message, then runs the step's checks on that commit in the verify checkout.",
+        results: &["verified", "verify_failed"],
+        outside_text_results: &[],
+        safe_to_repeat: true,
+        time_limit_secs: 3600,
+        needs: &["git", "sh"],
+        runnable_from: "slice 4",
     },
     Manifest {
         name: "sync",
@@ -231,7 +245,9 @@ mod tests {
             for r in m.outside_text_results {
                 assert!(m.results.contains(r));
             }
-            for r in m.results {
+            // The commit job is EO Mini's own: it answers `verify_failed`
+            // for the step it verifies.
+            for r in m.results.iter().filter(|_| m.used_as != Use::Verify) {
                 assert!(!crate::pipeline::SYSTEM_RESULTS.contains(r), "{r}");
             }
         }

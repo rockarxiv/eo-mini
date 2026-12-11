@@ -473,7 +473,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
     }
     notes.push(hook_note);
     if config.test_cmd.is_none() {
-        notes.push("No test command is set, so the `tests` check will fail. Set `test_cmd` in eom/project.yaml.".to_string());
+        notes.push("No test command is set, so the `tests` check runs nothing and passes. Set `test_cmd` in eom/project.yaml so it checks the work.".to_string());
     }
     notes.extend(tool_exclude_hints(detected.tool));
 

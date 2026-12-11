@@ -26,11 +26,23 @@ Archives older than 30 days go when you run `eom gc` (`eom gc --dry-run` lists t
 
 ## A job stopped without a result
 
-EO Mini runs scripts (making a worktree, cleaning one up) as jobs: detached processes that write a result file and then move the item on themselves. If a job's process dies without a result, EO Mini notices on its next check: `eom mcp` checks every few seconds, and so does every tool call and `eom decide`. A job that's safe to repeat starts once more; otherwise, or if it dies again, the item takes its step's `failed` route. `eom log <KEY>` shows each start and how it ended, and the job's output is in `<data folder>/projects/<project>/jobs/<job id>.log`.
+EO Mini runs scripts (making a worktree, committing and verifying a worker's change, cleaning up) as jobs: detached processes that write a result file and then move the item on themselves. If a job's process dies without a result, EO Mini notices on its next check: `eom mcp` checks every few seconds, and so does every tool call and `eom decide`. A job that's safe to repeat starts once more; otherwise, or if it dies again, the item takes its step's `failed` route. `eom log <KEY>` shows each start and how it ended, and the job's output is in `<data folder>/projects/<project>/jobs/<job id>.log`.
 
 ## The worktree's setup command failed
 
 The item goes to `needs-attention` and the worktree stays. `eom log <KEY>` shows the end of the command's output. Fix the command (`setup_cmd` in `eom/project.yaml`, committed on the base branch for new items) or what it needs, then answer the decision with `retry`: the worktree is reused as it is and the setup runs again.
+
+## The checks failed on the worker's commit
+
+When a worker submits, EO Mini commits the worktree with the worker's message, then runs the step's checks on that commit (`verify:` in the pipeline). If one fails, the item goes back to the implementer with the failing output, and the commit stays in the worktree for it to build on. After the step's `max_attempts` it waits for you at `needs-attention`. `eom log <KEY>` shows each check and the end of the test output; the full output is in `<data folder>/projects/<project>/verify/<KEY>.tests.log`.
+
+The tests run in the item's verify checkout, `<data folder>/projects/<project>/verify/<KEY>`: a separate checkout of the commit, cleaned before each run except for the folders `verify.keep` lists (such as `node_modules`). Its setup (`verify.setup`, or `setup_cmd`) runs when the checkout is new and again whenever a file in `verify.setup_inputs` changes. To run the tests yourself the way EO Mini does, `cd` there and run your test command. In phase 1 it runs in your own environment, without a sandbox.
+
+If the setup fails there and the item didn't change a setup input, the item goes to `needs-attention` instead, because the fix is yours: correct the command in `eom/project.yaml` (committed on the base branch; items keep the settings they started with) or what it needs, then answer `retry`. Deleting the verify checkout folder makes the next run start fresh.
+
+## The item's branch moved back at `done`
+
+At a `done` step, the branch has to end at the last reviewed and verified commit. If a commit sits on top of it (someone committed in the worktree after the review), cleanup archives the worktree first, so that commit is the archive's parent, then moves the branch back. `eom log <KEY>` shows `moved_back` with both commits. Restore the commit from the archive as above if you want it.
 
 ## An item ended but its worktree is still there
 
