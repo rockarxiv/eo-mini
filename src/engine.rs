@@ -1045,11 +1045,12 @@ impl Engine {
                     &step.results.clone().unwrap_or_default(),
                     &item,
                     has_findings,
+                    self.blocked_replies(item_id)? > 0,
                 );
                 let worker_question = (result == pipeline::NEEDS_INPUT)
                     .then(|| payload["question"].as_str().map(str::to_string))
                     .flatten();
-                let question = step.question.clone().unwrap_or_else(|| {
+                let mut question = step.question.clone().unwrap_or_else(|| {
                     let why = stop_reason(&payload)
                         .map(|r| format!(" {r}"))
                         .unwrap_or_default();
@@ -1060,6 +1061,10 @@ impl Engine {
                         results.join(", ")
                     )
                 });
+                if let Some(plan) = plan_text(&payload) {
+                    question.push_str("\n\n");
+                    question.push_str(&plan);
+                }
                 let id = ids::random_id("d_", 8);
                 self.conn().execute(
                     "INSERT INTO decisions (id, item_id, step, order_id, question, worker_question, results, state, created_at)
@@ -1269,6 +1274,7 @@ impl Engine {
             pr_branch: item.pr_branch.clone(),
             watch_state: Value::Null,
             last_decision_at: self.last_decision_at(item.id)?,
+            replies: self.pending_replies(item.id)?,
         })
     }
 
@@ -1348,6 +1354,180 @@ impl Engine {
     }
 
     /// When the person last decided anything on the item (ms).
+    /// Replies blocked by a scan, waiting on the person.
+    fn blocked_replies(&self, item_id: i64) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM replies WHERE item_id = ?1 AND state = 'blocked'",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Approved and blocked replies, oldest first, for `eom:reply-pr`.
+    fn pending_replies(&self, item_id: i64) -> Result<Vec<crate::shipped::ReplyInput>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, comment_id, body, author, comment_url FROM replies
+             WHERE item_id = ?1 AND state IN ('approved', 'blocked') ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([item_id], |r| {
+                Ok(crate::shipped::ReplyInput {
+                    id: r.get(0)?,
+                    comment_id: r.get(1)?,
+                    body: r.get(2)?,
+                    author: r.get(3)?,
+                    url: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The comments of the item's latest `pr_comments` entry.
+    fn latest_comments(&self, item_id: i64) -> Result<Vec<Value>> {
+        let payload: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM entries WHERE item_id = ?1 AND kind = 'pr_comments'
+                 ORDER BY id DESC LIMIT 1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .and_then(|p| p["entry"]["comments"].as_array().cloned())
+            .unwrap_or_default())
+    }
+
+    fn add_reply(
+        &self,
+        item_id: i64,
+        comment_id: &str,
+        body: &str,
+        comments: &[Value],
+        decision: &str,
+    ) -> Result<()> {
+        let c = comments
+            .iter()
+            .find(|c| c["id"].as_str() == Some(comment_id));
+        self.conn().execute(
+            "INSERT INTO replies (item_id, comment_id, author, comment_url, body, state, decision_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'approved', ?6, ?7)",
+            params![
+                item_id,
+                comment_id,
+                c.and_then(|c| c["author"].as_str()),
+                c.and_then(|c| c["url"].as_str()),
+                body,
+                decision,
+                self.now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What a person decision at a reply step does to the item's replies
+    /// (plan §5): approving a planner's plan approves its replies, `edited`
+    /// puts the person's own text in their place (or in place of the blocked
+    /// ones), `rejected` drops what was blocked. Answers the plan's change
+    /// when the person approved one, for the implementer's entry.
+    fn settle_replies(
+        &self,
+        item_id: i64,
+        step: &str,
+        result: &str,
+        answer: Option<&str>,
+        decision: &str,
+    ) -> Result<Option<Value>> {
+        let latest: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM entries WHERE item_id = ?1 AND step = ?2 ORDER BY id DESC LIMIT 1",
+                params![item_id, step],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let latest = latest
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .unwrap_or(Value::Null);
+        let is_plan = matches!(
+            latest["result"].as_str(),
+            Some("planned_change" | "planned_reply")
+        );
+        let blocked: Vec<(i64, String)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, comment_id FROM replies WHERE item_id = ?1 AND state = 'blocked' ORDER BY id",
+            )?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !is_plan && blocked.is_empty() {
+            return Ok(None);
+        }
+        let comments = self.latest_comments(item_id)?;
+        let planned: Vec<(String, String)> = latest["replies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some((
+                    r["comment_id"].as_str()?.to_string(),
+                    r["body"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        // The blocked text is gone, and with it what the scan found in it.
+        let drop_blocked = || -> Result<()> {
+            if blocked.is_empty() {
+                return Ok(());
+            }
+            self.conn().execute(
+                "UPDATE replies SET state = 'dropped' WHERE item_id = ?1 AND state = 'blocked'",
+                [item_id],
+            )?;
+            self.conn().execute(
+                "UPDATE findings SET state = 'resolved', updated_at = ?1 WHERE item_id = ?2 AND state = 'open'",
+                params![self.now(), item_id],
+            )?;
+            Ok(())
+        };
+        match result {
+            "approved" if is_plan => {
+                for (comment_id, body) in &planned {
+                    self.add_reply(item_id, comment_id, body, &comments, decision)?;
+                }
+                if latest["result"].as_str() == Some("planned_change") {
+                    return Ok(Some(json!({
+                        "change": latest["change"],
+                        "summary": latest["summary"],
+                        "replies": planned.len(),
+                        "comments": comments,
+                    })));
+                }
+            }
+            "edited" => {
+                let to = blocked
+                    .first()
+                    .map(|(_, c)| c.clone())
+                    .or_else(|| planned.first().map(|(c, _)| c.clone()))
+                    .or_else(|| {
+                        comments
+                            .first()
+                            .and_then(|c| c["id"].as_str().map(str::to_string))
+                    });
+                drop_blocked()?;
+                if let Some(to) = to {
+                    let text = answer.unwrap_or_default().trim();
+                    self.add_reply(item_id, &to, text, &comments, decision)?;
+                }
+            }
+            "rejected" => drop_blocked()?,
+            _ => {}
+        }
+        Ok(None)
+    }
+
     fn last_decision_at(&self, item_id: i64) -> Result<Option<i64>> {
         Ok(self.conn().query_row(
             "SELECT MAX(decided_at) FROM decisions WHERE item_id = ?1 AND state = 'decided'",
@@ -1685,6 +1865,9 @@ impl Engine {
                 results.join(", ")
             );
         }
+        if result == "edited" && answer.is_none_or(|a| a.trim().is_empty()) {
+            bail!("`edited` posts your own reply, so give its text as the answer");
+        }
         self.tx(|| {
             let changed = self.conn().execute(
                 "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4,
@@ -1702,7 +1885,10 @@ impl Engine {
             )?;
             let item = self.item_by_id(item_id)?;
             if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
-                let kind = if worker_question.is_some() {
+                let plan = self.settle_replies(item_id, &step, result, answer, id)?;
+                let kind = if plan.is_some() {
+                    "approved_plan"
+                } else if worker_question.is_some() {
                     "answer"
                 } else if result == "rework" {
                     "rework"
@@ -1723,18 +1909,16 @@ impl Engine {
                     .optional()?
                     .and_then(|p| serde_json::from_str::<Value>(&p).ok())
                     .and_then(|p| stop_reason(&p));
-                self.route(
-                    item_id,
-                    &step,
-                    result,
-                    kind,
-                    json!({
-                        "decision": id,
-                        "answer": answer,
-                        "question": worker_question,
-                        "stopped": stopped,
-                    }),
-                )?;
+                let mut payload = json!({
+                    "decision": id,
+                    "answer": answer,
+                    "question": worker_question,
+                    "stopped": stopped,
+                });
+                if let Some(plan) = plan {
+                    payload["plan"] = plan;
+                }
+                self.route(item_id, &step, result, kind, payload)?;
             }
             Ok(())
         })?;
@@ -2318,8 +2502,12 @@ impl Engine {
             let item = self.item_by_id(item_id)?;
             if let Some(s) = ir.pipeline.step(step) {
                 let has_findings = self.open_findings(item_id)? > 0;
-                let results =
-                    applicable_results(&s.results.clone().unwrap_or_default(), &item, has_findings);
+                let results = applicable_results(
+                    &s.results.clone().unwrap_or_default(),
+                    &item,
+                    has_findings,
+                    self.blocked_replies(item_id)? > 0,
+                );
                 let old: Vec<String> = serde_json::from_str(&old).unwrap_or_default();
                 if results != old {
                     let question = question.replace(&old.join(", "), &results.join(", "));
@@ -2420,6 +2608,28 @@ impl Engine {
                 }
             }
         }
+        if script == "reply-pr" {
+            for p in entry["posted"].as_array().into_iter().flatten() {
+                self.conn().execute(
+                    "UPDATE replies SET state = 'posted', posted_at = ?1, url = ?2
+                     WHERE id = ?3 AND item_id = ?4 AND state IN ('approved', 'blocked')",
+                    params![now, p["url"].as_str(), p["id"].as_i64(), item.id],
+                )?;
+            }
+            if result == "replied" {
+                self.event(
+                    Some(item.id),
+                    "replied",
+                    json!({ "pr": entry["pr_number"], "replies": entry["posted"] }),
+                )?;
+            }
+            for id in entry["blocked"].as_array().into_iter().flatten() {
+                self.conn().execute(
+                    "UPDATE replies SET state = 'blocked' WHERE id = ?1 AND item_id = ?2 AND state = 'approved'",
+                    params![id.as_i64(), item.id],
+                )?;
+            }
+        }
         let findings: Vec<crate::scan::Finding> = entry
             .get("secret_findings")
             .and_then(|f| serde_json::from_value(f.clone()).ok())
@@ -2454,6 +2664,7 @@ impl Engine {
         }
         let kind = match result {
             "conflict" => "conflict",
+            "blocked" if script == "reply-pr" => "handoff",
             "blocked" => "publish_blocked",
             _ => "handoff",
         };
@@ -2741,6 +2952,29 @@ fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     Ok(())
 }
 
+/// A planner's plan, for the person's question (plan §8).
+fn plan_text(payload: &Value) -> Option<String> {
+    let result = payload["result"].as_str()?;
+    if !matches!(result, "planned_change" | "planned_reply") {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "The planner's plan: {}",
+        payload["summary"].as_str().unwrap_or_default().trim()
+    )];
+    if let Some(c) = payload["change"].as_str() {
+        lines.push(format!("Change: {}", c.trim()));
+    }
+    for r in payload["replies"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "Reply to {}: {}",
+            r["comment_id"].as_str().unwrap_or("?"),
+            r["body"].as_str().unwrap_or_default().trim()
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 /// Every item key with an archive, and each archive's committer time (seconds).
 /// Why an item came to a person step, as one or two sentences, from the
 /// payload of the entry that brought it there: the loop limit it reached and
@@ -2802,12 +3036,13 @@ pub(crate) fn is_backward(p: &Pipeline, from: &str, to: &str) -> bool {
 
 /// The results of a person step that can apply to this item now (plan §5):
 /// `rework` only once a worktree exists, `allow_finding` only after a scan
-/// finding, `reopen` only for a closed PR, `new_pr` only where there was a
+/// finding, `approved` not while a reply is blocked, `reopen` only for a closed PR, `new_pr` only where there was a
 /// PR, `finish` only for a merged one.
 pub(crate) fn applicable_results(
     results: &[String],
     item: &Item,
     has_findings: bool,
+    blocked_replies: bool,
 ) -> Vec<String> {
     let has_worktree = item
         .worktree
@@ -2818,6 +3053,8 @@ pub(crate) fn applicable_results(
         .filter(|r| match r.as_str() {
             "rework" => has_worktree,
             "allow_finding" => has_findings,
+            // After a blocked reply, the person edits, drops or allows it.
+            "approved" => !blocked_replies,
             "reopen" => item.pr_state.as_deref() == Some("closed"),
             "new_pr" => item.pr_number.is_some(),
             "finish" => item.pr_state.as_deref() == Some("merged"),

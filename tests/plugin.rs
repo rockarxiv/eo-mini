@@ -115,7 +115,7 @@ fn the_agents_name_only_real_tools_and_set_a_model() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    for role in ["implementer", "reviewer"] {
+    for role in ["implementer", "reviewer", "planner"] {
         let agent = eom::claude::agent(role).unwrap();
         let name = agent.strip_prefix("eom:").unwrap();
         let (fm, body) = front_matter(&plugin_dir().join(format!("agents/{name}.md")));
@@ -137,6 +137,9 @@ fn the_agents_name_only_real_tools_and_set_a_model() {
         }
         let edits = listed.contains(&"Edit");
         assert_eq!(edits, role == "implementer", "only the implementer edits");
+        if role == "planner" {
+            assert!(!listed.contains(&"Bash"), "the planner has no shell");
+        }
         assert!(body.contains("Call `brief` first"), "{name}");
         assert!(body.contains("Submit once"), "{name}");
     }

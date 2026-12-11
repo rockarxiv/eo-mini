@@ -5,7 +5,7 @@ use std::process::{Child, Command};
 
 use serde_json::{Value, json};
 
-use super::{eventually, step};
+use super::{decision, eventually, job_states, step};
 use eom::engine::{Engine, NewItem};
 use eom::orders::{Host, NextOpts};
 use eom::proc;
@@ -109,4 +109,130 @@ pub fn last_entry(engine: &Engine, key: &str) -> (String, Value) {
             },
         )
         .unwrap()
+}
+
+pub fn decide(engine: &Engine, key: &str, result: &str) {
+    let d = decision(engine, key);
+    engine.decide(&d, result, None, "cli").unwrap();
+}
+
+/// What the pending decision for `key` offers.
+pub fn offered(engine: &Engine, key: &str) -> Vec<String> {
+    let s: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT results FROM decisions WHERE id = ?1",
+            [decision(engine, key)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&s).unwrap()
+}
+
+/// Runs the item's next `kind` job (watch or check) now rather than when
+/// it's due, and waits for it to finish. A job already running when this is
+/// called finishes first; if it moved the item on, there's nothing to run.
+pub fn run_now(engine: &Engine, key: &str, kind: &str) {
+    let first = |states: &str| -> Option<String> {
+        engine
+            .store
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT id FROM jobs WHERE item_id = (SELECT id FROM items WHERE key = ?1)
+                        AND kind = ?2 AND state IN ({states}) ORDER BY created_at DESC LIMIT 1"
+                ),
+                [key, kind],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    let state = |id: &str| -> String {
+        engine
+            .store
+            .conn()
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut forced: Option<String> = None;
+    loop {
+        let _ = engine.tick();
+        match &forced {
+            None if first("'running'").is_some() => {}
+            None => match first("'queued'") {
+                Some(id) => {
+                    engine
+                        .store
+                        .conn()
+                        .execute(
+                            "UPDATE jobs SET not_before = 0 WHERE id = ?1",
+                            [id.as_str()],
+                        )
+                        .unwrap();
+                    forced = Some(id);
+                }
+                None => break,
+            },
+            Some(id) if !matches!(state(id).as_str(), "queued" | "running") => break,
+            Some(_) => {}
+        }
+        if std::time::Instant::now() > deadline {
+            let ev = events(engine, key);
+            panic!(
+                "no {kind} job for {key} finished; jobs {:?}; events {:#?}",
+                job_states(engine, key),
+                &ev[ev.len().saturating_sub(4)..]
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = engine.tick();
+}
+
+/// Checks the item is on `want`, showing its latest entry and events if not.
+pub fn assert_at(engine: &Engine, key: &str, want: &str) {
+    let at = step(engine, key);
+    if at.as_deref() != Some(want) {
+        let ev = events(engine, key);
+        panic!(
+            "{key} is at {at:?}, not {want}; latest entry {:?}; events {:#?}",
+            latest(engine, key),
+            &ev[ev.len().saturating_sub(8)..]
+        );
+    }
+}
+
+pub fn latest(engine: &Engine, key: &str) -> (String, String, Value) {
+    engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT kind, result, payload FROM entries WHERE item_id = (SELECT id FROM items WHERE key = ?1)
+             ORDER BY id DESC LIMIT 1",
+            [key],
+            |r| {
+                let p: String = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&p).unwrap()))
+            },
+        )
+        .unwrap()
+}
+
+pub fn events(engine: &Engine, key: &str) -> Vec<(String, Value)> {
+    let mut stmt = engine
+        .store
+        .conn()
+        .prepare(
+            "SELECT kind, data FROM events WHERE item_id = (SELECT id FROM items WHERE key = ?1) ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([key], |r| {
+        let d: String = r.get(1)?;
+        Ok((r.get::<_, String>(0)?, serde_json::from_str(&d).unwrap()))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
 }

@@ -1,4 +1,4 @@
-# The phase 2 pipeline: pull requests on GitHub. Not runnable until phase 2; shipped so `eom validate` and CI keep it correct.
+# The phase 2 pipeline: pull requests on GitHub (plan §5).
 name: Delivery
 max_cycles: 6
 steps:

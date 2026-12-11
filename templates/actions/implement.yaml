@@ -3,7 +3,7 @@
 name: implement
 description: Make the change the item asks for, in the item's worktree.
 results: [done, no_change]
-handles: [first_run, handoff, answer, rework, retry, verify_failed, changes_requested, conflict, checks_failed, pr_comments]
+handles: [first_run, handoff, answer, rework, retry, verify_failed, changes_requested, conflict, checks_failed, pr_comments, approved_plan]
 brief: |
   You are implementing {{item.key}}: {{item.title}}
 

@@ -1,0 +1,323 @@
+//! Slice 2.5: comments and replies. The proof from docs/slices.md: a
+//! reviewer's comment turns into a plan the person approves, a change and a
+//! posted reply. With the shipped `delivery.yaml` against the fake GitHub:
+//! the read-only planner gets the comments fenced as outside text, the person
+//! sees its plan before anything changes, the replies go out after the push
+//! (inline ones in their thread), and a reply that holds a secret comes back
+//! to the person to edit, drop or allow instead of being posted.
+
+mod common;
+
+use serde_json::{Value, json};
+
+use common::github::Github;
+use common::work::*;
+use common::*;
+use eom::engine::{Engine, NewItem};
+
+fn project() -> (Repo, Github) {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.github_repo = Some(common::github::SLUG.into());
+    });
+    let gh = Github::attach(&repo);
+    (repo, gh)
+}
+
+fn fake_token() -> String {
+    format!("ghp_{}{}", "Zx81QmTr5Lk2Wv9Pn4Hs7", "Gd3Jb6Yc0Fa1Ue8Ri2Ko")
+}
+
+fn review(engine: &Engine, driver: &Driver, key: &str) {
+    wait_for_step(engine, key, "review");
+    let tok = lease(engine, driver, key, "review");
+    engine
+        .submit(&tok, &json!({ "result": "approved", "summary": "Fine." }))
+        .unwrap();
+}
+
+/// A new delivery item, through its draft PR and `mark-ready`, watching.
+fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> String {
+    let key = engine
+        .create_item(&NewItem {
+            title: "Add a greeting".into(),
+            body: "Add a greeting, please.".into(),
+            pipeline: Some("delivery".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(engine, &key, "implement");
+    let tok = lease(engine, driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
+    done(engine, &tok, "Write hello.txt");
+    review(engine, driver, &key);
+    wait_for_step(engine, &key, "mark-ready");
+    decide(engine, &key, "ready");
+    // ready-pr, then reply-pr with nothing pending, then the watch.
+    wait_for_step(engine, &key, "watch-pr");
+    assert_eq!(gh.pr(1)["draft"], false);
+    run_now(engine, &key, "watch");
+    assert_at(engine, &key, "watch-pr");
+    key
+}
+
+/// EO Mini's own comments on PR 1.
+fn posted(gh: &Github) -> Vec<Value> {
+    gh.load()["comments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c["user"] == "me")
+        .collect()
+}
+
+#[test]
+fn a_comment_becomes_an_approved_plan_a_change_and_posted_replies() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh);
+
+    gh.add_collaborator("rev");
+    let inline = gh.comment(
+        1,
+        "inline",
+        "rev",
+        "Say hello to the world here.",
+        json!({ "path": "hello.txt", "line": 1 }),
+    );
+    let general = gh.comment(1, "comment", "rev", "Why a text file?", json!({}));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+
+    // The planner: its brief puts the comments, with their ids, in the
+    // untrusted block, and "why you're here" doesn't repeat them.
+    let v = driver.next(&engine, &key);
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+    assert_eq!(v["role"], "planner", "{v}");
+    assert!(v["prompt"].as_str().unwrap().contains("Don't edit"), "{v}");
+    let tok = v["order"].as_str().unwrap().to_string();
+    let brief = engine.brief(&tok).unwrap();
+    let instructions = brief["instructions"].as_str().unwrap();
+    let why = brief["why_here"].as_str().unwrap();
+    assert!(instructions.contains("```untrusted"), "{instructions}");
+    assert!(
+        instructions.contains(&format!("[comment i{inline}]")),
+        "{instructions}"
+    );
+    assert!(!why.contains("```untrusted"), "{why}");
+    assert!(!why.contains("Say hello to the world"), "{why}");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_change",
+                "summary": "Greet the world, and answer both comments.",
+                "change": "Change hello.txt to say hello, world.",
+                "replies": [
+                    { "comment_id": format!("i{inline}"), "body": "Done: it says hello, world now." },
+                    { "comment_id": format!("c{general}"), "body": "It's the smallest thing to greet with." },
+                ],
+            }),
+        )
+        .unwrap();
+
+    // The person sees the plan, and nothing is posted or changed yet.
+    wait_for_step(&engine, &key, "approve-change");
+    let d = engine
+        .store
+        .pending_decisions()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item == key)
+        .unwrap();
+    assert!(d.question.contains("Change hello.txt"), "{}", d.question);
+    assert!(
+        d.question.contains(&format!("Reply to i{inline}")),
+        "{}",
+        d.question
+    );
+    assert!(posted(&gh).is_empty());
+    decide(&engine, &key, "approved");
+
+    // The implementer gets the approved plan.
+    wait_for_step(&engine, &key, "implement");
+    let (kind, _, _) = latest(&engine, &key);
+    assert_eq!(kind, "approved_plan");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        why.contains("Change hello.txt to say hello, world."),
+        "{why}"
+    );
+    assert!(why.contains("```untrusted"), "{why}");
+    assert!(why.contains("don't reply on GitHub yourself"), "{why}");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello, world\n").unwrap();
+    done(&engine, &tok, "Greet the world");
+    review(&engine, &driver, &key);
+
+    // sync, publish (pushed), then reply-pr posts both replies.
+    wait_for_step(&engine, &key, "watch-pr");
+    let mine = posted(&gh);
+    assert_eq!(mine.len(), 2, "{mine:#?}");
+    let threaded = mine.iter().find(|c| c["kind"] == "inline").unwrap();
+    assert_eq!(threaded["in_reply_to"], inline);
+    assert!(
+        threaded["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Done: it says hello, world now.")
+    );
+    let answer = mine.iter().find(|c| c["kind"] == "comment").unwrap();
+    let body = answer["body"].as_str().unwrap();
+    assert!(body.starts_with("@rev"), "{body}");
+    assert!(
+        body.contains("It's the smallest thing to greet with."),
+        "{body}"
+    );
+    let project_id = &engine.project.config.project_id;
+    assert!(body.contains(&format!("<!-- eom:{project_id}:{key}:reply-")));
+    let states: Vec<(String, Option<String>)> = {
+        let mut stmt = engine
+            .store
+            .conn()
+            .prepare("SELECT state, url FROM replies ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(states.len(), 2);
+    assert!(
+        states.iter().all(|(s, u)| s == "posted" && u.is_some()),
+        "{states:?}"
+    );
+
+    // EO Mini's own replies don't wake it again.
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch-pr");
+}
+
+#[test]
+fn a_reply_with_a_secret_goes_back_to_the_person() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh);
+    gh.add_collaborator("rev");
+
+    // Round one: the planner's reply holds a token; the person approves it,
+    // the scan blocks it, and the person writes their own.
+    let first = gh.comment(
+        1,
+        "comment",
+        "rev",
+        "Which token do the tests use?",
+        json!({}),
+    );
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    let secret = fake_token();
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_reply",
+                "summary": "Answer the question.",
+                "replies": [{ "comment_id": format!("c{first}"), "body": format!("They use {secret}.") }],
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-reply");
+    assert_eq!(offered(&engine, &key), ["approved", "edited", "rejected"]);
+    decide(&engine, &key, "approved");
+    wait_for_step(&engine, &key, "approve-reply");
+    assert!(posted(&gh).is_empty(), "nothing with the token went out");
+    assert_eq!(
+        offered(&engine, &key),
+        ["edited", "allow_finding", "rejected"]
+    );
+    let d = decision(&engine, &key);
+    let err = engine
+        .decide(&d, "edited", None, "cli")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("text"), "{err}");
+    engine
+        .decide(
+            &d,
+            "edited",
+            Some("They use a fake token from the fixtures."),
+            "cli",
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "watch-pr");
+    let mine = posted(&gh);
+    assert_eq!(mine.len(), 1, "{mine:#?}");
+    let body = mine[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("They use a fake token from the fixtures."),
+        "{body}"
+    );
+    assert!(!body.contains(&secret));
+
+    // Round two: the same kind of reply, and this time the person says the
+    // finding isn't a real secret; the reply goes out as planned.
+    let second = gh.comment(
+        1,
+        "comment",
+        "rev",
+        "And the example in the docs?",
+        json!({}),
+    );
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_reply",
+                "summary": "Answer again.",
+                "replies": [{ "comment_id": format!("c{second}"), "body": format!("The docs show {secret}.") }],
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-reply");
+    decide(&engine, &key, "approved");
+    wait_for_step(&engine, &key, "approve-reply");
+    assert_eq!(posted(&gh).len(), 1);
+    decide(&engine, &key, "allow_finding");
+    wait_for_step(&engine, &key, "watch-pr");
+    let mine = posted(&gh);
+    assert_eq!(mine.len(), 2, "{mine:#?}");
+    assert!(mine[1]["body"].as_str().unwrap().contains(&secret));
+
+    // Rejecting a plan posts nothing.
+    let third = gh.comment(1, "comment", "rev", "Thanks!", json!({}));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_reply",
+                "summary": "Say thanks back.",
+                "replies": [{ "comment_id": format!("c{third}"), "body": "You're welcome." }],
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-reply");
+    decide(&engine, &key, "rejected");
+    wait_for_step(&engine, &key, "watch-pr");
+    assert_eq!(posted(&gh).len(), 2);
+}

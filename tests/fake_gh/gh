@@ -178,6 +178,18 @@ def repo_api(st, method, rest, query, fields):
             return []
         return [comment_view(st, c) for c in st.get("comments", [])
                 if c["pr"] == int(rest[1]) and c["kind"] == kind]
+    if len(rest) == 5 and rest[0] == "pulls" and rest[2] == "comments" and rest[4] == "replies" and method == "POST":
+        find(st, rest[1])
+        to = next((c for c in st.get("comments", []) if c["kind"] == "inline" and str(c["id"]) == rest[3]), None)
+        if to is None:
+            save(st)
+            fail("Not Found (HTTP 404)")
+        c = {"id": st.get("next_comment", 1000), "kind": "inline", "pr": int(rest[1]),
+             "user": st["login"], "body": fields.get("body", ""), "path": to.get("path"),
+             "line": to.get("line"), "in_reply_to": to["id"]}
+        st["next_comment"] = c["id"] + 1
+        st.setdefault("comments", []).append(c)
+        return comment_view(st, c)
     if len(rest) == 3 and rest[0] == "commits" and rest[2] == "check-runs":
         runs = st.get("checks", {}).get(rest[1], [])
         return {"total_count": len(runs), "check_runs": runs}

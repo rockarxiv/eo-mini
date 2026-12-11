@@ -27,6 +27,7 @@ pub fn agent(role: &str) -> Option<&'static str> {
     match role {
         "implementer" => Some("eom:eom-implementer"),
         "reviewer" => Some("eom:eom-reviewer"),
+        "planner" => Some("eom:eom-planner"),
         _ => None,
     }
 }
@@ -299,6 +300,7 @@ mod tests {
     fn agents_for_the_shipped_roles() {
         assert_eq!(agent("implementer"), Some("eom:eom-implementer"));
         assert_eq!(agent("reviewer"), Some("eom:eom-reviewer"));
-        assert_eq!(agent("planner"), None);
+        assert_eq!(agent("planner"), Some("eom:eom-planner"));
+        assert_eq!(agent("tester"), None);
     }
 }

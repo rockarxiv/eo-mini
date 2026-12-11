@@ -18,12 +18,10 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("plan_comment_response.yaml", ACTION_PLAN_COMMENT_RESPONSE),
 ];
 
-/// What `eom init` writes in phase 1: the minimal pipeline and the actions it uses.
-pub const INIT_PIPELINES: &[(&str, &str)] = &[("minimal.yaml", MINIMAL)];
-pub const INIT_ACTIONS: &[(&str, &str)] = &[
-    ("implement.yaml", ACTION_IMPLEMENT),
-    ("review.yaml", ACTION_REVIEW),
-];
+/// The actions `eom init` writes: every shipped one, since `delivery.yaml`
+/// uses the planner's. The pipelines it writes depend on the repository
+/// (`init::pipelines`).
+pub const INIT_ACTIONS: &[(&str, &str)] = ACTIONS;
 
 /// `delivery.yaml` with an `approve-push` person step between `sync` and
 /// `publish`, for a public repository: the person says yes before each push
