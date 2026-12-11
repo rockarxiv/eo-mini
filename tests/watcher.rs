@@ -117,6 +117,11 @@ fn a_tick_carries_on_an_item_whose_chat_ended_without_taking_it_over() {
     });
     assert_eq!(v["kind"], "spawn_subagent", "{v}");
     assert!(v["replaces"].is_string(), "{v}");
+    // The tick's worker ended with its chat: nothing to stop first.
+    assert!(
+        v["rule"].as_str().unwrap().starts_with("Tell the person"),
+        "{v}"
+    );
 }
 
 #[test]

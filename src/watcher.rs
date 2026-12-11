@@ -309,19 +309,21 @@ impl crate::store::Store {
 /// None when no tick has run. The bool is whether the last one is recent.
 pub fn describe_ticks(ticks: &[i64], now: i64) -> Option<(String, bool)> {
     let last = *ticks.first()?;
-    let mins = |ms: i64| (ms + 30_000) / 60_000;
-    let mut line = format!(
-        "The last scheduled tick ran {} minute(s) ago",
-        mins(now - last)
-    );
+    let ago = match (now - last + 30_000) / 60_000 {
+        0 => "just now".to_string(),
+        1 => "1 minute ago".to_string(),
+        n => format!("{n} minutes ago"),
+    };
+    let mut line = format!("The last scheduled tick ran {ago}");
     if ticks.len() > 1 {
         let mut gaps: Vec<i64> = ticks.windows(2).map(|w| w[0] - w[1]).collect();
         gaps.sort_unstable();
-        line.push_str(&format!(
-            "; the last {} ran about every {} minute(s)",
-            ticks.len(),
-            mins(gaps[gaps.len() / 2])
-        ));
+        let every = match (gaps[gaps.len() / 2] + 30_000) / 60_000 {
+            0 => "less than a minute apart".to_string(),
+            1 => "about a minute apart".to_string(),
+            n => format!("about {n} minutes apart"),
+        };
+        line.push_str(&format!("; the last {} ran {every}", ticks.len()));
     }
     Some((line, now - last <= 30 * 60 * 1000))
 }

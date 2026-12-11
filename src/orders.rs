@@ -1158,6 +1158,19 @@ impl Engine {
     fn lease(&self, order: &Order, driver: &str, host: Host, now: i64) -> Result<Value> {
         let generation = order.generation + 1;
         let replaces = (order.generation > 0).then(|| token(&order.token_id, order.generation));
+        // Who held the order before: only this driver's own worker can still
+        // be running for it. A worker of an ended chat or tick ended with it.
+        let previous: Option<String> = if replaces.is_some() {
+            self.conn()
+                .query_row(
+                    "SELECT driver_id FROM leases WHERE order_id = ?1 AND generation = ?2",
+                    params![order.id, order.generation],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         let n = self.conn().execute(
             "UPDATE orders SET state = 'leased', generation = ?1, last_worker_call_at = NULL,
                 release_requested_at = NULL, release_reason = NULL
@@ -1187,7 +1200,10 @@ impl Engine {
             .unwrap_or_else(|| "implementer".into());
         let agent = host.agent(&role);
         let mut rule = host.spawn_rule(agent);
-        if let Some(r) = &replaces {
+        if let Some(r) = replaces
+            .as_ref()
+            .filter(|_| previous.as_deref() == Some(driver))
+        {
             rule = format!(
                 "If the worker for {r} is still running, stop it first. Then {}",
                 lowercase_first(&rule)

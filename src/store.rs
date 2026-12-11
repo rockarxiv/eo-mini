@@ -646,7 +646,8 @@ impl Store {
                     (SELECT d.id FROM decisions d WHERE d.item_id = i.id AND d.state IN ('pending', 'relayed') ORDER BY d.created_at LIMIT 1),
                     (SELECT j.kind FROM jobs j WHERE j.item_id = i.id AND j.state IN ('queued', 'running') ORDER BY j.created_at LIMIT 1),
                     (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
-                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done')
+                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done'),
+                    i.watcher_parked_at IS NOT NULL
              FROM items i
              WHERE i.state IN ('open', 'blocked')
              ORDER BY i.id",
@@ -657,6 +658,7 @@ impl Store {
             let job: Option<String> = r.get(6)?;
             let order: Option<String> = r.get(7)?;
             let blockers: i64 = r.get(8)?;
+            let parked: bool = r.get(9)?;
             let waiting_on = if state == "blocked" {
                 format!("{blockers} other item(s) to finish")
             } else if let Some(d) = decision {
@@ -667,6 +669,7 @@ impl Store {
                 match order.as_deref() {
                     Some("leased") => "a worker".to_string(),
                     Some("release_pending") => "a worker to go quiet".to_string(),
+                    Some("open") if parked => "the scheduled tick (parked)".to_string(),
                     Some("open") => "the agent session to pick it up".to_string(),
                     _ => "nothing yet".to_string(),
                 }
