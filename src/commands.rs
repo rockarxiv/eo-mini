@@ -131,6 +131,8 @@ pub struct Status {
     pub schema: u32,
     pub items: Vec<ItemSummary>,
     pub pending_decisions: Vec<PendingDecision>,
+    /// Open items whose agent session ended; the next session to call `next` picks them up.
+    pub orphaned: Vec<String>,
     /// Files under eom/ that differ from the last commit.
     pub uncommitted_rules: Vec<String>,
 }
@@ -166,6 +168,7 @@ pub fn status(dir: &Path) -> Result<Status> {
         schema: s.schema_version()?,
         items: s.open_items()?,
         pending_decisions: s.pending_decisions()?,
+        orphaned: s.orphaned()?,
         uncommitted_rules: if project.eom_dir.starts_with(&project.repo.toplevel) {
             project.repo.uncommitted(&eom_rel)
         } else {
@@ -209,6 +212,12 @@ pub fn print_status(st: &Status) {
             );
         }
         println!("Answer with: eom decide <id> <result> [--answer \"…\"]");
+    }
+    if !st.orphaned.is_empty() {
+        println!(
+            "The agent session driving {} ended. The next session to call next picks them up.",
+            st.orphaned.join(", ")
+        );
     }
     if !st.uncommitted_rules.is_empty() {
         println!();

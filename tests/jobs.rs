@@ -15,7 +15,7 @@ use eom::{gc, ids, jobs, proc};
 fn try_item(title: &str) -> NewItem {
     NewItem {
         title: title.into(),
-        pipeline: Some("try".into()),
+        pipeline: Some("hold".into()),
         ..NewItem::default()
     }
 }
@@ -43,7 +43,7 @@ fn jobs_start_themselves_forward() {
 
     // Finishing removes the worktree and keeps the branch.
     let d = decision(&engine, "APP-1");
-    engine.decide(&d, "finish", None, "cli").unwrap();
+    engine.decide(&d, "keep", None, "cli").unwrap();
     eventually("the cleanup to finish", || {
         job_states(&engine, "APP-1")
             .iter()
@@ -87,11 +87,11 @@ fn pipelines_this_slice_cant_run_are_refused() {
         })
         .unwrap_err()
         .to_string();
-    assert!(err.contains("agent steps"), "{err}");
+    assert!(err.contains("slice 4"), "{err}");
     let err = engine
         .create_item(&NewItem {
             title: "Waits".into(),
-            pipeline: Some("try".into()),
+            pipeline: Some("hold".into()),
             blocked_by: vec!["APP-9".into()],
             ..NewItem::default()
         })

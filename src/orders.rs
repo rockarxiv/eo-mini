@@ -1,0 +1,1592 @@
+//! Orders, leases and the driver loop (plan §6, §7).
+//!
+//! An order is one entry of an item into an `agent` step. The driver leases it
+//! with `next` and spawns a worker with the prompt EO Mini gives; the worker
+//! calls `brief`, then `submit` or `ask`, with the order's token. Each lease
+//! has a generation, carried in the token (`t_ab12.3`), so a worker whose
+//! order was handed to someone else can't record an answer.
+//!
+//! Leases measure silence: any call with the token renews one, and one that
+//! hears nothing for two hours expires. A `release` sent while the worker may
+//! still be at work is deferred until it has been quiet for three minutes, so
+//! a release sent on a background worker's launch notice does no harm.
+//!
+//! An item belongs to the driver (the host session process) that created it
+//! or last took it over. When that session ends, its leases end too, and the
+//! next driver to call `next` adopts its items.
+
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::actions::Action;
+use crate::contract::CONTRACT;
+use crate::engine::{Engine, Item, max_attempts};
+use crate::git;
+use crate::ids;
+use crate::jobs::{self, JobResult};
+use crate::paths;
+use crate::pipeline;
+use crate::proc;
+use crate::shipped::Output;
+
+/// A lease ends after this long without a call from its worker.
+pub const LEASE_MS: i64 = 2 * 60 * 60 * 1000;
+/// A deferred release applies once the worker has been quiet this long.
+pub const QUIET_MS: i64 = 3 * 60 * 1000;
+/// The kind of job that applies a deferred release. It runs no process: any
+/// eom process's tick applies it once it's due.
+pub const RELEASE_JOB: &str = "release";
+
+/// The agent host an `eom mcp` serves, learned from the client's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    ClaudeCode,
+    Codex,
+    Other,
+}
+
+impl Host {
+    pub fn from_client(name: Option<&str>) -> Host {
+        let n = name.unwrap_or_default().to_ascii_lowercase();
+        if n.contains("claude") {
+            Host::ClaudeCode
+        } else if n.contains("codex") {
+            Host::Codex
+        } else {
+            Host::Other
+        }
+    }
+
+    /// The agent to spawn for a role. EO Mini's own agent definitions come
+    /// with the plugin (slice 5); until then a general subagent does the work
+    /// from the prompt alone.
+    pub fn agent(self, _role: &str) -> &'static str {
+        match self {
+            Host::Codex => "default",
+            Host::ClaudeCode | Host::Other => "general-purpose",
+        }
+    }
+
+    fn spawn_rule(self, agent: &str) -> String {
+        match self {
+            Host::ClaudeCode => format!(
+                "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token only when the worker has finished: on Claude Code that is its completion notification, not the notice that it started in the background."
+            ),
+            _ => format!(
+                "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token once the worker has finished."
+            ),
+        }
+    }
+
+    fn waiting_rule(self) -> &'static str {
+        match self {
+            Host::Codex => "Stop calling. Run $eom-drive again later.",
+            _ => {
+                "Stop calling. Tell the person EO Mini is waiting, and call next again when they next write."
+            }
+        }
+    }
+}
+
+/// What `next` takes besides the driver.
+#[derive(Debug, Clone, Copy)]
+pub struct NextOpts<'a> {
+    /// Drive only this item, taking it over if it belongs to another driver.
+    pub item: Option<&'a str>,
+    /// Take the item over even though another live driver holds a lease on it.
+    pub force: bool,
+    pub host: Host,
+}
+
+#[derive(Debug, Clone)]
+struct Order {
+    id: i64,
+    token_id: String,
+    item_id: i64,
+    step: String,
+    entry_id: Option<i64>,
+    state: String,
+    generation: i64,
+    answer: Option<String>,
+    result: Option<String>,
+    last_worker_call_at: Option<i64>,
+}
+
+const ORDER_COLUMNS: &str =
+    "id, token_id, item_id, step, entry_id, state, generation, answer, result, last_worker_call_at";
+
+fn order_from_row(r: &rusqlite::Row) -> rusqlite::Result<Order> {
+    Ok(Order {
+        id: r.get(0)?,
+        token_id: r.get(1)?,
+        item_id: r.get(2)?,
+        step: r.get(3)?,
+        entry_id: r.get(4)?,
+        state: r.get(5)?,
+        generation: r.get(6)?,
+        answer: r.get(7)?,
+        result: r.get(8)?,
+        last_worker_call_at: r.get(9)?,
+    })
+}
+
+/// An order's token for one lease generation.
+pub fn token(token_id: &str, generation: i64) -> String {
+    format!("{token_id}.{generation}")
+}
+
+fn parse_token(t: &str) -> Result<(String, i64)> {
+    let bad = || anyhow!("`{t}` isn't an order token; they look like t_ab12cd34ef56.1");
+    let (id, generation) = t.trim().rsplit_once('.').ok_or_else(bad)?;
+    let generation: i64 = generation.parse().map_err(|_| bad())?;
+    if !id.starts_with("t_") || generation < 1 {
+        return Err(bad());
+    }
+    Ok((id.to_string(), generation))
+}
+
+/// "40s ago", "3m ago", "never".
+fn ago(now: i64, then: Option<i64>) -> String {
+    match then {
+        None => "never".to_string(),
+        Some(t) => format!("{} ago", span(now - t)),
+    }
+}
+
+fn span(ms: i64) -> String {
+    let s = (ms.max(0) + 999) / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", (s + 59) / 60)
+    } else {
+        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn job_wait_rule(job: &str) -> String {
+    format!("Run `eom job wait {job}` in the shell. If it says to call again, do. Then call next.")
+}
+
+fn worker_prompt(role: &str, tok: &str) -> String {
+    let work = match role {
+        "implementer" => {
+            "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you."
+        }
+        "reviewer" => "Review the change it names. Don't edit any file.",
+        _ => "Read what it names. Don't edit any file.",
+    };
+    format!(
+        "You are working EO Mini order {tok}. Call the eom MCP server's brief tool with order_token \"{tok}\" first. {work} Finish by calling its submit tool with the same token. If you can't go on without the person, call its ask tool with the token and your question instead."
+    )
+}
+
+/// One item that has nothing for the driver to do now, and why.
+struct Passive {
+    key: String,
+    state: &'static str,
+    fields: Value,
+    rule: String,
+}
+
+impl Passive {
+    fn priority(&self) -> u8 {
+        match self.state {
+            "release_pending" => 0,
+            "eom_working" => 1,
+            "worker_running" => 2,
+            "awaiting_person" => 3,
+            _ => 4,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = self.fields.clone();
+        v["item"] = json!(self.key);
+        v["state"] = json!(self.state);
+        v["rule"] = json!(self.rule);
+        v
+    }
+}
+
+impl Engine {
+    // ---- orders --------------------------------------------------------------
+
+    fn order_by_token(&self, token_id: &str) -> Result<Option<Order>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {ORDER_COLUMNS} FROM orders WHERE token_id = ?1"),
+                [token_id],
+                order_from_row,
+            )
+            .optional()?)
+    }
+
+    fn order_by_id(&self, id: i64) -> Result<Order> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ORDER_COLUMNS} FROM orders WHERE id = ?1"),
+            [id],
+            order_from_row,
+        )?)
+    }
+
+    /// The order's current lease, if it hasn't ended: (driver, started_at).
+    fn live_lease(&self, order: &Order) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT driver_id, started_at FROM leases
+                 WHERE order_id = ?1 AND generation = ?2 AND ended_at IS NULL",
+                params![order.id, order.generation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    fn end_lease(&self, order: &Order, reason: &str, counts: bool, now: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE leases SET ended_at = ?1, end_reason = ?2, counts_as_attempt = ?3
+             WHERE order_id = ?4 AND generation = ?5 AND ended_at IS NULL",
+            params![now, reason, counts as i64, order.id, order.generation],
+        )?;
+        Ok(())
+    }
+
+    /// Calls off a deferred release that hasn't applied, and tells anyone
+    /// waiting on its job why.
+    fn cancel_release_job(&self, order: &Order, why: &str, now: i64) -> Result<()> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id FROM jobs WHERE order_id = ?1 AND kind = ?2 AND state = 'queued'",
+            )?;
+            stmt.query_map(params![order.id, RELEASE_JOB], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for id in ids {
+            self.conn().execute(
+                "UPDATE jobs SET state = 'cancelled', result = 'cancelled', ended_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            self.write_release_result(&id, "cancelled", why);
+        }
+        Ok(())
+    }
+
+    fn write_release_result(&self, job: &str, result: &str, comment: &str) {
+        let res = JobResult {
+            job: job.to_string(),
+            exit_status: Some(0),
+            output: Some(Output {
+                result: result.to_string(),
+                comment: Some(comment.to_string()),
+                entry: Value::Null,
+            }),
+            error: None,
+            finished_at: self.now(),
+        };
+        let _ = paths::ensure_private_dir(&jobs::dir(&self.data_dir));
+        let _ = paths::write_atomic(
+            &jobs::result_path(&self.data_dir, job),
+            &serde_json::to_string(&res).expect("serializing a job result"),
+        );
+    }
+
+    // ---- drivers -----------------------------------------------------------
+
+    /// Whether a driver's session process is still running.
+    pub fn driver_alive(&self, id: &str) -> Result<bool> {
+        let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = self
+            .conn()
+            .query_row(
+                "SELECT pid, pid_start_time, ended_at FROM drivers WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None | Some((_, _, Some(_))) => false,
+            // A driver with no process recorded can't be checked; it counts as live.
+            Some((None, _, None)) => true,
+            Some((Some(pid), start, None)) => proc::alive(pid as u32, start),
+        })
+    }
+
+    /// Ends drivers whose session is gone, ends their leases and expired
+    /// ones, and applies deferred releases that are due. Every tick runs it.
+    pub(crate) fn sweep_orders(&self, now: i64) -> Result<()> {
+        let candidates: Vec<(String, i64, Option<i64>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT d.id, d.pid, d.pid_start_time FROM drivers d
+                 WHERE d.ended_at IS NULL AND d.pid IS NOT NULL
+                   AND (EXISTS (SELECT 1 FROM leases l WHERE l.driver_id = d.id AND l.ended_at IS NULL)
+                        OR EXISTS (SELECT 1 FROM items i WHERE i.owner_driver_id = d.id AND i.state IN ('open', 'blocked')))",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let gone: Vec<String> = candidates
+            .into_iter()
+            .filter(|(_, pid, start)| !proc::alive(*pid as u32, *start))
+            .map(|(id, _, _)| id)
+            .collect();
+        let expired: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM leases WHERE ended_at IS NULL AND expires_at <= ?1",
+            [now],
+            |r| r.get(0),
+        )?;
+        if !gone.is_empty() || expired > 0 {
+            self.tx(|| {
+                for d in &gone {
+                    let n = self.conn().execute(
+                        "UPDATE drivers SET ended_at = ?1 WHERE id = ?2 AND ended_at IS NULL",
+                        params![now, d],
+                    )?;
+                    if n > 0 {
+                        self.event(None, "driver_gone", json!({ "driver": d }))?;
+                    }
+                    for order in self.leased_orders("l.driver_id = ?1", params![d])? {
+                        self.cancel_release_job(&order, "the agent session that held the order ended; call next", now)?;
+                        self.end_lease(&order, "driver_gone", false, now)?;
+                        self.conn().execute(
+                            "UPDATE orders SET state = 'open', release_requested_at = NULL WHERE id = ?1",
+                            [order.id],
+                        )?;
+                        self.event(
+                            Some(order.item_id),
+                            "lease_ended",
+                            json!({ "order": token(&order.token_id, order.generation), "why": "its agent session ended" }),
+                        )?;
+                    }
+                }
+                for order in self.leased_orders("l.expires_at <= ?1", params![now])? {
+                    self.cancel_release_job(&order, "the order's lease ran out; call next", now)?;
+                    self.end_lease(&order, "expired", true, now)?;
+                    self.event(
+                        Some(order.item_id),
+                        "lease_expired",
+                        json!({ "order": token(&order.token_id, order.generation) }),
+                    )?;
+                    self.count_failed_attempt(
+                        order.id,
+                        "its lease ran out after two hours without a call from its worker",
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        self.apply_due_releases(now)
+    }
+
+    /// Orders with a live lease matching `cond` (on the lease, as `l`).
+    fn leased_orders(&self, cond: &str, p: impl rusqlite::Params) -> Result<Vec<Order>> {
+        let cols = ORDER_COLUMNS
+            .split(", ")
+            .map(|c| format!("o.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {cols} FROM orders o JOIN leases l
+               ON l.order_id = o.id AND l.generation = o.generation AND l.ended_at IS NULL
+             WHERE o.state IN ('leased', 'release_pending') AND {cond}
+             ORDER BY o.id"
+        ))?;
+        Ok(stmt
+            .query_map(p, order_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn apply_due_releases(&self, now: i64) -> Result<()> {
+        let due: Vec<(String, i64)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, order_id FROM jobs
+                 WHERE kind = ?1 AND state = 'queued' AND not_before <= ?2 ORDER BY not_before",
+            )?;
+            stmt.query_map(params![RELEASE_JOB, now], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (job, order_id) in due {
+            let applied = self.tx(|| {
+                let order = self.order_by_id(order_id)?;
+                if order.state != "release_pending" {
+                    self.conn().execute(
+                        "UPDATE jobs SET state = 'cancelled', result = 'cancelled', ended_at = ?1
+                         WHERE id = ?2 AND state = 'queued'",
+                        params![now, job],
+                    )?;
+                    return Ok(None);
+                }
+                let started = self.live_lease(&order)?.map(|(_, s)| s).unwrap_or(0);
+                let quiet_since = order.last_worker_call_at.unwrap_or(0).max(started);
+                if quiet_since + QUIET_MS > now {
+                    self.conn().execute(
+                        "UPDATE jobs SET not_before = ?1 WHERE id = ?2",
+                        params![quiet_since + QUIET_MS, job],
+                    )?;
+                    return Ok(None);
+                }
+                let n = self.conn().execute(
+                    "UPDATE jobs SET state = 'done', result = 'released', started_at = ?1, ended_at = ?1
+                     WHERE id = ?2 AND state = 'queued'",
+                    params![now, job],
+                )?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                self.end_lease(&order, "released", true, now)?;
+                self.event(
+                    Some(order.item_id),
+                    "release_applied",
+                    json!({ "order": token(&order.token_id, order.generation), "job": job }),
+                )?;
+                self.count_failed_attempt(order.id, "the driver released it and its worker stayed quiet")?;
+                Ok(Some(()))
+            })?;
+            if applied.is_some() {
+                self.write_release_result(
+                    &job,
+                    "released",
+                    "The release is applied; the order is offered again. Call next.",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // ---- next ----------------------------------------------------------------
+
+    /// Leases the next order the driver should act on and says what to do
+    /// (plan §6, "What `next` returns"). Never waits.
+    pub fn next(&self, driver: &str, opts: &NextOpts) -> Result<Value> {
+        let now = self.now();
+        self.tick_at(now)?;
+        let mut answer = self.tx(|| self.next_in_tx(driver, opts, now))?;
+        answer["contract"] = json!(CONTRACT);
+        answer["pending_decisions"] = json!(self.owned_pending_decisions(driver)?);
+        Ok(answer)
+    }
+
+    fn owned_pending_decisions(&self, driver: &str) -> Result<Vec<Value>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT d.id, i.key, d.step, d.question, d.results, d.state, d.worker_question
+             FROM decisions d JOIN items i ON i.id = d.item_id
+             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1
+             ORDER BY d.created_at",
+        )?;
+        let rows = stmt.query_map([driver], |r| {
+            let results: String = r.get(4)?;
+            Ok(json!({
+                "decision_id": r.get::<_, String>(0)?,
+                "item": r.get::<_, String>(1)?,
+                "step": r.get::<_, String>(2)?,
+                "question": r.get::<_, String>(3)?,
+                "results": serde_json::from_str::<Value>(&results).unwrap_or(Value::Null),
+                "asked": r.get::<_, String>(5)? == "relayed",
+                "worker_question": r.get::<_, Option<String>>(6)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn next_in_tx(&self, driver: &str, opts: &NextOpts, now: i64) -> Result<Value> {
+        self.conn().execute(
+            "UPDATE drivers SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, driver],
+        )?;
+        let mut adopted: Vec<String> = Vec::new();
+        let mut note: Option<String> = None;
+        let scope: Vec<i64> = match opts.item {
+            Some(key) => {
+                let item = self.item(key)?;
+                if item.state == "done" {
+                    bail!(
+                        "{key} already ended ({}); there's nothing to drive",
+                        item.outcome.as_deref().unwrap_or("done")
+                    );
+                }
+                let owner = self.item_owner(item.id)?;
+                match owner {
+                    Some(o) if o == driver => {}
+                    Some(o) if self.driver_alive(&o)? => {
+                        let held = self.leased_orders(
+                            "o.item_id = ?1 AND l.driver_id = ?2",
+                            params![item.id, o],
+                        )?;
+                        if let Some(order) = held.first() {
+                            let tok = token(&order.token_id, order.generation);
+                            if !opts.force {
+                                return Ok(json!({
+                                    "kind": "owned_elsewhere",
+                                    "items": [{ "item": key, "owner": self.driver_label(&o)?, "silent_for": self.driver_silence(&o, now)?, "order": tok }],
+                                    "rule": format!("Another live agent session has a worker on {key} ({tok}). Tell the person. Take it over with next(item: \"{key}\", force: true) only if they ask you to."),
+                                }));
+                            }
+                            for order in &held {
+                                self.cancel_release_job(
+                                    order,
+                                    "another session took the item over; call next",
+                                    now,
+                                )?;
+                                self.end_lease(order, "taken_over", false, now)?;
+                                self.conn().execute(
+                                    "UPDATE orders SET state = 'open', release_requested_at = NULL WHERE id = ?1",
+                                    [order.id],
+                                )?;
+                            }
+                            note = Some(format!(
+                                "The other session may still be running a worker for {tok}. Ask the person to stop it there; only that session can."
+                            ));
+                        }
+                        self.set_owner(item.id, driver, "taken_over", now)?;
+                    }
+                    _ => {
+                        self.set_owner(item.id, driver, "adopted", now)?;
+                        adopted.push(item.key.clone());
+                    }
+                }
+                vec![item.id]
+            }
+            None => {
+                adopted = self.adopt_orphans(driver, now)?;
+                let mut stmt = self.conn().prepare(
+                    "SELECT id FROM items WHERE owner_driver_id = ?1 AND state IN ('open', 'blocked') ORDER BY id",
+                )?;
+                stmt.query_map([driver], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            }
+        };
+
+        let mut answer = self.next_for(driver, &scope, opts, now)?;
+        let mut prefix = String::new();
+        if !adopted.is_empty() {
+            answer["adopted"] = json!(adopted);
+            prefix.push_str(&format!(
+                "Tell the person you picked up {}, whose agent session ended. ",
+                adopted.join(", ")
+            ));
+        }
+        if let Some(n) = note {
+            prefix.push_str(&n);
+            prefix.push(' ');
+        }
+        if !prefix.is_empty() {
+            let rule = answer["rule"].as_str().unwrap_or_default().to_string();
+            answer["rule"] = json!(format!("{prefix}{rule}"));
+        }
+        Ok(answer)
+    }
+
+    fn item_owner(&self, item_id: i64) -> Result<Option<String>> {
+        Ok(self.conn().query_row(
+            "SELECT owner_driver_id FROM items WHERE id = ?1",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn set_owner(&self, item_id: i64, driver: &str, how: &str, now: i64) -> Result<()> {
+        let before = self.item_owner(item_id)?;
+        self.conn().execute(
+            "UPDATE items SET owner_driver_id = ?1, parked = parked, updated_at = ?2 WHERE id = ?3",
+            params![driver, now, item_id],
+        )?;
+        self.event(
+            Some(item_id),
+            how,
+            json!({ "driver": driver, "from": before }),
+        )?;
+        Ok(())
+    }
+
+    /// Takes over the open items whose owner's session is gone, or that have
+    /// no owner. Their leases already ended when the session did.
+    fn adopt_orphans(&self, driver: &str, now: i64) -> Result<Vec<String>> {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, key, owner_driver_id FROM items
+                 WHERE state IN ('open', 'blocked') AND (owner_driver_id IS NULL OR owner_driver_id != ?1)
+                 ORDER BY id",
+            )?;
+            stmt.query_map([driver], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut adopted = Vec::new();
+        for (id, key, owner) in rows {
+            let orphan = match &owner {
+                None => true,
+                Some(o) => !self.driver_alive(o)?,
+            };
+            if !orphan {
+                continue;
+            }
+            // Any lease still open on it belonged to the session that's gone.
+            for order in self.leased_orders("o.item_id = ?1", params![id])? {
+                self.cancel_release_job(
+                    &order,
+                    "the item was adopted by another session; call next",
+                    now,
+                )?;
+                self.end_lease(&order, "driver_gone", false, now)?;
+                self.conn().execute(
+                    "UPDATE orders SET state = 'open', release_requested_at = NULL WHERE id = ?1",
+                    [order.id],
+                )?;
+            }
+            self.set_owner(id, driver, "adopted", now)?;
+            adopted.push(key);
+        }
+        Ok(adopted)
+    }
+
+    fn driver_label(&self, id: &str) -> Result<String> {
+        let host: Option<String> = self
+            .conn()
+            .query_row("SELECT host FROM drivers WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(match host {
+            Some(h) => format!("another {h} session"),
+            None => "another agent session".to_string(),
+        })
+    }
+
+    fn driver_silence(&self, id: &str, now: i64) -> Result<String> {
+        let seen: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT last_seen_at FROM drivers WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seen.map(|t| span(now - t)).unwrap_or_else(|| "?".into()))
+    }
+
+    /// The answer for the items in `scope`, in precedence order: a worker to
+    /// spawn, then a question not yet put to the person, then one passive
+    /// answer listing what each item waits on.
+    fn next_for(&self, driver: &str, scope: &[i64], opts: &NextOpts, now: i64) -> Result<Value> {
+        if scope.is_empty() {
+            return self.nothing_owned(driver, now);
+        }
+        let ids = scope
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        // 1. A worker to spawn, oldest order first.
+        let open: Option<Order> = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {ORDER_COLUMNS} FROM orders
+                     WHERE state = 'open' AND item_id IN ({ids}) ORDER BY created_at, id LIMIT 1"
+                ),
+                [],
+                order_from_row,
+            )
+            .optional()?;
+        if let Some(order) = open {
+            return self.lease(&order, driver, opts.host, now);
+        }
+        // 2. A question the driver hasn't put to the person yet.
+        let pending: Option<(String, i64, String, String, Option<String>)> = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT id, item_id, question, results, worker_question FROM decisions
+                     WHERE state = 'pending' AND item_id IN ({ids}) ORDER BY created_at LIMIT 1"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((id, item_id, question, results, worker_question)) = pending {
+            self.conn().execute(
+                "UPDATE decisions SET state = 'relayed', relayed_at = ?1, relayed_to_driver_id = ?2 WHERE id = ?3",
+                params![now, driver, id],
+            )?;
+            let item = self.item_by_id(item_id)?;
+            self.event(
+                Some(item_id),
+                "decision_relayed",
+                json!({ "decision": id, "driver": driver }),
+            )?;
+            let mut v = json!({
+                "kind": "needs_person",
+                "item": item.key,
+                "decision_id": id,
+                "question": question,
+                "results": serde_json::from_str::<Value>(&results).unwrap_or(Value::Null),
+                "rule": "Ask the person. Call decide with this decision_id only with their own words, quoted, and pass their answer to the worker's question as answer. Never answer for them.",
+            });
+            if let Some(q) = worker_question {
+                v["worker_question"] = json!(q);
+            }
+            return Ok(v);
+        }
+        // 3. Nothing to act on: what each item waits on.
+        let mut waiting = Vec::new();
+        for id in scope {
+            waiting.push(self.passive(*id, opts.host, now)?);
+        }
+        waiting.sort_by_key(Passive::priority);
+        let first = &waiting[0];
+        let mut v = first.fields.clone();
+        v["kind"] = json!(first.state);
+        v["item"] = json!(first.key);
+        let mut rule = first.rule.clone();
+        if waiting.len() > 1 {
+            rule.push_str(" Each item in items has its own state and rule.");
+        }
+        v["rule"] = json!(rule);
+        v["items"] = Value::Array(waiting.iter().map(Passive::to_json).collect());
+        Ok(v)
+    }
+
+    /// What one item waits on, when it has nothing for the driver to do.
+    fn passive(&self, item_id: i64, host: Host, now: i64) -> Result<Passive> {
+        let item = self.item_by_id(item_id)?;
+        let key = item.key.clone();
+        let order: Option<Order> = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {ORDER_COLUMNS} FROM orders
+                     WHERE item_id = ?1 AND state IN ('leased', 'release_pending') ORDER BY id DESC LIMIT 1"
+                ),
+                [item_id],
+                order_from_row,
+            )
+            .optional()?;
+        if let Some(o) = order.as_ref().filter(|o| o.state == "release_pending") {
+            let tok = token(&o.token_id, o.generation);
+            let job: Option<(String, Option<i64>)> = self
+                .conn()
+                .query_row(
+                    "SELECT id, not_before FROM jobs WHERE order_id = ?1 AND kind = ?2 AND state = 'queued'
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![o.id, RELEASE_JOB],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (job, at) = job.unwrap_or_default();
+            return Ok(Passive {
+                key,
+                state: "release_pending",
+                fields: json!({ "order": tok, "job": job, "applies_in": span(at.unwrap_or(now) - now) }),
+                rule: job_wait_rule(&job),
+            });
+        }
+        let job: Option<(String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT id, kind, spec FROM jobs WHERE item_id = ?1 AND kind != ?2 AND state IN ('queued', 'running')
+                 ORDER BY created_at LIMIT 1",
+                params![item_id, RELEASE_JOB],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, kind, spec)) = job {
+            let spec: Value = serde_json::from_str(&spec).unwrap_or(Value::Null);
+            let doing = match spec["script"].as_str() {
+                Some(s) if kind == "script" => format!("running eom:{s}@{}", spec["version"]),
+                _ => format!("its {kind} job"),
+            };
+            return Ok(Passive {
+                key,
+                state: "eom_working",
+                fields: json!({ "job": id, "doing": doing }),
+                rule: job_wait_rule(&id),
+            });
+        }
+        if let Some(o) = order {
+            let tok = token(&o.token_id, o.generation);
+            return Ok(Passive {
+                key,
+                state: "worker_running",
+                fields: json!({ "order": tok, "last_heard": ago(now, o.last_worker_call_at) }),
+                rule: format!(
+                    "If you spawned a worker for {tok} and it is still running, stop here and wait for its completion notification, then call release. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track after a /clear), call release now."
+                ),
+            });
+        }
+        let relayed: Option<(String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT id, question, results FROM decisions WHERE item_id = ?1 AND state = 'relayed'
+                 ORDER BY created_at LIMIT 1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, question, results)) = relayed {
+            return Ok(Passive {
+                key: key.clone(),
+                state: "awaiting_person",
+                fields: json!({
+                    "decision_id": id,
+                    "question": question,
+                    "results": serde_json::from_str::<Value>(&results).unwrap_or(Value::Null),
+                }),
+                rule: format!(
+                    "You have asked the person about {key}. When they answer, call decide with decision_id {id} and their own words. Never answer for them."
+                ),
+            });
+        }
+        let on = if item.parked {
+            format!("the person: it has no route for its last result; `eom log {key}` shows it")
+        } else if item.state == "blocked" {
+            "other items to finish".to_string()
+        } else {
+            "nothing EO Mini can do on its own".to_string()
+        };
+        Ok(Passive {
+            key,
+            state: "waiting",
+            fields: json!({ "on": on }),
+            rule: host.waiting_rule().to_string(),
+        })
+    }
+
+    /// The answer when this driver owns no open item.
+    fn nothing_owned(&self, driver: &str, now: i64) -> Result<Value> {
+        let others: Vec<(String, Option<String>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT key, owner_driver_id FROM items
+                 WHERE state IN ('open', 'blocked') AND (owner_driver_id IS NULL OR owner_driver_id != ?1)
+                 ORDER BY id",
+            )?;
+            stmt.query_map([driver], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if others.is_empty() {
+            return Ok(json!({ "kind": "idle" }));
+        }
+        let mut items = Vec::new();
+        for (key, owner) in others {
+            let (who, silent) = match owner {
+                Some(o) => (self.driver_label(&o)?, self.driver_silence(&o, now)?),
+                None => ("no session".to_string(), "?".to_string()),
+            };
+            items.push(json!({ "item": key, "owner": who, "silent_for": silent }));
+        }
+        Ok(json!({
+            "kind": "owned_elsewhere",
+            "items": items,
+            "rule": "Tell the person. Take these over with next(item) only if they ask.",
+        }))
+    }
+
+    fn lease(&self, order: &Order, driver: &str, host: Host, now: i64) -> Result<Value> {
+        let generation = order.generation + 1;
+        let replaces = (order.generation > 0).then(|| token(&order.token_id, order.generation));
+        let n = self.conn().execute(
+            "UPDATE orders SET state = 'leased', generation = ?1, last_worker_call_at = NULL,
+                release_requested_at = NULL, release_reason = NULL
+             WHERE id = ?2 AND state = 'open'",
+            params![generation, order.id],
+        )?;
+        if n == 0 {
+            bail!("another session leased that order just now; call next again");
+        }
+        self.conn().execute(
+            "INSERT INTO leases (order_id, generation, driver_id, started_at, renewed_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![order.id, generation, driver, now, now + LEASE_MS],
+        )?;
+        let tok = token(&order.token_id, generation);
+        self.event(
+            Some(order.item_id),
+            "order_leased",
+            json!({ "order": tok, "step": order.step, "driver": driver, "replaces": replaces }),
+        )?;
+        let item = self.item_by_id(order.item_id)?;
+        let ir = self.item_rules(&item)?;
+        let role = ir
+            .pipeline
+            .step(&order.step)
+            .and_then(|s| s.role.clone())
+            .unwrap_or_else(|| "implementer".into());
+        let agent = host.agent(&role);
+        let mut rule = host.spawn_rule(agent);
+        if let Some(r) = &replaces {
+            rule = format!(
+                "If the worker for {r} is still running, stop it first. Then {}",
+                lowercase_first(&rule)
+            );
+        }
+        let mut v = json!({
+            "kind": "spawn_subagent",
+            "item": item.key,
+            "step": order.step,
+            "role": role,
+            "agent": agent,
+            "order": tok,
+            "prompt": worker_prompt(&role, &tok),
+            "rule": rule,
+        });
+        if let Some(r) = replaces {
+            v["replaces"] = json!(r);
+        }
+        Ok(v)
+    }
+
+    // ---- the worker's calls --------------------------------------------------
+
+    /// Checks a worker's token and records its call: the lease is renewed, and
+    /// a deferred release is called off. Runs inside a transaction.
+    fn worker_call(&self, tok: &str, now: i64) -> Result<Order> {
+        let (token_id, generation) = parse_token(tok)?;
+        let order = self
+            .order_by_token(&token_id)?
+            .ok_or_else(|| anyhow!("there's no order {tok}; check the token in your prompt"))?;
+        if generation < order.generation {
+            bail!("this order was handed to someone else; stop working on it, and don't submit");
+        }
+        if generation > order.generation {
+            bail!("{tok} isn't a token EO Mini gave out; check the token in your prompt");
+        }
+        match order.state.as_str() {
+            "leased" | "release_pending" | "open" => {}
+            "fenced" => bail!(
+                "this order was stopped: its item moved on or was cancelled. Stop working on it"
+            ),
+            s => bail!("this order already ended ({s}); there's nothing more to do on it"),
+        }
+        self.conn().execute(
+            "UPDATE orders SET last_worker_call_at = ?1 WHERE id = ?2",
+            params![now, order.id],
+        )?;
+        self.conn().execute(
+            "UPDATE leases SET renewed_at = ?1, expires_at = ?2
+             WHERE order_id = ?3 AND generation = ?4 AND ended_at IS NULL",
+            params![now, now + LEASE_MS, order.id, order.generation],
+        )?;
+        if order.state == "release_pending" {
+            self.conn().execute(
+                "UPDATE orders SET state = 'leased', release_requested_at = NULL, release_reason = NULL WHERE id = ?1",
+                [order.id],
+            )?;
+            self.cancel_release_job(
+                &order,
+                "The worker called again, so the release is off and the worker is still running. Call next.",
+                now,
+            )?;
+            self.event(
+                Some(order.item_id),
+                "release_cancelled",
+                json!({ "order": tok, "why": "its worker called" }),
+            )?;
+        }
+        self.order_by_id(order.id)
+    }
+
+    fn step_action(&self, item: &Item, step: &str) -> Result<(pipeline::Step, Action)> {
+        let ir = self.item_rules(item)?;
+        let s = ir
+            .pipeline
+            .step(step)
+            .ok_or_else(|| anyhow!("{}'s pipeline has no step {step}", item.key))?
+            .clone();
+        let name = s
+            .action
+            .clone()
+            .ok_or_else(|| anyhow!("step {step} names no action"))?;
+        let action = ir
+            .rules
+            .actions()
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| anyhow!("there's no action {name} in the item's rules"))?;
+        Ok((s, action))
+    }
+
+    /// `brief`: the instructions, why the item is here, where to work and the
+    /// answer schema.
+    pub fn brief(&self, tok: &str) -> Result<Value> {
+        let now = self.now();
+        let order = self.tx(|| self.worker_call(tok, now))?;
+        let item = self.item_by_id(order.item_id)?;
+        let (step, action) = self.step_action(&item, &order.step)?;
+        let max = max_attempts(&step);
+        let attempt = item.step_attempts + 1;
+        let entry = self.entry_view(order.entry_id)?;
+        let entry_text = entry_text(&entry, &order.step, attempt, max);
+        let (fields, last_verified): (String, Option<String>) = self.conn().query_row(
+            "SELECT fields, last_verified_commit FROM items WHERE id = ?1",
+            [item.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let workdir = item.worktree.clone().unwrap_or_default();
+        let base_branch = self.project.config.base_branch.clone();
+        let repo = git::Safe::worktree(&self.project.repo.common_dir, &self.main_toplevel());
+        let branch = item.branch.clone().unwrap_or_default();
+        let tip = repo.try_run(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ]);
+        let short = |c: &str| c.chars().take(12).collect::<String>();
+        let base = item.base_commit.clone().unwrap_or_default();
+        let review_range = match tip.as_deref() {
+            Some(t) if t != base => format!(
+                "the change on branch {branch} from {} to {} (`git diff {} {}`)",
+                short(&base),
+                short(t),
+                short(&base),
+                short(t)
+            ),
+            Some(_) => format!(
+                "branch {branch}, which has no commits beyond {base_branch} yet ({})",
+                short(&base)
+            ),
+            None => format!("branch {branch}, which doesn't exist yet"),
+        };
+        let last_verified_commit = match (&last_verified, &tip) {
+            (Some(v), _) => short(v),
+            (None, Some(t)) => format!("{} (the branch tip)", short(t)),
+            (None, None) => "nothing yet".to_string(),
+        };
+        let leftovers = if order.generation > 1 || item.step_attempts > 0 {
+            format!(
+                "An earlier attempt at this step may have left changes in {workdir}; look at `git status` there before you start."
+            )
+        } else {
+            String::new()
+        };
+        let values: Vec<(&str, String)> = vec![
+            ("item.key", item.key.clone()),
+            ("item.title", item.title.clone()),
+            ("item.body", item.body.clone()),
+            ("item.fields", fields),
+            ("workdir", workdir.clone()),
+            ("base_branch", base_branch),
+            ("base_commit", short(&base)),
+            ("last_verified_commit", last_verified_commit),
+            ("review_range", review_range),
+            ("entry", entry_text.clone()),
+            ("leftovers", leftovers),
+            ("untrusted", String::new()),
+        ];
+        let instructions = render(&action.brief, &values);
+        Ok(json!({
+            "order": tok,
+            "item": item.key,
+            "step": order.step,
+            "role": step.role,
+            "workdir": workdir,
+            "workdir_exists": Path::new(&workdir).is_dir(),
+            "instructions": instructions,
+            "why_here": entry_text,
+            "entry": entry,
+            "attempt": attempt,
+            "max_attempts": max,
+            "results": action.results,
+            "result_field": action.result_field,
+            "answer_schema": action.schema,
+            "rules": "Use only brief, item_detail, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat between them; an order that hears nothing for two hours is given to someone else.",
+        }))
+    }
+
+    fn entry_view(&self, entry_id: Option<i64>) -> Result<Value> {
+        let Some(id) = entry_id else {
+            return Ok(Value::Null);
+        };
+        let row: Option<(String, Option<String>, String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT step, from_step, result, kind, payload FROM entries WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None => Value::Null,
+            Some((step, from, result, kind, payload)) => json!({
+                "step": step,
+                "from_step": from,
+                "result": result,
+                "kind": kind,
+                "payload": serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null),
+            }),
+        })
+    }
+
+    /// `submit`: checks the answer against the action's schema, records it and
+    /// routes the item. The same answer twice gets the same result.
+    pub fn submit(&self, tok: &str, answer: &Value) -> Result<Value> {
+        let now = self.now();
+        let (token_id, generation) = parse_token(tok)?;
+        let order = self
+            .order_by_token(&token_id)?
+            .ok_or_else(|| anyhow!("there's no order {tok}; check the token in your prompt"))?;
+        if order.state == "submitted" && order.generation == generation {
+            let same = order
+                .answer
+                .as_deref()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .is_some_and(|a| &a == answer);
+            if !same {
+                bail!(
+                    "this order already has an answer, and a second, different one isn't taken. Stop here"
+                );
+            }
+            let item = self.item_by_id(order.item_id)?;
+            return Ok(json!({
+                "status": "routed",
+                "repeat": true,
+                "item": item.key,
+                "result": order.result,
+                "step": item.step,
+                "waiting_on": self.waiting_on(&item)?,
+                "rule": "This answer was recorded already. Your work on this order is done; stop here.",
+            }));
+        }
+        let order = self.tx(|| self.worker_call(tok, now))?;
+        let item = self.item_by_id(order.item_id)?;
+        let (step, action) = self.step_action(&item, &order.step)?;
+        let errors = schema_errors(&action.schema, answer)?;
+        if !errors.is_empty() {
+            return Ok(json!({
+                "status": "invalid",
+                "errors": errors,
+                "rule": "Fix these and call submit again with the same token. The order is still yours.",
+            }));
+        }
+        let result = answer[&action.result_field]
+            .as_str()
+            .ok_or_else(|| anyhow!("the answer has no `{}`", action.result_field))?
+            .to_string();
+        if !action.results.contains(&result) {
+            bail!(
+                "`{result}` isn't one of this action's results: {}",
+                action.results.join(", ")
+            );
+        }
+        if step.verify.as_ref().is_some_and(|v| !v.is_empty()) {
+            bail!(
+                "step {} verifies its work, which EO Mini does from slice 4",
+                step.id
+            );
+        }
+        self.tx(|| {
+            let current = self.order_by_id(order.id)?;
+            if current.generation != generation
+                || !matches!(current.state.as_str(), "leased" | "release_pending" | "open")
+            {
+                bail!("this order was handed to someone else just now; stop working on it");
+            }
+            let item = self.item_by_id(order.item_id)?;
+            if item.state != "open" || item.step.as_deref() != Some(order.step.as_str()) {
+                self.conn().execute(
+                    "UPDATE orders SET state = 'fenced', ended_at = ?1 WHERE id = ?2",
+                    params![now, order.id],
+                )?;
+                bail!("this order's item moved on, so the answer isn't taken. Stop working on it");
+            }
+            self.conn().execute(
+                "UPDATE orders SET state = 'submitted', answer = ?1, answer_generation = ?2, result = ?3,
+                    release_requested_at = NULL, ended_at = ?4
+                 WHERE id = ?5",
+                params![answer.to_string(), generation, result, now, order.id],
+            )?;
+            self.cancel_release_job(&current, "The worker submitted; call next.", now)?;
+            self.end_lease(&current, "submitted", false, now)?;
+            self.event(
+                Some(order.item_id),
+                "submitted",
+                json!({ "order": tok, "result": result }),
+            )?;
+            let kind = if result == "changes_requested" {
+                "changes_requested"
+            } else {
+                "handoff"
+            };
+            let mut payload = answer.clone();
+            payload["order"] = json!(tok);
+            self.route(order.item_id, &order.step, &result, kind, payload)
+        })?;
+        let _ = self.tick_at(self.now());
+        let item = self.item_by_id(order.item_id)?;
+        Ok(json!({
+            "status": "routed",
+            "item": item.key,
+            "result": result,
+            "step": item.step,
+            "waiting_on": self.waiting_on(&item)?,
+            "rule": "Your work on this order is done. Stop here and report back in a line.",
+        }))
+    }
+
+    /// `ask`: ends the order as `needs_input`, so the person decides.
+    pub fn ask(&self, tok: &str, question: &str) -> Result<Value> {
+        let question = question.trim();
+        if question.is_empty() {
+            bail!("ask needs the question for the person");
+        }
+        let now = self.now();
+        let item_id = self.tx(|| {
+            let order = self.worker_call(tok, now)?;
+            let item = self.item_by_id(order.item_id)?;
+            if item.state != "open" || item.step.as_deref() != Some(order.step.as_str()) {
+                self.conn().execute(
+                    "UPDATE orders SET state = 'fenced', ended_at = ?1 WHERE id = ?2",
+                    params![now, order.id],
+                )?;
+                bail!("this order's item moved on. Stop working on it");
+            }
+            self.conn().execute(
+                "UPDATE orders SET state = 'asked', answer = ?1, answer_generation = generation,
+                    result = ?2, ended_at = ?3 WHERE id = ?4",
+                params![
+                    json!({ "question": question }).to_string(),
+                    pipeline::NEEDS_INPUT,
+                    now,
+                    order.id
+                ],
+            )?;
+            self.cancel_release_job(
+                &order,
+                "The worker asked the person a question; call next.",
+                now,
+            )?;
+            self.end_lease(&order, "asked", false, now)?;
+            self.event(
+                Some(order.item_id),
+                "asked",
+                json!({ "order": tok, "question": question }),
+            )?;
+            self.route(
+                order.item_id,
+                &order.step,
+                pipeline::NEEDS_INPUT,
+                "handoff",
+                json!({ "question": question, "order": tok, "order_id": order.id }),
+            )?;
+            Ok(order.item_id)
+        })?;
+        let item = self.item_by_id(item_id)?;
+        let decision: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT id FROM decisions WHERE item_id = ?1 AND state IN ('pending', 'relayed')
+                 ORDER BY created_at DESC LIMIT 1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json!({
+            "status": "asked",
+            "item": item.key,
+            "decision_id": decision,
+            "step": item.step,
+            "rule": "Stop here. The person answers, and the item comes back to a worker with their answer.",
+        }))
+    }
+
+    /// `heartbeat`: renews the lease. Optional; leases measure silence.
+    pub fn heartbeat(&self, tok: &str) -> Result<Value> {
+        let now = self.now();
+        self.tx(|| self.worker_call(tok, now))?;
+        Ok(json!({
+            "status": "ok",
+            "lease_expires_at": ids::format_ms(now + LEASE_MS),
+        }))
+    }
+
+    // ---- release ---------------------------------------------------------------
+
+    /// `release`: gives an order back. Harmless on an order that already
+    /// ended. Deferred while its worker may still be at work.
+    pub fn release(&self, tok: &str, reason: Option<&str>) -> Result<Value> {
+        let now = self.now();
+        let (token_id, generation) = parse_token(tok)?;
+        let order = self
+            .order_by_token(&token_id)?
+            .ok_or_else(|| anyhow!("there's no order {tok}"))?;
+        let item = self.item_by_id(order.item_id)?;
+        let nothing = |message: String| json!({ "status": "nothing_to_do", "item": item.key, "order": tok, "message": message, "rule": "Call next." });
+        if generation < order.generation {
+            return Ok(nothing(format!(
+                "{tok} was handed on already, as {}; there's nothing to release.",
+                token(&order.token_id, order.generation)
+            )));
+        }
+        if generation > order.generation {
+            bail!("{tok} isn't a token EO Mini gave out");
+        }
+        match order.state.as_str() {
+            "leased" => {}
+            "release_pending" => return self.pending_answer(&order, &item.key, now),
+            "open" => {
+                return Ok(nothing(
+                    "That order is already waiting to be offered again.".to_string(),
+                ));
+            }
+            s => {
+                return Ok(nothing(format!(
+                    "That order already ended ({s}), so there's nothing to release."
+                )));
+            }
+        }
+        let started = self.live_lease(&order)?.map(|(_, s)| s).unwrap_or(0);
+        let quiet_since = order.last_worker_call_at.unwrap_or(0).max(started);
+        if quiet_since + QUIET_MS > now {
+            self.tx(|| {
+                let n = self.conn().execute(
+                    "UPDATE orders SET state = 'release_pending', release_requested_at = ?1, release_reason = ?2
+                     WHERE id = ?3 AND state = 'leased' AND generation = ?4",
+                    params![now, reason, order.id, generation],
+                )?;
+                if n == 0 {
+                    bail!("the order changed just now; call next");
+                }
+                let job = ids::random_id("j_", 12);
+                self.conn().execute(
+                    "INSERT INTO jobs (id, item_id, order_id, kind, spec, state, not_before, result_path, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8)",
+                    params![
+                        job,
+                        order.item_id,
+                        order.id,
+                        RELEASE_JOB,
+                        json!({ "order": tok, "step": order.step }).to_string(),
+                        quiet_since + QUIET_MS,
+                        jobs::result_path(&self.data_dir, &job).to_string_lossy(),
+                        now
+                    ],
+                )?;
+                self.event(
+                    Some(order.item_id),
+                    "release_deferred",
+                    json!({ "order": tok, "job": job, "reason": reason }),
+                )?;
+                Ok(())
+            })?;
+            let order = self.order_by_id(order.id)?;
+            return self.pending_answer(&order, &item.key, now);
+        }
+        self.tx(|| {
+            let current = self.order_by_id(order.id)?;
+            if current.state != "leased" || current.generation != generation {
+                bail!("the order changed just now; call next");
+            }
+            self.end_lease(&current, "released", true, now)?;
+            self.event(
+                Some(order.item_id),
+                "released",
+                json!({ "order": tok, "reason": reason }),
+            )?;
+            self.count_failed_attempt(order.id, "the driver released it without an answer")
+        })?;
+        let _ = self.tick_at(self.now());
+        let item = self.item_by_id(order.item_id)?;
+        Ok(json!({
+            "status": "released",
+            "item": item.key,
+            "order": tok,
+            "step": item.step,
+            "waiting_on": self.waiting_on(&item)?,
+            "rule": "Call next.",
+        }))
+    }
+
+    fn pending_answer(&self, order: &Order, key: &str, now: i64) -> Result<Value> {
+        let (job, at): (String, i64) = self.conn().query_row(
+            "SELECT id, not_before FROM jobs WHERE order_id = ?1 AND kind = ?2 AND state = 'queued'
+             ORDER BY created_at DESC LIMIT 1",
+            params![order.id, RELEASE_JOB],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(json!({
+            "status": "release_pending",
+            "kind": "release_pending",
+            "contract": CONTRACT,
+            "item": key,
+            "order": token(&order.token_id, order.generation),
+            "job": job,
+            "applies_in": span(at - now),
+            "rule": format!(
+                "The worker may still be at work, so EO Mini applies the release once it has been quiet for 3 minutes. {}",
+                job_wait_rule(&job)
+            ),
+        }))
+    }
+
+    /// Open items whose owner's session is gone, or that have no owner.
+    pub fn orphaned(&self) -> Result<Vec<String>> {
+        self.store.orphaned()
+    }
+}
+
+fn lowercase_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Fills `{{ name }}` placeholders. Unknown ones stay as they are.
+pub fn render(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        match values.iter().find(|(n, _)| *n == name) {
+            Some((_, v)) => out.push_str(v),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    // Empty placeholders on their own lines leave runs of blank lines.
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out
+}
+
+/// "Why you're here", in sentences, from an entry.
+pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> String {
+    let p = &entry["payload"];
+    let from = entry["from_step"].as_str();
+    let result = entry["result"].as_str().unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    match entry["kind"].as_str().unwrap_or_default() {
+        "first_run" => lines.push(format!("This is the item's first step, {step}.")),
+        "changes_requested" => {
+            lines.push(format!(
+                "The reviewer at {} asked for changes:",
+                from.unwrap_or("review")
+            ));
+            for c in p["changes"].as_array().into_iter().flatten() {
+                if let Some(c) = c.as_str() {
+                    lines.push(format!("- {c}"));
+                }
+            }
+            if let Some(s) = p["summary"].as_str() {
+                lines.push(format!("Their summary: {s}"));
+            }
+        }
+        "answer" => {
+            if let Some(q) = p["question"].as_str() {
+                lines.push(format!("A worker asked the person: {q}"));
+            }
+            lines.push(format!("The person chose `{result}`."));
+            if let Some(a) = p["answer"].as_str() {
+                lines.push(format!("Their answer: {a}"));
+            }
+        }
+        "retry" => {
+            lines.push(format!("The person asked to try {step} again."));
+            if let Some(a) = p["answer"].as_str() {
+                lines.push(format!("They said: {a}"));
+            }
+        }
+        "rework" => {
+            lines.push("The person asked for rework.".to_string());
+            if let Some(a) = p["answer"].as_str() {
+                lines.push(format!("Their instructions: {a}"));
+            }
+        }
+        _ => {
+            match from {
+                Some(f) => lines.push(format!("{f} finished with `{result}`.")),
+                None => lines.push(format!("The item arrived here with `{result}`.")),
+            }
+            for k in ["summary", "comment", "why", "notes"] {
+                if let Some(s) = p[k].as_str() {
+                    lines.push(s.to_string());
+                }
+            }
+        }
+    }
+    if attempt > 1 {
+        match max {
+            Some(m) => lines.push(format!(
+                "This is attempt {attempt} of {m} at {step}; the earlier ones ended without moving on."
+            )),
+            None => lines.push(format!("This is attempt {attempt} at {step}.")),
+        }
+    }
+    lines.join("\n")
+}
+
+/// The ways `answer` breaks `schema`, one sentence each.
+pub fn schema_errors(schema: &Value, answer: &Value) -> Result<Vec<String>> {
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|e| anyhow!("the action's answer schema can't be used: {e}"))?;
+    Ok(validator
+        .iter_errors(answer)
+        .map(|e| {
+            let at = e.instance_path().to_string();
+            if at.is_empty() {
+                e.to_string()
+            } else {
+                format!("{at}: {e}")
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens() {
+        assert_eq!(parse_token("t_abc.3").unwrap(), ("t_abc".to_string(), 3));
+        assert!(parse_token("t_abc").is_err());
+        assert!(parse_token("t_abc.0").is_err());
+        assert!(parse_token("x_abc.1").is_err());
+        assert_eq!(token("t_abc", 2), "t_abc.2");
+    }
+
+    #[test]
+    fn renders_placeholders() {
+        let out = render(
+            "Hi {{ item.key }}.\n\n{{leftovers}}\n\nBye {{nope}}",
+            &[("item.key", "APP-1".into()), ("leftovers", String::new())],
+        );
+        assert_eq!(out, "Hi APP-1.\n\nBye {{nope}}");
+    }
+
+    #[test]
+    fn spans() {
+        assert_eq!(span(40_000), "40s");
+        assert_eq!(span(150_000), "3m");
+        assert_eq!(ago(10_000, None), "never");
+    }
+
+    #[test]
+    fn hosts() {
+        assert_eq!(Host::from_client(Some("claude-code")), Host::ClaudeCode);
+        assert_eq!(Host::from_client(Some("codex-mcp-client")), Host::Codex);
+        assert_eq!(Host::from_client(None), Host::Other);
+    }
+
+    #[test]
+    fn schema_errors_are_listed() {
+        let schema = json!({ "type": "object", "required": ["result"], "properties": { "result": { "enum": ["a"] } } });
+        assert!(
+            schema_errors(&schema, &json!({ "result": "a" }))
+                .unwrap()
+                .is_empty()
+        );
+        let errs = schema_errors(&schema, &json!({ "result": "b" })).unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].starts_with("/result"), "{errs:?}");
+    }
+}

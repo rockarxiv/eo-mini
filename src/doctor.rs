@@ -148,6 +148,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                     path.display()
                 )));
                 job_checks(&path, checks);
+                order_checks(&path, checks);
             }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(
                 format!("the store is at schema {from}; this eom needs {SCHEMA_VERSION}"),
@@ -221,6 +222,40 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "eom/ has uncommitted changes; new items use the committed rules",
             "Commit eom/ when the changes are ready.",
         ));
+    }
+}
+
+/// Leases that ran out without anyone noticing, and items whose agent
+/// session ended (slice 3).
+fn order_checks(store_path: &Path, checks: &mut Vec<Check>) {
+    let Ok(store) = Store::open_read_only(store_path) else {
+        return;
+    };
+    let now = crate::ids::now_ms();
+    let late: Vec<String> = store
+        .conn()
+        .prepare(
+            "SELECT o.token_id || '.' || o.generation FROM leases l JOIN orders o ON o.id = l.order_id
+             WHERE l.ended_at IS NULL AND l.expires_at <= ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([now], |r| r.get(0))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    if !late.is_empty() {
+        checks.push(warn(
+            format!("{} order lease(s) ran out: {}", late.len(), late.join(", ")),
+            "EO Mini offers them again on its next check; open the agent session and call next.",
+        ));
+    }
+    match store.orphaned() {
+        Ok(o) if !o.is_empty() => checks.push(warn(
+            format!("the agent session driving {} ended", o.join(", ")),
+            "The next agent session to call next picks them up.",
+        )),
+        Ok(_) => checks.push(ok("every open item has a live agent session")),
+        Err(_) => {}
     }
 }
 

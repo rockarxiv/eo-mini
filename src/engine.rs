@@ -42,6 +42,8 @@ pub struct Engine {
     pub data_dir: PathBuf,
     /// The eom binary that runs jobs.
     pub eom_bin: PathBuf,
+    /// A fixed time for tests of leases and releases; `None` uses the clock.
+    pub clock: std::cell::Cell<Option<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +188,8 @@ pub struct ProjectStatus {
     pub pending_decisions: Vec<PendingDecision>,
     pub recently_ended: Vec<Ended>,
     pub running_jobs: Vec<JobView>,
+    /// Open items whose agent session ended; the next session to call `next` picks them up.
+    pub orphaned: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,9 +248,9 @@ fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 }
 
 /// The pipeline and rules an item runs on.
-struct ItemRules {
-    rules: Rules,
-    pipeline: Pipeline,
+pub(crate) struct ItemRules {
+    pub(crate) rules: Rules,
+    pub(crate) pipeline: Pipeline,
 }
 
 impl Engine {
@@ -267,14 +271,20 @@ impl Engine {
             store,
             data_dir,
             eom_bin,
+            clock: std::cell::Cell::new(None),
         })
+    }
+
+    /// Now, in milliseconds: the test clock when one is set.
+    pub fn now(&self) -> i64 {
+        self.clock.get().unwrap_or_else(ids::now_ms)
     }
 
     pub fn jobs_dir(&self) -> PathBuf {
         jobs::dir(&self.data_dir)
     }
 
-    fn conn(&self) -> &Connection {
+    pub(crate) fn conn(&self) -> &Connection {
         self.store.conn()
     }
 
@@ -288,7 +298,7 @@ impl Engine {
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction.
-    fn tx<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn tx<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn().execute_batch("BEGIN IMMEDIATE")?;
         match f() {
             Ok(v) => {
@@ -305,7 +315,7 @@ impl Engine {
         }
     }
 
-    fn event(&self, item_id: Option<i64>, kind: &str, data: Value) -> Result<()> {
+    pub(crate) fn event(&self, item_id: Option<i64>, kind: &str, data: Value) -> Result<()> {
         self.store.append_event(item_id, kind, &data)?;
         Ok(())
     }
@@ -314,7 +324,7 @@ impl Engine {
 
     /// Records the host session this process runs under, or finds its row.
     pub fn register_driver(&self, host: Option<&proc::Info>) -> Result<String> {
-        let now = ids::now_ms();
+        let now = self.now();
         let (pid, start, name) = match host {
             Some(h) => (Some(h.pid as i64), Some(h.start), Some(h.name.clone())),
             None => (None, None, None),
@@ -360,7 +370,7 @@ impl Engine {
             .ok_or_else(|| anyhow!("there's no item {key}; `eom status` lists them"))
     }
 
-    fn item_by_id(&self, id: i64) -> Result<Item> {
+    pub(crate) fn item_by_id(&self, id: i64) -> Result<Item> {
         Ok(self.conn().query_row(
             &format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"),
             [id],
@@ -368,7 +378,7 @@ impl Engine {
         )?)
     }
 
-    fn item_rules(&self, item: &Item) -> Result<ItemRules> {
+    pub(crate) fn item_rules(&self, item: &Item) -> Result<ItemRules> {
         let id = item
             .snapshot_id
             .ok_or_else(|| anyhow!("{} has no rules recorded", item.key))?;
@@ -513,7 +523,7 @@ impl Engine {
                 .set_meta("next_item_number", &(n + 1).to_string())?;
             let worktree = top.join(WORKTREES_DIR).join("worktrees").join(&key);
             let branch = format!("eom/{key}");
-            let now = ids::now_ms();
+            let now = self.now();
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
                     request_id, branch, worktree_path, base_commit, created_at, updated_at)
@@ -565,7 +575,7 @@ impl Engine {
     }
 
     /// Routes an item from `from` by `result`.
-    fn route(
+    pub(crate) fn route(
         &self,
         item_id: i64,
         from: &str,
@@ -584,7 +594,7 @@ impl Engine {
         let Some(target) = step.routes.get(result) else {
             self.conn().execute(
                 "UPDATE items SET parked = 1, updated_at = ?1 WHERE id = ?2",
-                params![ids::now_ms(), item_id],
+                params![self.now(), item_id],
             )?;
             self.event(
                 Some(item_id),
@@ -601,7 +611,96 @@ impl Engine {
         } else {
             target.clone()
         };
+        // The loop limits (plan §5). The exhausted results themselves are
+        // never limited, so routing by them can't loop.
+        if result != pipeline::ATTEMPTS_EXHAUSTED && result != pipeline::CYCLES_EXHAUSTED {
+            if target == from {
+                if let Some(max) = max_attempts(step)
+                    && item.step_attempts + 1 >= i64::from(max)
+                {
+                    return self.route(
+                        item_id,
+                        from,
+                        pipeline::ATTEMPTS_EXHAUSTED,
+                        "handoff",
+                        json!({
+                            "why": format!("{from} ran {max} times without moving on"),
+                            "last_result": result,
+                            "last": payload,
+                        }),
+                    );
+                }
+            } else if is_backward(&ir.pipeline, from, &target)
+                && item.cycles + 1 > i64::from(ir.pipeline.max_cycles())
+            {
+                return self.route(
+                    item_id,
+                    from,
+                    pipeline::CYCLES_EXHAUSTED,
+                    "handoff",
+                    json!({
+                        "why": format!(
+                            "the item went back {} times since the person last decided",
+                            ir.pipeline.max_cycles()
+                        ),
+                        "last_result": result,
+                        "would_go_to": target,
+                        "last": payload,
+                    }),
+                );
+            }
+        }
         self.enter(item_id, Some(from), &target, result, kind, payload)
+    }
+
+    /// An order ended without an answer (released or expired): it counts as
+    /// an attempt (plan §5). The order goes back to be offered again, or, when
+    /// the step is out of attempts, ends and the item routes on. Runs inside a
+    /// transaction.
+    pub(crate) fn count_failed_attempt(&self, order_id: i64, why: &str) -> Result<()> {
+        let (item_id, step): (i64, String) = self.conn().query_row(
+            "SELECT item_id, step FROM orders WHERE id = ?1",
+            [order_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let item = self.item_by_id(item_id)?;
+        let now = self.now();
+        if item.state != "open" || item.step.as_deref() != Some(step.as_str()) {
+            self.conn().execute(
+                "UPDATE orders SET state = 'fenced', ended_at = ?1 WHERE id = ?2",
+                params![now, order_id],
+            )?;
+            return Ok(());
+        }
+        let ir = self.item_rules(&item)?;
+        let attempts = item.step_attempts + 1;
+        let max = ir.pipeline.step(&step).and_then(max_attempts);
+        if max.is_some_and(|m| attempts >= i64::from(m)) {
+            self.conn().execute(
+                "UPDATE orders SET state = 'released', ended_at = ?1 WHERE id = ?2",
+                params![now, order_id],
+            )?;
+            self.route(
+                item_id,
+                &step,
+                pipeline::ATTEMPTS_EXHAUSTED,
+                "handoff",
+                json!({
+                    "why": format!(
+                        "{step} was offered {} times and ended each time without an answer; the last time {why}",
+                        max.unwrap_or_default()
+                    ),
+                }),
+            )
+        } else {
+            self.conn().execute(
+                "UPDATE items SET step_attempts = ?1, updated_at = ?2 WHERE id = ?3",
+                params![attempts, now, item_id],
+            )?;
+            self.conn()
+                .execute("UPDATE orders SET state = 'open' WHERE id = ?1", [order_id])?;
+            Ok(())
+        }
     }
 
     /// Puts an item on step `to` and starts what that step does.
@@ -621,7 +720,6 @@ impl Engine {
             .step(to)
             .ok_or_else(|| anyhow!("{}'s pipeline has no step {to}", item.key))?
             .clone();
-        let index = |id: &str| ir.pipeline.steps.iter().position(|s| s.id == id);
         let step_attempts = if item.step.as_deref() == Some(to) {
             item.step_attempts + 1
         } else {
@@ -630,12 +728,12 @@ impl Engine {
         let from_kind = from.and_then(|f| ir.pipeline.step(f)).and_then(Step::kind);
         let cycles = if from_kind == Some(Kind::Person) {
             0
-        } else if matches!((from.and_then(index), index(to)), (Some(a), Some(b)) if b < a) {
+        } else if from.is_some_and(|f| is_backward(&ir.pipeline, f, to)) {
             item.cycles + 1
         } else {
             item.cycles
         };
-        let now = ids::now_ms();
+        let now = self.now();
         self.conn().execute(
             "UPDATE items SET step = ?1, return_step = ?2, step_attempts = ?3, cycles = ?4,
                 parked = 0, updated_at = ?5 WHERE id = ?6",
@@ -670,7 +768,10 @@ impl Engine {
                 )?;
             }
             Some(Kind::Person) => {
-                let results = step.results.clone().unwrap_or_default();
+                let results = applicable_results(&step.results.clone().unwrap_or_default(), &item);
+                let worker_question = (result == pipeline::NEEDS_INPUT)
+                    .then(|| payload["question"].as_str().map(str::to_string))
+                    .flatten();
                 let question = step.question.clone().unwrap_or_else(|| {
                     format!(
                         "{} is waiting at {}. Choose one of: {}.",
@@ -681,9 +782,18 @@ impl Engine {
                 });
                 let id = ids::random_id("d_", 8);
                 self.conn().execute(
-                    "INSERT INTO decisions (id, item_id, step, question, results, state, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-                    params![id, item_id, step.id, question, json!(results).to_string(), now],
+                    "INSERT INTO decisions (id, item_id, step, order_id, question, worker_question, results, state, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                    params![
+                        id,
+                        item_id,
+                        step.id,
+                        payload["order_id"].as_i64(),
+                        question,
+                        worker_question,
+                        json!(results).to_string(),
+                        now
+                    ],
                 )?;
                 self.event(
                     Some(item_id),
@@ -723,7 +833,7 @@ impl Engine {
         reason: Option<&str>,
         cleanup_not_before: i64,
     ) -> Result<()> {
-        let now = ids::now_ms();
+        let now = self.now();
         self.conn().execute(
             "UPDATE items SET state = 'done', outcome = ?1, ended_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![outcome, now, item.id],
@@ -810,7 +920,7 @@ impl Engine {
             "step": step,
             "input": input,
         });
-        let now = ids::now_ms();
+        let now = self.now();
         self.conn().execute(
             "INSERT INTO jobs (id, item_id, kind, spec, state, not_before, safe_to_repeat,
                 time_limit_secs, result_path, created_at)
@@ -861,7 +971,7 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.cleanup.clone())
             .unwrap_or_else(|| vec!["worktree".to_string()]);
-        let now = ids::now_ms();
+        let now = self.now();
         let mut to_kill: Vec<u32> = Vec::new();
         let mut not_before = now;
         self.tx(|| {
@@ -959,15 +1069,29 @@ impl Engine {
         answer: Option<&str>,
         channel: &str,
     ) -> Result<Decided> {
-        let row: Option<(i64, String, String, String)> = self
+        self.decide_as(id, result, answer, channel, None, None)
+    }
+
+    /// Records a decision with the person's words quoted and the driver that
+    /// relayed it, when it came through `decide`.
+    pub fn decide_as(
+        &self,
+        id: &str,
+        result: &str,
+        answer: Option<&str>,
+        channel: &str,
+        quote: Option<&str>,
+        driver: Option<&str>,
+    ) -> Result<Decided> {
+        let row: Option<(i64, String, String, String, Option<String>)> = self
             .conn()
             .query_row(
-                "SELECT item_id, step, results, state FROM decisions WHERE id = ?1",
+                "SELECT item_id, step, results, state, worker_question FROM decisions WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((item_id, step, results, state)) = row else {
+        let Some((item_id, step, results, state, worker_question)) = row else {
             bail!("there's no decision {id}; `eom status` lists the ones waiting");
         };
         let results: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
@@ -984,9 +1108,10 @@ impl Engine {
         }
         self.tx(|| {
             let changed = self.conn().execute(
-                "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4
+                "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4,
+                    quote = ?6, decided_by_driver_id = ?7
                  WHERE id = ?5 AND state IN ('pending', 'relayed')",
-                params![result, answer, channel, ids::now_ms(), id],
+                params![result, answer, channel, self.now(), id, quote, driver],
             )?;
             if changed == 0 {
                 bail!("decision {id} was made by someone else just now");
@@ -994,16 +1119,29 @@ impl Engine {
             self.event(
                 Some(item_id),
                 "decided",
-                json!({ "decision": id, "result": result, "channel": channel }),
+                json!({ "decision": id, "result": result, "channel": channel, "quote": quote }),
             )?;
             let item = self.item_by_id(item_id)?;
             if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
+                let kind = if worker_question.is_some() {
+                    "answer"
+                } else if result == "rework" {
+                    "rework"
+                } else if result == "retry" {
+                    "retry"
+                } else {
+                    "handoff"
+                };
                 self.route(
                     item_id,
                     &step,
                     result,
-                    "decision",
-                    json!({ "decision": id, "answer": answer }),
+                    kind,
+                    json!({
+                        "decision": id,
+                        "answer": answer,
+                        "question": worker_question,
+                    }),
                 )?;
             }
             Ok(())
@@ -1135,6 +1273,7 @@ impl Engine {
             pending_decisions: self.store.pending_decisions()?,
             recently_ended,
             running_jobs: self.job_views(None, true)?,
+            orphaned: self.orphaned()?,
         })
     }
 
@@ -1162,11 +1301,12 @@ impl Engine {
     /// Finishes jobs that ended, notices the ones whose process is gone or
     /// that ran past their limit, and starts the ones that are due.
     pub fn tick(&self) -> Result<Tick> {
-        self.tick_at(ids::now_ms())
+        self.tick_at(self.now())
     }
 
     pub fn tick_at(&self, now: i64) -> Result<Tick> {
         let mut t = Tick::default();
+        self.sweep_orders(now)?;
         for job in self.jobs_in("running")? {
             if let Some(res) = jobs::read_result(&self.data_dir, &job.id) {
                 if self.finish_job(&job, &res)? {
@@ -1256,7 +1396,7 @@ impl Engine {
             let changed = self.conn().execute(
                 "UPDATE jobs SET state = ?1, exit_status = ?2, result = ?3, ended_at = ?4
                  WHERE id = ?5 AND state = 'running'",
-                params![state, res.exit_status, result, ids::now_ms(), job.id],
+                params![state, res.exit_status, result, self.now(), job.id],
             )?;
             if changed == 0 {
                 return Ok(false);
@@ -1275,7 +1415,7 @@ impl Engine {
                         item_id,
                         &step,
                         &result,
-                        "script",
+                        "handoff",
                         json!({ "job": job.id, "comment": comment, "entry": entry }),
                     )?;
                 }
@@ -1327,7 +1467,9 @@ impl Engine {
         let due: Vec<Job> = self
             .jobs_in("queued")?
             .into_iter()
-            .filter(|j| j.not_before.is_none_or(|t| t <= now))
+            .filter(|j| {
+                j.kind != crate::orders::RELEASE_JOB && j.not_before.is_none_or(|t| t <= now)
+            })
             .collect();
         if due.is_empty() {
             return Ok(Vec::new());
@@ -1399,8 +1541,8 @@ impl Engine {
 fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     for s in &pipeline.steps {
         match s.kind() {
-            Some(Kind::Agent) => bail!(
-                "pipeline `{name}` has agent steps (`{}`), which EO Mini runs from slice 3. Use the `try` pipeline for now",
+            Some(Kind::Agent) if s.verify.as_ref().is_some_and(|v| !v.is_empty()) => bail!(
+                "pipeline `{name}` verifies the work at `{}`, and EO Mini makes commits and verifies them from slice 4. Use the `try` pipeline for now",
                 s.id
             ),
             Some(Kind::Watch) => bail!(
@@ -1445,4 +1587,47 @@ pub fn archives(common_dir: &Path, toplevel: &Path) -> Vec<(String, i64)> {
             Some((r.to_string(), t.parse().ok()?))
         })
         .collect()
+}
+
+/// How many times a step may run in a row (plan §5): its own `max_attempts`,
+/// or the default for agent steps.
+pub(crate) fn max_attempts(step: &Step) -> Option<u32> {
+    step.max_attempts.or(match step.kind() {
+        Some(Kind::Agent) => Some(pipeline::DEFAULT_MAX_ATTEMPTS),
+        _ => None,
+    })
+}
+
+/// Whether a route from `from` to `to` is a backward move (plan §5): to an
+/// earlier step, except into a `watch` step. Routes out of a person step and
+/// a step's route to itself are counted elsewhere.
+pub(crate) fn is_backward(p: &Pipeline, from: &str, to: &str) -> bool {
+    let index = |id: &str| p.steps.iter().position(|s| s.id == id);
+    let from_person = p.step(from).and_then(Step::kind) == Some(Kind::Person);
+    let into_watch = p.step(to).and_then(Step::kind) == Some(Kind::Watch);
+    !from_person && !into_watch && matches!((index(from), index(to)), (Some(a), Some(b)) if b < a)
+}
+
+/// The results of a person step that can apply to this item now (plan §5):
+/// `rework` only once a worktree exists; results about pull requests and scan
+/// findings never in phase 1, which has neither.
+pub(crate) fn applicable_results(results: &[String], item: &Item) -> Vec<String> {
+    let has_worktree = item
+        .worktree
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_dir());
+    let keep: Vec<String> = results
+        .iter()
+        .filter(|r| match r.as_str() {
+            "rework" => has_worktree,
+            "finish" | "reopen" | "new_pr" | "allow_finding" => false,
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    if keep.is_empty() {
+        results.to_vec()
+    } else {
+        keep
+    }
 }

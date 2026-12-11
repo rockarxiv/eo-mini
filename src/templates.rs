@@ -2,8 +2,8 @@
 
 pub const MINIMAL: &str = include_str!("../templates/pipelines/minimal.yaml");
 pub const DELIVERY: &str = include_str!("../templates/pipelines/delivery.yaml");
-/// A temporary pipeline for trying slice 2 (worktree, then a person step). It
-/// goes once agent steps run.
+/// A temporary pipeline for trying slice 3 (worktree, then a review step). It
+/// goes once minimal.yaml runs, in slice 4.
 pub const TRY: &str = include_str!("../templates/pipelines/try.yaml");
 
 pub const ACTION_IMPLEMENT: &str = include_str!("../templates/actions/implement.yaml");

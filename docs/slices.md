@@ -52,6 +52,8 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 ### Slice 3. Orders and the driver loop
 
+**Built.** The temporary `try` pipeline is now worktree → review → done, with `needs-attention`; it goes in slice 4. Sealed runs come in a later slice, so `next` has no sealed-run answer yet. Claude Code spawns a general-purpose subagent until the plugin ships EO Mini's own agents in slice 5. The fake driver is `tests/driver.rs`.
+
 **Try it.** In the same plain MCP setup, ask Claude to "call `next` and do what it says" on an item whose pipeline is worktree → review → done. Claude spawns a reviewer subagent with the prompt EO Mini gave, the reviewer reads the branch and submits, and the item reaches `done`. Answer a `needs-attention` question with `eom decide` from a terminal.
 
 **Includes.**

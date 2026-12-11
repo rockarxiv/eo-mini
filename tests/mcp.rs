@@ -1,5 +1,6 @@
 //! `eom mcp` end to end: the MCP handshake, the tool list and its
-//! annotations, and an item made, followed and cancelled through the tools.
+//! annotations, an item made, followed and cancelled through the tools, and
+//! the try pipeline driven to done with next, brief and submit.
 
 mod common;
 
@@ -19,6 +20,10 @@ struct Client {
 
 impl Client {
     fn start(dir: &Path) -> Client {
+        Client::start_as(dir, "test")
+    }
+
+    fn start_as(dir: &Path, client_name: &str) -> Client {
         shared();
         let mut child = Command::new(eom_bin())
             .arg("mcp")
@@ -41,7 +46,7 @@ impl Client {
             json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": { "name": "test", "version": "1" }
+                "clientInfo": { "name": client_name, "version": "1" }
             }),
         );
         assert_eq!(init["serverInfo"]["name"], "eom");
@@ -106,10 +111,17 @@ fn tools_and_their_annotations() {
     assert_eq!(
         names,
         [
+            "ask",
+            "brief",
+            "decide",
+            "heartbeat",
             "item_cancel",
             "item_create",
             "item_detail",
-            "project_status"
+            "next",
+            "project_status",
+            "release",
+            "submit",
         ]
     );
     let ann = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
@@ -118,6 +130,12 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("item_create")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["idempotentHint"], true);
+    assert_eq!(ann("brief")["readOnlyHint"], true);
+    assert_eq!(ann("submit")["idempotentHint"], true);
+    assert_eq!(ann("release")["idempotentHint"], true);
+    for t in ["next", "submit", "ask", "heartbeat", "release", "decide"] {
+        assert_eq!(ann(t)["destructiveHint"], false, "{t}");
+    }
     let create = tools.iter().find(|t| t["name"] == "item_create").unwrap();
     assert!(create["inputSchema"]["properties"]["title"].is_object());
 }
@@ -143,7 +161,7 @@ fn an_item_through_the_tools() {
 
     let (created, err) = c.call(
         "item_create",
-        json!({ "title": "Through MCP", "pipeline": "try", "request_id": "r1" }),
+        json!({ "title": "Through MCP", "pipeline": "hold", "request_id": "r1" }),
     );
     assert!(!err, "{created}");
     assert_eq!(created["key"], "APP-1");
@@ -164,7 +182,7 @@ fn an_item_through_the_tools() {
     // The person answers on the command line.
     let out = eom(&repo.dir, &["decide", &decision, "nope"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(text(&out).contains("finish, abandon"), "{}", text(&out));
+    assert!(text(&out).contains("keep, abandon"), "{}", text(&out));
 
     let (detail, _) = c.call("item_detail", json!({ "key": "APP-1" }));
     assert_eq!(detail["step"], "look");
@@ -208,7 +226,7 @@ fn decide_on_the_command_line_finishes_the_item() {
     let mut c = Client::start(&repo.dir);
     let (created, err) = c.call(
         "item_create",
-        json!({ "title": "Finish me", "pipeline": "try" }),
+        json!({ "title": "Finish me", "pipeline": "hold" }),
     );
     assert!(!err, "{created}");
     let engine = repo.engine();
@@ -216,10 +234,10 @@ fn decide_on_the_command_line_finishes_the_item() {
         step(&engine, "APP-1").as_deref() == Some("look")
     });
     let d = decision(&engine, "APP-1");
-    let out = eom(&repo.dir, &["decide", &d, "finish"]);
+    let out = eom(&repo.dir, &["decide", &d, "keep"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(
-        text(&out).contains("Recorded finish for APP-1"),
+        text(&out).contains("Recorded keep for APP-1"),
         "{}",
         text(&out)
     );
@@ -228,7 +246,97 @@ fn decide_on_the_command_line_finishes_the_item() {
         &repo.dir,
         &["rev-parse", "--verify", "refs/heads/eom/APP-1"],
     );
-    let out = eom(&repo.dir, &["decide", &d, "finish"]);
+    let out = eom(&repo.dir, &["decide", &d, "keep"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("already made"), "{}", text(&out));
+}
+
+#[test]
+fn the_try_pipeline_runs_through_next_brief_and_submit() {
+    let repo = Repo::new(&[]);
+    let mut c = Client::start_as(&repo.dir, "claude-code");
+    let engine = repo.engine();
+
+    let (created, err) = c.call(
+        "item_create",
+        json!({ "title": "Look it over", "pipeline": "try" }),
+    );
+    assert!(!err, "{created}");
+    // While the worktree job runs, next says to wait on it.
+    let (v, _) = c.call("next", json!({}));
+    if v["kind"] == "eom_working" {
+        assert!(v["rule"].as_str().unwrap().contains("eom job wait"), "{v}");
+    }
+    eventually("the review step", || {
+        step(&engine, "APP-1").as_deref() == Some("review")
+    });
+
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+    assert_eq!(v["role"], "reviewer");
+    assert_eq!(v["agent"], "general-purpose");
+    assert_eq!(v["contract"], 1);
+    assert!(
+        v["rule"]
+            .as_str()
+            .unwrap()
+            .contains("completion notification"),
+        "{v}"
+    );
+    let token = v["order"].as_str().unwrap().to_string();
+
+    let (b, err) = c.call("brief", json!({ "order_token": token }));
+    assert!(!err, "{b}");
+    let workdir = repo.worktree("APP-1").canonicalize().unwrap();
+    assert_eq!(
+        std::path::Path::new(b["workdir"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        workdir
+    );
+    assert!(
+        b["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("no commits beyond main"),
+        "{b}"
+    );
+
+    // A bad answer is a tool error that says what to fix.
+    let (bad, err) = c.call(
+        "submit",
+        json!({ "order_token": token, "answer": { "result": "approved" } }),
+    );
+    assert!(err, "{bad}");
+    assert!(bad["error"].as_str().unwrap().contains("summary"), "{bad}");
+
+    let (s, err) = c.call(
+        "submit",
+        json!({ "order_token": token, "answer": { "result": "changes_requested", "summary": "Needs a test.", "changes": ["Add a test"] } }),
+    );
+    assert!(!err, "{s}");
+    assert_eq!(s["step"], "needs-attention");
+
+    let (q, _) = c.call("next", json!({}));
+    assert_eq!(q["kind"], "needs_person", "{q}");
+    // The try pipeline has no rework; all three of its results apply.
+    assert_eq!(q["results"], json!(["retry", "keep", "abandon"]));
+    let id = q["decision_id"].as_str().unwrap();
+    let (e, err) = c.call(
+        "decide",
+        json!({ "decision_id": id, "result": "keep", "quote": "  " }),
+    );
+    assert!(err, "{e}");
+    let (d, err) = c.call(
+        "decide",
+        json!({ "decision_id": id, "result": "keep", "quote": "keep it as it is" }),
+    );
+    assert!(!err, "{d}");
+    assert_eq!(d["rule"], "Call next.");
+    eventually("the worktree to go", || !repo.worktree("APP-1").exists());
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "idle", "{v}");
+    let log = text(&eom(&repo.dir, &["log", "APP-1"]));
+    assert!(log.contains("keep it as it is"), "{log}");
 }

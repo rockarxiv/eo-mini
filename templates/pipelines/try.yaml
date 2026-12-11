@@ -1,24 +1,28 @@
-# A temporary pipeline for trying slice 2: EO Mini makes the item's worktree,
-# then waits for you. Agent steps arrive in slice 3; this file goes then.
-# Answer the decision with `eom decide <id> finish` or `eom decide <id> abandon`.
+# A temporary pipeline for trying slice 3: EO Mini makes the item's worktree,
+# then a reviewer subagent reads the branch and submits. Commits and
+# verification arrive in slice 4, with minimal.yaml; this file goes then.
+# Ask your agent session to "call next and do what it says". Answer a
+# needs-attention question with `eom decide <id> <result>`.
 name: Try (temporary)
 steps:
   - id: worktree
     kind: script
     run: eom:worktree@1
-    routes: { created: look, failed: needs-attention }
+    routes: { created: review, failed: needs-attention }
 
-  - id: look
-    kind: person
-    question: "The item's worktree is ready. Finish the item, or abandon it?"
-    results: [finish, abandon]
-    routes: { finish: done, abandon: abandoned }
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    max_attempts: 3
+    routes: { approved: done, changes_requested: needs-attention, needs_input: needs-attention,
+              attempts_exhausted: needs-attention }
 
   - id: needs-attention
     kind: person
-    question: "Making the item's worktree failed; `eom log` shows why. Retry once it's fixed, or abandon the item?"
-    results: [retry, abandon]
-    routes: { retry: $return, abandon: abandoned }
+    question: "The item needs you; `eom log` shows why. Retry the step it came from, keep the branch as it is, or abandon the item?"
+    results: [retry, keep, abandon]
+    routes: { retry: $return, keep: done, abandon: abandoned }
 
   - id: done
     kind: done

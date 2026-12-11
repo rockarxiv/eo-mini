@@ -11,7 +11,7 @@ EO Mini never starts an agent on its own; the one exception is a sealed review r
 
 ## Status
 
-Slices 1 and 2 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, and items with their jobs and worktrees, driven through `eom mcp`. Agent steps start in slice 3, so for now items run on a temporary `try` pipeline: EO Mini makes the item's worktree, then waits for you to finish or abandon it.
+Slices 1 to 3 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, and the driver loop, all through `eom mcp`. The agent session calls `next`, spawns the subagent it is told to, and the subagent reads its brief and submits an answer that EO Mini checks and routes. Commits and verification arrive in slice 4, so for now items run on a temporary `try` pipeline: EO Mini makes the item's worktree, a reviewer subagent reads the branch and submits, and the item ends at `done` or waits for you at `needs-attention`.
 
 ### Try it
 
@@ -26,7 +26,7 @@ eom validate                # checks eom/: pipelines, actions, project.yaml
 eom doctor                  # checks the setup
 ```
 
-A project set up before slice 2 runs `eom init` again to get `eom/pipelines/try.yaml`, then commits it.
+A project set up before slice 3 has slice 2's `try.yaml`: delete `eom/pipelines/try.yaml`, run `eom init` again to get the new one, and commit it.
 
 Add `eom mcp` to Claude Code as a plain MCP server, from the repository:
 
@@ -36,12 +36,11 @@ claude mcp add eom -- "$(command -v eom)" mcp
 
 Then, in Claude Code:
 
-1. Ask Claude to create an item on the `try` pipeline. A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and `eom status` shows the item waiting on you.
-2. Make some changes in the worktree, commit some and leave some uncommitted.
-3. Ask Claude to cancel the item, or abandon it yourself with `eom decide <decision id> abandon`. `eom log <KEY>` shows the archive ref, `refs/eom/archive/<KEY>/1`, and the worktree and branch are gone.
-4. Bring the work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md).
-
-`eom decide <id> finish` instead removes the worktree and keeps the branch. `eom gc` prunes archives older than 30 days.
+1. Ask Claude to create an item on the `try` pipeline, then to "call `next` and do what it says". A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and `next` has Claude spawn a reviewer subagent with the prompt EO Mini gave.
+2. The reviewer calls `brief`, reads the branch and calls `submit`. With `approved` the item reaches `done`: its worktree goes and its branch stays.
+3. With `changes_requested` (or a question the reviewer `ask`s you), the item waits at `needs-attention`. Claude asks you; you can also answer from a terminal with `eom decide <decision id> retry|keep|abandon`, as `eom status` shows.
+4. Interrupt the reviewer, or end the Claude Code session mid-review, then call `next` again (from a new session too): EO Mini says the worker is running or picks the item up, and offers the review again. `eom release <order token>` gives an order back from a terminal.
+5. Abandon an item, and bring its work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md). `eom gc` prunes archives older than 30 days.
 
 Break `eom/pipelines/minimal.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
