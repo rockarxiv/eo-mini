@@ -282,6 +282,96 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "Commit eom/ when the changes are ready.",
         ));
     }
+    timer_checks(p, checks);
+}
+
+/// The OS timer, if this project has one (slice 2.6): what it runs, whether
+/// notifications can show, and a dry-run push from its environment.
+fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
+    let status = match crate::timer::status(p) {
+        Ok(s) => s,
+        Err(e) => {
+            checks.push(warn(
+                format!("can't look for the timer: {e:#}"),
+                "Check your home folder.",
+            ));
+            return;
+        }
+    };
+    if !status.installed {
+        checks.push(ok(
+            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (`eom timer install` adds one)",
+        ));
+        return;
+    }
+    let text = fs::read_to_string(&status.files[0]).unwrap_or_default();
+    match crate::timer::recorded_bin(&text) {
+        Some(bin) if bin.is_file() => checks.push(ok(format!(
+            "The OS timer {} runs {} every 10 minutes",
+            status.name,
+            bin.display()
+        ))),
+        Some(bin) => checks.push(fail(
+            format!("The OS timer runs {}, which is gone", bin.display()),
+            "Run `eom timer install` again.",
+        )),
+        None => checks.push(warn(
+            format!("can't read what the OS timer {} runs", status.name),
+            "Run `eom timer install` again.",
+        )),
+    }
+    if crate::poll::notifier().is_none() {
+        checks.push(warn(
+            "The timer can't show notifications: no notify-send (or osascript on macOS) on PATH",
+            "Install libnotify's notify-send.",
+        ));
+    }
+    // A push from the timer's environment: its PATH, the home folder, nothing else.
+    let path = crate::timer::recorded_path(&text);
+    if p.repo.config("remote.origin.url").is_none() {
+        return;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.env_clear()
+        .current_dir(&p.repo.toplevel)
+        .args([
+            "push",
+            "--dry-run",
+            "--quiet",
+            "origin",
+            &format!(
+                "refs/remotes/origin/{b}:refs/heads/{b}",
+                b = p.config.base_branch
+            ),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(path) = &path {
+        cmd.env("PATH", path);
+    }
+    for k in ["HOME", "USER", "LOGNAME", "EOM_DATA_DIR", "EOM_CONFIG_DIR"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => checks.push(ok(
+            "A dry-run push to origin works from the timer's environment",
+        )),
+        Ok(o) => checks.push(warn(
+            format!(
+                "A dry-run push to origin fails from the timer's environment: {}",
+                String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("no message").trim()
+            ),
+            "Check `gh auth status` and that git finds its credential helper with the PATH the timer recorded; run `eom timer install` again from a shell where `git push` works.",
+        )),
+        Err(e) => checks.push(warn(
+            format!("can't run git with the timer's PATH: {e}"),
+            "Run `eom timer install` again from a shell where git is on PATH.",
+        )),
+    }
 }
 
 /// The Claude Code plugin and the contracts its shim passes (slice 5).

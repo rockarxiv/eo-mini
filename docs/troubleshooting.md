@@ -118,3 +118,13 @@ An item on a `watch` step waits for GitHub. `eom log <KEY>` shows each check; th
 ## A reply wasn't posted
 
 `reply-pr` posts only replies the person approved, after the push when the plan also changed code. `eom log <KEY>` shows each one and where it went. A reply that looks like it holds a secret is never posted: the item waits at `approve-reply` with the finding (never the value), and the person can send their own text with `edited` (`eom decide <id> edited --answer "…"`), say the finding isn't a secret with `allow_finding`, or drop the reply with `rejected`. A retry never posts a reply twice: each carries EO Mini's marker, and `reply-pr` looks for it on the PR first.
+
+## No notification came while no session was open
+
+The OS timer runs `eom poll --once --notify` every 10 minutes; `eom doctor` says whether this project has one, and what it runs.
+
+1. No timer: run `eom timer install` in the project, from a shell where `git push` and `gh` work, since the timer keeps that shell's `PATH`.
+2. A timer that doesn't run: on Linux, `systemctl --user list-timers` should list `eom-poll-<project>.timer`, and a machine without a systemd user session can't run it (cron can run `eom poll --once --notify`, but usually can't show notifications); on macOS, `launchctl print gui/$(id -u)/com.eo-mini.poll.<project>` shows it.
+3. `poll.log`, beside the project's store (`eom status` prints the folder), records every round, the items it announced and any notification that failed. "notify-send isn't on PATH" means libnotify is missing.
+4. Nothing is announced while a session's `eom wait` monitor runs, since the session hears about the items then. A line already announced comes back after 30 minutes, then an hour, then every 4 hours.
+5. Pushes from the timer use `gh`'s sign-in. When `eom doctor` says the dry-run push fails from the timer's environment, check `gh auth status`, then run `eom timer install` again from a shell where `git push` works.

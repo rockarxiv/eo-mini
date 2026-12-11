@@ -157,6 +157,23 @@ enum Command {
         #[arg(long, default_value_t = 5000, hide = true)]
         round_ms: u64,
     },
+    /// One round while no session is open: start due PR checks and queued
+    /// jobs, and say which items need an agent or you. The OS timer runs it.
+    Poll {
+        /// One round, then exit (the only mode; the timer repeats it).
+        #[arg(long)]
+        once: bool,
+        /// Show a desktop notification for each item announced.
+        #[arg(long)]
+        notify: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The OS timer that runs `eom poll --once --notify` every 10 minutes.
+    Timer {
+        #[command(subcommand)]
+        command: TimerCommand,
+    },
     /// Answer a decision that's waiting for you.
     Decide {
         /// The decision's id, as `eom status` shows it.
@@ -223,6 +240,28 @@ enum SecretCommand {
     },
     /// Remove a secret.
     Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum TimerCommand {
+    /// Install and start this project's timer (launchd on macOS, a systemd user timer on Linux).
+    Install {
+        /// Write the timer's files without starting it.
+        #[arg(long)]
+        no_start: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop this project's timer and remove its files.
+    Uninstall {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether this project has a timer.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -713,6 +752,97 @@ fn main() -> ExitCode {
                     eprintln!("eom: {e:#}");
                     ExitCode::from(exit::PROBLEMS as u8)
                 }
+            }
+        }
+
+        Command::Poll {
+            once: _,
+            notify,
+            json,
+        } => {
+            let engine = match current_exe()
+                .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
+            {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            match eom::poll::round(&engine, notify) {
+                Ok(r) => {
+                    if json {
+                        print_json(&r);
+                    } else if r.listeners > 0 {
+                        println!("A session's eom wait is listening, so it hears about the items.");
+                    } else {
+                        for l in &r.lines {
+                            println!("{}", l.text);
+                        }
+                    }
+                    match &r.notify_error {
+                        Some(e) => {
+                            eprintln!("eom: couldn't notify: {e}");
+                            ExitCode::from(exit::PROBLEMS as u8)
+                        }
+                        None => ExitCode::SUCCESS,
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Timer { command } => {
+            let project = match commands::require_project(&cwd) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let (res, json) = match command {
+                TimerCommand::Install { no_start, json } => (
+                    current_exe()
+                        .map(|b| std::fs::canonicalize(&b).unwrap_or(b))
+                        .and_then(|bin| {
+                            let data_dir = project
+                                .store_path()?
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_default();
+                            eom::timer::install(&project, &bin, &data_dir, !no_start)
+                        }),
+                    json,
+                ),
+                TimerCommand::Uninstall { json } => (eom::timer::uninstall(&project), json),
+                TimerCommand::Status { json } => (eom::timer::status(&project), json),
+            };
+            match res {
+                Ok(r) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        let files: Vec<String> =
+                            r.files.iter().map(|f| f.display().to_string()).collect();
+                        match (r.installed, r.started) {
+                            (true, Some(true)) => println!(
+                                "The timer {} is installed and started ({}).",
+                                r.name,
+                                files.join(", ")
+                            ),
+                            (true, Some(false)) => println!(
+                                "The timer {} is installed ({}), but not started.",
+                                r.name,
+                                files.join(", ")
+                            ),
+                            (true, None) => println!(
+                                "The timer {} is installed ({}).",
+                                r.name,
+                                files.join(", ")
+                            ),
+                            (false, _) => println!("This project has no timer now ({}).", r.name),
+                        }
+                        for n in &r.notes {
+                            println!("{n}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
             }
         }
 
