@@ -97,7 +97,7 @@ steps:
   - id: watch-pr
     kind: watch
     run: eom:watch-pr
-    every: 10m                  # how often the agent's watch ticks (§9)
+    every: 10m                  # how often the agent's watch ticks (§9); 10m is the default
     give_up_after: never
     routes:
       merged: done
@@ -407,7 +407,7 @@ Plus the subagent definitions (`eom-implementer`, `eom-reviewer`, `eom-planner`)
 2. **Language.** I suggest **Rust**: one static binary is the easiest thing for an agent to install, it matches EO's direction, and EO's Rust ports of routing, the dependency graph and validation can be copied in. The alternative is **TypeScript on Node** (`npx eom`): fastest to build, reuses EO's TypeScript directly, but needs Node on the machine.
 3. **Who runs scripts.** I suggest EO Mini runs them, inside the calls, as in §8.
 4. **Default isolation.** I suggest `in_session` for workers and `sealed` for the reviewer.
-5. **How PR review reaches the agent.** Decided December 11: a watch the agent schedules for each item (§9), with Claude Code channels as an optional push. EO Mini never starts an agent on its own. Tentative: a lean watcher thread per ticket, with a heartbeat on the main thread as the fallback. Still open: the default interval.
+5. **How PR review reaches the agent.** Decided December 11: a watch the agent schedules for each item (§9), with Claude Code channels as an optional push. EO Mini never starts an agent on its own. Tentative: a lean watcher thread per ticket, with a heartbeat on the main thread as the fallback. Default interval: 10 minutes, decided December 11; a pipeline step can set its own with `every:`.
 6. **Where pipelines live.** I suggest committed in the project repo under `eom/`, with run state outside it.
 7. **Agents supported at first.** I suggest Claude Code first, Codex second, once its subagent and sealed-run story is checked.
 8. **What to build first.** I suggest a thin slice: one pipeline (worktree → implement → review → done), `next`/`brief`/`submit`, the verifier, the driver and worker skills, and INSTALL.md. Then add the PR steps.
