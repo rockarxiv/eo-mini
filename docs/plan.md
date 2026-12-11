@@ -281,7 +281,7 @@ claude --bg --name eom-watch-EOM-12 --agent eom-watcher --model haiku \
   "/loop 10m EO Mini watch w_7 for EOM-12. Call eom.tick(\"w_7\") and do what it returns. If it returns nothing, stop."
 ```
 
-- `eom-watcher` is a shipped agent definition. It has a short prompt, `tools` limited to EO Mini's tools and the tool to spawn a subagent, `omitClaudeMd: true` and only the `eom-watch` skill.
+- `eom-watcher` is a shipped agent definition (see the experiment below). It has a short prompt, `tools` limited to EO Mini's tools, the scheduling tools and the tool to spawn a subagent, `omitClaudeMd: true`, only the `eom-watch` skill and `model: haiku`. The `--model haiku` on the command line is a belt-and-braces until the test shows the file's model is used.
 - To remove it, the driver runs `claude stop <id>` and then `claude rm <id>`.
 - Options looked at and set aside:
   - **A plain subagent:** it can't be the loop. A background subagent loses the cron tools and `ScheduleWakeup`, and lives only while its parent waits for it.
@@ -304,6 +304,56 @@ What the docs say, checked on December 11, 2026:
 
 - **Claude Desktop scheduled tasks:** they start a fresh session for every run.
 - **Claude Code cloud scheduled tasks:** they run on a fresh clone with no local files and have a 1-hour minimum, while EO Mini is local.
+
+### Experiment: watcher agent files (test before they join the install)
+
+The watchers should run on a cheaper model, and the surest way to pin a model is an agent file. EO Mini will ship one watcher agent file per host, but it only becomes part of the normal install once the test below shows each host really uses the file's model for the watcher. Until then `eom install-skills` places the files only when given `--with-watcher-agents`.
+
+**Claude Code: `agents/claude/eom-watcher.md`**, installed to `~/.claude/agents/eom-watcher.md`:
+
+```markdown
+---
+name: eom-watcher
+description: Watches one EO Mini item on a schedule. Use only for EO Mini watches.
+model: haiku
+tools: mcp__eom__tick, mcp__eom__watch_removed, CronCreate, CronDelete, CronList, Agent
+skills: [eom-watch]
+omitClaudeMd: true
+---
+You watch one EO Mini item. Each time your loop fires, call eom.tick with your
+watch token and do exactly what it returns. If it returns nothing, stop at once.
+Never read or change anything else.
+```
+
+**Codex: `agents/codex/eom-watcher.toml`**, installed to `~/.codex/agents/eom-watcher.toml`:
+
+```toml
+name = "eom_watcher"
+description = "Watches one EO Mini item on a schedule. Use only when EO Mini asks for a watch."
+model = "<the cheaper model the test settles on>"
+model_reasoning_effort = "low"
+features.memories = false
+features.apps = false
+features.plugins = false
+developer_instructions = """
+You watch one EO Mini item. Each time your scheduled task runs, call eom.tick
+with your watch token and do exactly what it returns. If it returns nothing,
+stop at once. Never read or change anything else.
+"""
+```
+
+Codex agent files can't add MCP servers, so `eom` comes from the person's own Codex config (install step 3). Codex's docs say a model set in the file wins over the one in the spawn call, and that a spawn call can also name a model. That differs from what we were told on the call, so the test checks both.
+
+**The test, per host**, on a throwaway repository with one item and a fake PR:
+
+1. Install the agent file and set up a watch the way §9 describes, without naming a model anywhere else.
+2. Let it tick for at least two hours, including an hour with no one attached.
+3. **It passes when:**
+   - Every tick ran on the file's model, read from the session or thread's own record of each turn. Where that record shows up on each host is itself to check.
+   - Every tick came back to the same watcher session or thread.
+   - Each quiet tick's input tokens, read from the same record, are close to the estimate in the cost table.
+4. **Codex only:** check that a watcher thread can run as `eom_watcher` at all. The docs only describe custom agents as subagents a parent starts. If it can't, try the fallback: the watcher thread's task spawns `eom_watcher` as a subagent for each tick, and its tokens get measured the same way.
+5. Write the results into `docs/watches.md`. Only a host that passes gets its file in the default install.
 
 ### Cost (estimates, all to measure)
 
@@ -360,7 +410,7 @@ eo-mini/
 │  └─ eom-setup/SKILL.md
 ├─ agents/                 subagent definitions, installed the same way
 │  ├─ claude/eom-implementer.md, eom-reviewer.md, eom-planner.md, eom-watcher.md
-│  └─ codex/…              whatever Codex supports (to check)
+│  └─ codex/eom-watcher.toml, and the worker agents in the same format
 ├─ templates/
 │  ├─ pipelines/delivery.yaml, minimal.yaml
 │  └─ actions/implement.yaml, review.yaml, plan_comment_response.yaml
@@ -414,4 +464,4 @@ Plus the subagent definitions (`eom-implementer`, `eom-reviewer`, `eom-planner`)
 
 **Assumptions:** one person on one machine, the agent runs where the repository is, concurrency one item at a time to start, GitHub as the forge.
 
-**To check before building:** what Claude Code subagents inherit from the host (CLAUDE.md, MCP servers, skills, auto-memory); the exact flags for a sealed headless run on Claude Code and Codex; whether Codex can create a separate watcher thread itself; for Claude Code, whether `claude --bg` with `--agent` replaces the default system prompt, whether a `/loop` given as the first prompt starts the loop, and whether a background session between ticks counts as idle and gets stopped after about an hour; whether both hosts can give it its own heartbeat, pick a cheaper model for it, and delete it again; what id Codex gives a scheduled task; whether watcher runs load the person's MCP config, so `eom` is there on each tick; the real token cost of a quiet tick for each option; whether Codex can spawn subagents from definitions.
+**To check before building:** what Claude Code subagents inherit from the host (CLAUDE.md, MCP servers, skills, auto-memory); the exact flags for a sealed headless run on Claude Code and Codex; whether Codex can create a separate watcher thread itself; for Claude Code, whether `claude --bg` with `--agent` replaces the default system prompt, whether a `/loop` given as the first prompt starts the loop, and whether a background session between ticks counts as idle and gets stopped after about an hour; whether both hosts can give it its own heartbeat, pick a cheaper model for it, and delete it again; what id Codex gives a scheduled task; whether each host really runs the watcher on its agent file's model (the experiment in §9); whether watcher runs load the person's MCP config, so `eom` is there on each tick; the real token cost of a quiet tick for each option; whether Codex can spawn subagents from definitions.
