@@ -45,6 +45,11 @@ pub struct InitReport {
     pub notes: Vec<String>,
     pub next_steps: Vec<String>,
     pub validation: validate::Report,
+    /// The Claude Code permission rules still missing from
+    /// `.claude/settings.local.json`, before any were written.
+    pub permission_rules: crate::claude::Rules,
+    /// Whether the person said yes and the rules were written.
+    pub permissions_written: bool,
 }
 
 /// What `eom init` could tell about the project from its files.
@@ -479,7 +484,36 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
 
     let validation = validate::validate_project_dir(&eom_dir, &top);
 
+    // The Claude Code permission rules: shown, and written only on a yes (plan §9).
+    let rules = crate::claude::proposed_rules(&top, config.test_cmd.as_deref());
+    let permission_rules = crate::claude::missing_rules(&top, &rules).unwrap_or(rules);
+    let mut permissions_written = false;
+    if !permission_rules.is_empty() && interactive {
+        println!(
+            "For Claude Code, these permission rules let EO Mini's workers edit item worktrees and run the tests without asking each time:"
+        );
+        for r in &permission_rules.allow {
+            println!("  allow {r}");
+        }
+        for r in &permission_rules.deny {
+            println!("  deny  {r}");
+        }
+        if prompt.yes_no(&format!(
+            "Add them to {}? It stays on this computer.",
+            crate::claude::LOCAL_SETTINGS
+        ))? {
+            crate::claude::write_rules(&repo, &permission_rules)?;
+            permissions_written = true;
+        }
+    }
+
     let mut next_steps = Vec::new();
+    if !permission_rules.is_empty() && !permissions_written {
+        next_steps.push(format!(
+            "For Claude Code, show the person the {} permission rules `eom permissions` lists, and add them with `eom permissions --write` only if they say yes.",
+            permission_rules.len()
+        ));
+    }
     if !repo.uncommitted(EOM_DIR).is_empty() {
         next_steps.push("Commit eom/ (git add eom && git commit -m \"Set up EO Mini\"), so items start from the committed rules.".to_string());
     }
@@ -495,5 +529,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         notes,
         next_steps,
         validation,
+        permission_rules,
+        permissions_written,
     })
 }

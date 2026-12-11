@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::claude;
 use crate::commands;
+use crate::contract::CONTRACT;
 use crate::init;
 use crate::paths;
 use crate::project::{EOM_DIR, Found, Project};
@@ -88,6 +90,8 @@ pub fn run(dir: &Path) -> Vec<Check> {
             "Check the config folder.",
         )),
     }
+
+    plugin_checks(&mut checks);
 
     match crate::git::version() {
         Some(v) => checks.push(ok(v)),
@@ -204,6 +208,8 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         ));
     }
 
+    permission_checks(p, checks);
+
     if init::exclude_present(&p.repo) {
         checks.push(ok(".eom/ is excluded from git"));
     } else {
@@ -228,6 +234,114 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "eom/ has uncommitted changes; new items use the committed rules",
             "Commit eom/ when the changes are ready.",
         ));
+    }
+}
+
+/// The Claude Code plugin and the contracts its shim passes (slice 5).
+fn plugin_checks(checks: &mut Vec<Check>) {
+    let (root, how) = if let Some(r) =
+        std::env::var_os(claude::PLUGIN_ENV).filter(|r| !r.is_empty())
+    {
+        (std::path::PathBuf::from(r), "running from it")
+    } else {
+        match claude::installed_plugin() {
+            None => {
+                checks.push(warn(
+                    "Claude Code's EO Mini plugin isn't installed",
+                    format!(
+                        "To drive EO Mini from Claude Code, run `claude plugin marketplace add rockarxiv/eo-mini` and `claude plugin install {}@{}`, then start a new session. Nothing to do if you don't use Claude Code.",
+                        claude::PLUGIN,
+                        claude::MARKETPLACE
+                    ),
+                ));
+                return;
+            }
+            Some(i) if !i.enabled => {
+                checks.push(warn(
+                    format!("Claude Code's EO Mini plugin ({}) is switched off", i.key),
+                    format!(
+                        "Run `claude plugin enable {}`, then start a new session.",
+                        i.key
+                    ),
+                ));
+                return;
+            }
+            Some(i) => (i.path, "installed"),
+        }
+    };
+    if !root.join("bin").join("eom").is_file() {
+        checks.push(fail(
+            format!(
+                "Claude Code's EO Mini plugin at {} has no bin/eom",
+                root.display()
+            ),
+            "Reinstall the plugin, then start a new session.",
+        ));
+        return;
+    }
+    match claude::shim_contracts(&root) {
+        Some(range) if range.contains(CONTRACT) => checks.push(ok(format!(
+            "Claude Code's EO Mini plugin is {how} ({}) and speaks contract {range}, as this eom does",
+            root.display()
+        ))),
+        Some(range) => checks.push(fail(
+            format!(
+                "Claude Code's EO Mini plugin speaks contract {range}, but this eom speaks {CONTRACT}"
+            ),
+            if CONTRACT < range.min {
+                "Update eom (eom self-update), then start a new session."
+            } else {
+                "Update the plugin (claude plugin update eom@eo-mini), then start a new session."
+            },
+        )),
+        None => checks.push(warn(
+            format!(
+                "can't tell which contracts the plugin at {} speaks",
+                root.display()
+            ),
+            "Reinstall the plugin.",
+        )),
+    }
+}
+
+/// The permission mode Claude Code starts in here, and the local rules (§9).
+fn permission_checks(p: &Project, checks: &mut Vec<Check>) {
+    let top = &p.repo.toplevel;
+    match claude::default_mode(top) {
+        Some((mode, file)) if mode == "plan" => checks.push(warn(
+            format!(
+                "Claude Code sessions here start in plan mode ({}), where workers can't edit",
+                file.display()
+            ),
+            "Switch the session out of plan mode (Shift+Tab) before driving items.",
+        )),
+        Some((mode, file)) => checks.push(ok(format!(
+            "Claude Code sessions here start in {mode} mode ({})",
+            file.display()
+        ))),
+        None => checks.push(ok(
+            "No Claude Code settings file sets a permission mode here, so sessions start in Claude Code's default",
+        )),
+    }
+    let rules = claude::proposed_rules(top, p.config.test_cmd.as_deref());
+    match claude::missing_rules(top, &rules) {
+        Ok(m) if m.is_empty() => checks.push(ok(format!(
+            "The Claude Code permission rules are in {}",
+            claude::LOCAL_SETTINGS
+        ))),
+        Ok(m) => checks.push(warn(
+            format!(
+                "{} of EO Mini's {} Claude Code permission rules aren't in {}, so workers may stop to ask",
+                m.len(),
+                rules.len(),
+                claude::LOCAL_SETTINGS
+            ),
+            "Show the person `eom permissions`, and run `eom permissions --write` only if they say yes.",
+        )),
+        Err(e) => checks.push(warn(
+            format!("{e:#}"),
+            "Fix the file so Claude Code and EO Mini can read it.",
+        )),
     }
 }
 

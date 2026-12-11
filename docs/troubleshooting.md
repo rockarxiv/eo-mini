@@ -47,3 +47,15 @@ At a `done` step, the branch has to end at the last reviewed and verified commit
 ## An item ended but its worktree is still there
 
 Its cleanup didn't finish; `eom doctor` lists these and `eom log <KEY>` says why. Look at the archive first (above), then remove the worktree with `git worktree remove --force .eom/worktrees/<KEY>`.
+
+## Claude Code: the eom tools don't show up
+
+- Start a **new** session after installing the plugin; a running session doesn't pick it up. `/plugin` lists what's installed, and `/mcp` shows whether the `eom` server started.
+- If the server failed, its log says why. "EO Mini's plugin can't find the eom binary" means the shim found no `eom`: install it and run `eom install`, which records its path for the shim. "This eom speaks contract …" means the plugin and the binary don't match: update the one the message names.
+- `eom doctor` in a terminal checks the same things: whether the plugin is installed and switched on, and which contracts it speaks.
+
+## Claude Code: workers keep asking for permission
+
+Each edit, command and EO Mini tool call asks you unless a rule allows it. `eom permissions` lists the rules EO Mini proposes and which are missing from `.claude/settings.local.json`; `eom permissions --write` adds them. Start a new session afterwards. A worker that asks while it runs in the background raises the prompt in the main session, so a missing rule makes the driver wait for you rather than fail.
+
+If `next` answers `wrong_folder`, the session started in a folder inside the repository; start it again in the repository's top folder, where the item worktrees under `.eom/worktrees/` are in reach.

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "eom": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/eom",
+      "args": ["mcp"]
+    }
+  }
+}

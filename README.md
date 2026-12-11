@@ -11,7 +11,7 @@ EO Mini never starts an agent on its own; the one exception is a sealed review r
 
 ## Status
 
-Slices 1 to 4 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, the driver loop, and commits with verification, all through `eom mcp`. Items run on `minimal.yaml`: EO Mini makes the item's worktree, an implementer subagent edits it and submits, EO Mini commits the work and runs your tests on that commit in a separate verify checkout, and a reviewer subagent reads the verified change. The item ends at `done`, with the branch at the verified commit, or waits for you at `needs-attention`.
+Slices 1 to 5 of [`docs/slices.md`](docs/slices.md) are built: the `eom` binary, the project store, the pipeline validator, items with their jobs and worktrees, the driver loop, commits with verification, and the Claude Code plugin with its drive skill and its own implementer and reviewer agents. Items run on `minimal.yaml`: EO Mini makes the item's worktree, an implementer subagent edits it and submits, EO Mini commits the work and runs your tests on that commit in a separate verify checkout, and a reviewer subagent reads the verified change. The item ends at `done`, with the branch at the verified commit, or waits for you at `needs-attention`.
 
 ### Try it
 
@@ -28,18 +28,26 @@ eom doctor                  # checks the setup
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
-Add `eom mcp` to Claude Code as a plain MCP server, from the repository:
+Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill and the `eom-implementer` and `eom-reviewer` agents:
 
 ```sh
-claude mcp add eom -- "$(command -v eom)" mcp
+claude plugin marketplace add rockarxiv/eo-mini
+claude plugin install eom@eo-mini
 ```
 
-Then, in Claude Code:
+The repository is private for now, so Claude Code needs your GitHub access to fetch it (`gh auth login` is enough). Then let EO Mini's workers run without a prompt for each edit:
 
-1. Ask Claude to create an item for a small change, then to "call `next` and do what it says". A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and `next` has Claude spawn an implementer subagent with the prompt EO Mini gave.
+```sh
+eom permissions             # lists the rules for .claude/settings.local.json
+eom permissions --write     # adds them; only if you agree with them
+```
+
+`eom init` offers the same rules when you run it in a terminal. They allow EO Mini's tools, edits under `.eom/worktrees/` (never a worktree's `.git` file), your test command, read-only git and the read-only `eom` commands. Start a new Claude Code session in the repository's top folder, then:
+
+1. Run `/eom:eom-drive` and say "create an item for …" with a small change. A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and Claude spawns `eom-implementer` with the prompt EO Mini gave. Without the plugin, a plain MCP server (`claude mcp add eom -- "$(command -v eom)" mcp`) still works: ask Claude to "call `next` and do what it says", and it spawns general subagents instead.
 2. The implementer calls `brief`, edits the worktree and calls `submit` with a commit message. EO Mini commits the change (never your `verify.copy` files or anything `.gitignore` excludes), then runs your test command on that commit in the item's verify checkout. Claude waits on that job with `eom job wait`.
 3. Break a test on purpose (or ask for a change that does): the item comes back to the implementer with the failing output, and after three tries it waits for you at `needs-attention`.
-4. When the checks pass, a reviewer subagent reads the change. With `approved` the item reaches `done`: its worktree goes and its branch stays at the verified commit. With `changes_requested` it goes back to the implementer.
+4. When the checks pass, `eom-reviewer` reads the change. With `approved` the item reaches `done`: its worktree goes and its branch stays at the verified commit. With `changes_requested` it goes back to the implementer.
 5. Answer a `needs-attention` question in the session, or from a terminal with `eom decide <decision id> retry|rework|abandon`, as `eom status` shows. Interrupt a worker, or end the session mid-item, then call `next` again (from a new session too): EO Mini says the worker is running or picks the item up. `eom release <order token>` gives an order back from a terminal.
 6. Abandon an item, and bring its work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md). `eom gc` prunes archives older than 30 days.
 

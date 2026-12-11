@@ -137,6 +137,10 @@ pub struct Server {
     driver: Arc<Mutex<Option<String>>>,
     client: Arc<Mutex<Option<String>>>,
     set_up: bool,
+    /// Started by EO Mini's Claude Code plugin, whose agents it can name.
+    plugin: bool,
+    /// The repository's top, when the session started in a folder below it.
+    wrong_folder: Option<PathBuf>,
     tool_router: ToolRouter<Server>,
 }
 
@@ -150,7 +154,16 @@ fn result(r: Result<Value>) -> Result<CallToolResult, McpError> {
 #[tool_router(router = tool_router)]
 impl Server {
     pub fn new(cwd: PathBuf, eom_bin: PathBuf) -> Server {
-        let set_up = matches!(Project::find(&cwd), Found::Project(_));
+        let found = Project::find(&cwd);
+        let set_up = matches!(found, Found::Project(_));
+        let wrong_folder = match &found {
+            Found::Project(p) => {
+                let top = &p.repo.toplevel;
+                let real = |d: &std::path::Path| std::fs::canonicalize(d).ok();
+                (real(&cwd) != real(top)).then(|| top.clone())
+            }
+            _ => None,
+        };
         let mut tool_router = Self::tool_router();
         if !set_up {
             for t in [
@@ -175,6 +188,8 @@ impl Server {
             driver: Arc::new(Mutex::new(None)),
             client: Arc::new(Mutex::new(None)),
             set_up,
+            plugin: crate::claude::from_plugin(),
+            wrong_folder,
             tool_router,
         }
     }
@@ -214,6 +229,7 @@ impl Server {
 
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
+            .with_plugin(self.plugin)
     }
 
     #[tool(
@@ -313,6 +329,19 @@ impl Server {
         Parameters(p): Parameters<NextParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_engine(move |me, engine| {
+            if let Some(top) = &me.wrong_folder {
+                return Ok(json!({
+                    "kind": "wrong_folder",
+                    "contract": crate::contract::CONTRACT,
+                    "top": top,
+                    "rule": format!(
+                        "This session started in {}, a folder inside the repository, so workers can't reach the item worktrees in {}/.eom/worktrees. Tell the person to restart the session in {}. Don't drive items from here.",
+                        me.cwd.display(),
+                        top.display(),
+                        top.display()
+                    ),
+                }));
+            }
             let driver = me.driver_id(engine)?;
             engine.next(
                 &driver,
