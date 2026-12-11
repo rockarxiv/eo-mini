@@ -17,7 +17,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -218,6 +218,9 @@ pub(crate) struct WorktreeState {
     /// `git status --porcelain` lines.
     pub changes: Vec<String>,
     pub merging: bool,
+    /// The worktree's files, committed or not, are exactly those of
+    /// `verified`: whatever is beyond it adds up to no change.
+    pub same_tree: bool,
 }
 
 impl WorktreeState {
@@ -264,7 +267,7 @@ impl WorktreeState {
             out.push_str("\nA merge is in progress there.");
         }
         out.push_str(&format!(
-            "\nBuild on this work, or, if it's broken, reset it (`git reset --hard {short}` and `git clean -fd` in {workdir}) and start again."
+            "\nBuild on this work, or undo what's wrong by editing the files in {workdir} (`git diff {short}` there shows everything since {short}). If you put the files back exactly as they were at {short} and nothing needed changing, submit no_change: EO Mini then drops the unverified commits."
         ));
         out
     }
@@ -1109,7 +1112,25 @@ impl Engine {
         let max = max_attempts(&step);
         let attempt = item.step_attempts + 1;
         let entry = self.entry_view(order.entry_id)?;
-        let entry_text = entry_text(&entry, &order.step, attempt, max);
+        let mut entry_text = entry_text(&entry, &order.step, attempt, max);
+        // The person's last answer keeps applying after the lap that heard it.
+        let latest: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT id, answer FROM decisions
+                 WHERE item_id = ?1 AND state = 'decided' AND answer IS NOT NULL AND trim(answer) <> ''
+                 ORDER BY decided_at DESC, rowid DESC LIMIT 1",
+                [item.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, answer)) = latest
+            && entry["payload"]["decision"].as_str() != Some(id.as_str())
+        {
+            entry_text.push_str(&format!(
+                "\nThe person's last answer on this item still applies: {answer}"
+            ));
+        }
         let (fields, last_verified): (String, Option<String>) = self.conn().query_row(
             "SELECT fields, last_verified_commit FROM items WHERE id = ?1",
             [item.id],
@@ -1228,6 +1249,10 @@ impl Engine {
             .lines()
             .map(|l| l.to_string())
             .collect();
+        // The files as they stand (commits and uncommitted edits together,
+        // since workers don't commit) beside the verified commit.
+        let same_tree = !changes.iter().any(|c| c.starts_with("??"))
+            && wt.try_run(&["diff", "--quiet", &verified, "--"]).is_some();
         Ok(Some(WorktreeState {
             head,
             verified,
@@ -1235,6 +1260,7 @@ impl Engine {
             commits,
             changes,
             merging: admin.join("MERGE_HEAD").exists(),
+            same_tree,
         }))
     }
 
@@ -1249,21 +1275,46 @@ impl Engine {
                 "a merge is in progress in {workdir}. Resolve the conflict markers and submit done with a commit message, or call ask"
             )));
         }
-        if w.has_leftovers() {
+        if w.has_leftovers() && !w.same_tree {
             return Ok(Some(format!(
-                "no_change means the last verified commit ({}) stands, but {workdir} holds work beyond it: {}. Build on it and submit done with a commit message, or reset it (`git reset --hard {}` and `git clean -fd` in {workdir}) and submit no_change again",
+                "no_change means the last verified commit ({}) stands, but {workdir} holds work beyond it: {}. Build on it and submit done with a commit message, or edit the files back to how they were at {} (`git diff {}` in {workdir} shows what differs) and submit no_change again",
                 &w.verified[..w.verified.len().min(12)],
                 w.summary(),
                 &w.verified[..w.verified.len().min(12)],
+                &w.verified[..w.verified.len().min(12)],
             )));
         }
-        if w.first_lap && w.head == w.verified {
+        if w.first_lap && (w.head == w.verified || w.same_tree) {
             return Ok(Some(
                 "nothing exists beyond the base branch yet, so there's no verified work to stand. If you think nothing needs changing, call ask so the person decides"
                     .to_string(),
             ));
         }
         Ok(None)
+    }
+
+    /// Before a `no_change` answer is taken: unverified commits and edits that
+    /// add up to no change (a worker put the files back by hand, since workers
+    /// don't run `git reset`) are dropped, so the worktree sits at the last
+    /// verified commit again. Nothing in the files is lost.
+    fn drop_empty_leftovers(&self, item: &Item) -> Result<()> {
+        let Some(w) = self.worktree_state(item)? else {
+            return Ok(());
+        };
+        if !w.has_leftovers() || !w.same_tree || w.merging {
+            return Ok(());
+        }
+        let Some(path) = item.worktree.as_deref().map(Path::new) else {
+            return Ok(());
+        };
+        let Some(admin) = crate::shipped::find_admin_dir(&self.project.repo.common_dir, path)
+        else {
+            return Ok(());
+        };
+        git::Safe::worktree(&admin, path)
+            .run(&["reset", "--quiet", "--hard", &w.verified])
+            .context("can't move the worktree back to the last verified commit")?;
+        Ok(())
     }
 
     fn entry_view(&self, entry_id: Option<i64>) -> Result<Value> {
@@ -1369,6 +1420,9 @@ impl Engine {
                 "why": refusal,
                 "rule": "The order is still yours. Do what this says, then call submit again with the same token, or call ask.",
             }));
+        }
+        if verifies && result == "no_change" {
+            self.drop_empty_leftovers(&item)?;
         }
         let verify_now = verifies && result != "no_change";
         let mut verify_job: Option<String> = None;
@@ -1724,6 +1778,9 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             }
         }
         "retry" => {
+            if let Some(why) = p["stopped"].as_str() {
+                lines.push(format!("The item had stopped for the person: {why}"));
+            }
             lines.push(format!("The person asked to try {step} again."));
             if let Some(a) = p["answer"].as_str() {
                 lines.push(format!("They said: {a}"));
@@ -1755,6 +1812,9 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             }
         }
         "rework" => {
+            if let Some(why) = p["stopped"].as_str() {
+                lines.push(format!("The item had stopped for the person: {why}"));
+            }
             lines.push("The person asked for rework.".to_string());
             if let Some(a) = p["answer"].as_str() {
                 lines.push(format!("Their instructions: {a}"));

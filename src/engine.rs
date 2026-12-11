@@ -791,8 +791,11 @@ impl Engine {
                     .then(|| payload["question"].as_str().map(str::to_string))
                     .flatten();
                 let question = step.question.clone().unwrap_or_else(|| {
+                    let why = stop_reason(&payload)
+                        .map(|r| format!(" {r}"))
+                        .unwrap_or_default();
                     format!(
-                        "{} is waiting at {}. Choose one of: {}.",
+                        "{} is waiting at {}.{why} Choose one of: {}.",
                         item.key,
                         step.id,
                         results.join(", ")
@@ -1200,6 +1203,18 @@ impl Engine {
                 } else {
                     "handoff"
                 };
+                // Why the item stopped here, so the next worker hears it too.
+                let stopped = self
+                    .conn()
+                    .query_row(
+                        "SELECT payload FROM entries WHERE item_id = ?1 AND step = ?2
+                         ORDER BY id DESC LIMIT 1",
+                        params![item_id, step],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+                    .and_then(|p| stop_reason(&p));
                 self.route(
                     item_id,
                     &step,
@@ -1209,6 +1224,7 @@ impl Engine {
                         "decision": id,
                         "answer": answer,
                         "question": worker_question,
+                        "stopped": stopped,
                     }),
                 )?;
             }
@@ -1744,6 +1760,27 @@ fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
 }
 
 /// Every item key with an archive, and each archive's committer time (seconds).
+/// Why an item came to a person step, as one or two sentences, from the
+/// payload of the entry that brought it there: the loop limit it reached and
+/// the first line of what failed last. `None` when the payload says nothing
+/// (a worker's question is shown on its own).
+pub fn stop_reason(payload: &Value) -> Option<String> {
+    fn first_line(v: &Value) -> Option<String> {
+        let line = v.as_str()?.lines().map(str::trim).find(|l| !l.is_empty())?;
+        let line: String = line.chars().take(300).collect();
+        Some(line.trim_end_matches('.').to_string())
+    }
+    let detail = ["comment", "reason", "error"]
+        .iter()
+        .find_map(|k| first_line(&payload["last"][*k]).or_else(|| first_line(&payload[*k])));
+    match (payload["why"].as_str().filter(|w| !w.is_empty()), detail) {
+        (Some(why), Some(d)) => Some(format!("{why}; the last try ended with: {d}.")),
+        (Some(why), None) => Some(format!("{why}.")),
+        (None, Some(d)) => Some(format!("It stopped with: {d}.")),
+        (None, None) => None,
+    }
+}
+
 pub fn archives(common_dir: &Path, toplevel: &Path) -> Vec<(String, i64)> {
     let repo = git::Safe::worktree(common_dir, toplevel);
     let listing = repo

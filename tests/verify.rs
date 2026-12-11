@@ -330,6 +330,127 @@ fn a_verify_failed_loop_ends_at_attempts_exhausted() {
     assert_eq!(payload["last_result"], "verify_failed", "{payload}");
     let log = text(&eom(&repo.dir, &["log", &key]));
     assert!(log.contains("attempts_exhausted"), "{log}");
+
+    // The person hears why the item stopped, not just the choices.
+    let d = engine
+        .store
+        .pending_decisions()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item == key)
+        .expect("a pending decision");
+    assert!(
+        d.question.contains("implement ran 3 times"),
+        "{}",
+        d.question
+    );
+    assert!(d.question.contains("tests:"), "{}", d.question);
+
+    // After a retry, the next worker hears it too.
+    engine
+        .decide(&d.id, "retry", Some("Try once more"), "cli")
+        .unwrap();
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("implement ran 3 times"), "{why}");
+    assert!(why.contains("Try once more"), "{why}");
+    let instructions = engine.brief(&tok).unwrap()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!instructions.contains("git reset"), "{instructions}");
+
+    // Putting the files back by hand on the first lap leaves nothing to stand.
+    std::fs::remove_file(wt.join("FAIL")).unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "Remove FAIL"]);
+    let r = engine
+        .submit(
+            &tok,
+            &json!({ "result": "no_change", "reason": "Back as it was." }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "refused", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("call ask"), "{r}");
+
+    // The person's answer still reaches the worker a lap later.
+    done(&engine, &tok, "Nothing left");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("still applies: Try once more"), "{why}");
+}
+
+#[test]
+fn work_put_back_by_hand_can_end_as_no_change() {
+    let repo = node_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Put it back");
+    wait_for_step(&engine, &key, "implement");
+    let wt = repo.worktree(&key);
+
+    // A first lap that passes, then a reviewer who wants more.
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("a.js"), "1\n").unwrap();
+    done(&engine, &tok, "Add a");
+    wait_for_step(&engine, &key, "review");
+    let verified = engine.item(&key).unwrap().last_verified_commit.unwrap();
+    let tok = lease(&engine, &driver, &key, "review");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "changes_requested", "summary": "Hm.", "changes": ["Try something"] }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "implement");
+
+    // The second lap breaks the tests; its commit stays in the worktree.
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("FAIL"), "x\n").unwrap();
+    done(&engine, &tok, "Add FAIL");
+    wait_for_step(&engine, &key, "implement");
+    assert_ne!(git(&wt, &["rev-parse", "HEAD"]), verified);
+
+    // The brief says how to undo it without git reset, which workers don't run.
+    let tok = lease(&engine, &driver, &key, "implement");
+    let instructions = engine.brief(&tok).unwrap()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!instructions.contains("git reset"), "{instructions}");
+    assert!(instructions.contains("submit no_change"), "{instructions}");
+
+    // Half undone is still work beyond the verified commit.
+    std::fs::write(wt.join("FAIL"), "y\n").unwrap();
+    let r = engine
+        .submit(
+            &tok,
+            &json!({ "result": "no_change", "reason": "Not yet." }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "refused", "{r}");
+    assert!(!r["why"].as_str().unwrap().contains("git reset"), "{r}");
+
+    // Put back by hand, it's taken, and the empty commits are dropped.
+    std::fs::remove_file(wt.join("FAIL")).unwrap();
+    let r = engine
+        .submit(
+            &tok,
+            &json!({ "result": "no_change", "reason": "The first version stands." }),
+        )
+        .unwrap();
+    assert_ne!(r["status"], "refused", "{r}");
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), verified);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
 }
 
 #[test]
