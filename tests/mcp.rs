@@ -27,7 +27,9 @@ fn tools_and_their_annotations() {
             "item_cancel",
             "item_create",
             "item_detail",
+            "item_park",
             "next",
+            "poll",
             "project_status",
             "release",
             "submit",
@@ -42,7 +44,16 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("brief")["readOnlyHint"], true);
     assert_eq!(ann("submit")["idempotentHint"], true);
     assert_eq!(ann("release")["idempotentHint"], true);
-    for t in ["next", "submit", "ask", "heartbeat", "release", "decide"] {
+    for t in [
+        "next",
+        "submit",
+        "ask",
+        "heartbeat",
+        "release",
+        "decide",
+        "poll",
+        "item_park",
+    ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
     }
     let create = tools.iter().find(|t| t["name"] == "item_create").unwrap();

@@ -39,6 +39,7 @@ pub mod timer;
 pub mod update;
 pub mod validate;
 pub mod wait;
+pub mod watcher;
 
 /// The binary's version, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

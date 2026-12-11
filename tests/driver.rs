@@ -40,6 +40,7 @@ impl Driver {
                     item,
                     force,
                     host: Host::ClaudeCode,
+                    watcher: false,
                 },
             )
             .unwrap();

@@ -90,11 +90,13 @@ cd <the repository>
 eom install --agent codex
 ```
 
-It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive` skill to `.agents/skills/`. Running it again changes only what differs.
+It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive` and `eom-setup` skills to `.agents/skills/`. Running it again changes only what differs.
 
 Check: `eom doctor` in the repository says Codex starts `eom` with its tools approved, that the agents and skill match this eom, and whether Codex trusts the repository. Codex reads `.codex/config.toml` only in a project it trusts: if the doctor says it doesn't, tell the person to open the folder in Codex and trust it when asked. Don't edit `~/.codex/config.toml` for them. Codex starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says.
 
-Tell the person to commit `.codex/config.toml`, `.codex/agents/` and `.agents/skills/eom-drive/`, and to start a new Codex chat at the repository's top folder.
+Tell the person to commit `.codex/config.toml`, `.codex/agents/` and `.agents/skills/`, and to start a new Codex chat at the repository's top folder.
+
+In the Codex app, a scheduled task can check the repository every 10 minutes and carry items on with no chat open. It costs a short model turn each run. Tell the person about it; if they want it, they run `$eom-setup` in a Codex chat there, which explains it and creates the task with their go-ahead. Don't create it for them. The Codex CLI has no scheduled tasks; there, the person runs `$eom-drive` again, or relies on the OS timer's notifications.
 
 ## 4. Set up the project (only if the person named a repository)
 
@@ -147,7 +149,7 @@ claude plugin update eom@eo-mini
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`.
 2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` and the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/` if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/` and `eom-setup/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
 4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

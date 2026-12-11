@@ -41,6 +41,14 @@ pub const FILES: &[(&str, &str)] = &[
         ".agents/skills/eom-drive/agents/openai.yaml",
         include_str!("../codex/skills/eom-drive/agents/openai.yaml"),
     ),
+    (
+        ".agents/skills/eom-setup/SKILL.md",
+        include_str!("../codex/skills/eom-setup/SKILL.md"),
+    ),
+    (
+        ".agents/skills/eom-setup/agents/openai.yaml",
+        include_str!("../codex/skills/eom-setup/agents/openai.yaml"),
+    ),
 ];
 
 /// The Codex agent for a role, if EO Mini ships one.
@@ -155,7 +163,7 @@ pub fn install(dir: &Path) -> Result<InstallReport> {
         );
     }
     notes.push(format!(
-        "Commit {CONFIG}, .codex/agents/ and .agents/skills/eom-drive/ so they stay with the repository, then start a new Codex chat at {} and run $eom-drive.",
+        "Commit {CONFIG}, .codex/agents/ and .agents/skills/ so they stay with the repository, then start a new Codex chat at {} and run $eom-drive. In the Codex app, $eom-setup creates the 10-minute scheduled tick.",
         top.display()
     ));
     Ok(InstallReport {

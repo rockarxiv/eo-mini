@@ -30,6 +30,13 @@ Call `next`, then switch on `kind`. Every answer has a `rule`; follow it, even w
 
 Stop when the person says stop.
 
+## The scheduled tick
+
+If the person set one up (`$eom-setup`), a scheduled task carries items on every 10 minutes while no chat drives them.
+
+- When the person asks for an item to carry on without this chat ("keep going on EOM-12 while I'm away"), call `item_park` with the item and their words, quoted, then stop calling `next` for it. The item stays this chat's.
+- `next` answers `parked` for an item parked for the tick, and `watcher_working` while a tick works on it. Leave those items alone. If the person wants a parked item back here, call `next` with its `item`.
+
 ## Rules
 
 - Never do a worker's step yourself: no edits, commits or reviews for an item. That holds even if a worker fails.

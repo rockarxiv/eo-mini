@@ -41,7 +41,7 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
     .unwrap();
 
     let r = install(&repo.dir);
-    assert!(statuses(&r).iter().take(5).all(|s| s == "written"), "{r}");
+    assert!(statuses(&r).iter().take(7).all(|s| s == "written"), "{r}");
     assert_eq!(r["config"]["status"], "updated", "{r}");
     let config = fs::read_to_string(repo.dir.join(".codex/config.toml")).unwrap();
     assert!(
@@ -70,6 +70,14 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
         (
             ".agents/skills/eom-drive/agents/openai.yaml",
             "skills/eom-drive/agents/openai.yaml",
+        ),
+        (
+            ".agents/skills/eom-setup/SKILL.md",
+            "skills/eom-setup/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-setup/agents/openai.yaml",
+            "skills/eom-setup/agents/openai.yaml",
         ),
     ] {
         assert_eq!(
@@ -118,7 +126,7 @@ fn doctor_checks_the_codex_setup() {
     let t = doctor(home.path());
     assert!(t.contains("with its tools approved (auto)"), "{t}");
     assert!(
-        t.contains("Codex's EO Mini agents and eom-drive skill match this eom"),
+        t.contains("Codex's EO Mini agents and skills match this eom"),
         "{t}"
     );
     assert!(t.contains("Codex doesn't trust"), "{t}");

@@ -58,6 +58,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V7,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V8,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -261,6 +265,14 @@ CREATE TABLE outbox (
 /// Slice 2.5: replies the person approved, waiting to be posted (plan §5).
 /// Slice 3.1: what each `eom mcp` saw of the agent host it ran under, for
 /// the Codex experiment (plan §11) and `eom hosts`.
+const SCHEMA_V8: &str = r#"
+-- An item its owner's chat parked for the Codex scheduled tick (the watcher
+-- driver), which may then work on it while the chat is still open.
+ALTER TABLE items ADD COLUMN watcher_parked_at INTEGER;
+-- When a scheduled tick put this decision in its reply, so it does so once.
+ALTER TABLE decisions ADD COLUMN watcher_reported_at INTEGER;
+"#;
+
 const SCHEMA_V7: &str = r#"
 -- One row per `eom mcp` process in this project: the client it answered,
 -- the host process it ran under, whether it could write the data folder and

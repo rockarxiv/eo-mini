@@ -61,6 +61,7 @@ fn next(engine: &Engine, driver: &str) -> Value {
                 item: None,
                 force: false,
                 host: Host::ClaudePlugin,
+                watcher: false,
             },
         )
         .unwrap()

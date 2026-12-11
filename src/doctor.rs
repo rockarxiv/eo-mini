@@ -193,9 +193,7 @@ fn codex_checks(top: &Path, checks: &mut Vec<Check>) {
         }
     }
     if s.missing.is_empty() && s.stale.is_empty() {
-        checks.push(ok(
-            "Codex's EO Mini agents and eom-drive skill match this eom",
-        ));
+        checks.push(ok("Codex's EO Mini agents and skills match this eom"));
     } else {
         let mut what = Vec::new();
         if !s.missing.is_empty() {
@@ -274,6 +272,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 order_checks(&path, checks);
                 codex_checks(&p.repo.toplevel, checks);
                 host_checks(&path, checks);
+                tick_checks(&path, &p.repo.toplevel, checks);
             }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(
                 format!("the store is at schema {from}; this eom needs {SCHEMA_VERSION}"),
@@ -726,6 +725,27 @@ fn host_checks(store_path: &Path, checks: &mut Vec<Check>) {
         } else {
             checks.push(ok(line));
         }
+    }
+}
+
+/// When the Codex scheduled tick last ran, in a repository set up for Codex (slice 3.3).
+fn tick_checks(store_path: &Path, top: &Path, checks: &mut Vec<Check>) {
+    let Ok(store) = Store::open_read_only(store_path) else {
+        return;
+    };
+    let ticks = store.watcher_ticks(10).unwrap_or_default();
+    let codex = crate::codex::setup(top).any();
+    match crate::watcher::describe_ticks(&ticks, crate::ids::now_ms()) {
+        Some((line, true)) => checks.push(ok(line)),
+        Some((line, false)) => checks.push(warn(
+            line,
+            "Check the EO Mini tick in the Codex app's Scheduled view. Local tasks run only while the app is open and the computer is awake.",
+        )),
+        None if codex => checks.push(warn(
+            "No Codex scheduled tick has run in this repository yet",
+            "In the Codex app, run $eom-setup to create it. Nothing to do if you drive items only from open chats.",
+        )),
+        None => {}
     }
 }
 
