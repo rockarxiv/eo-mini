@@ -1,0 +1,149 @@
+# EO Mini: implementation slices
+
+The build order in [plan.md §16](plan.md#16-build-order) has six phases. Phase 1 alone is still too big to build and check in one go, so this page cuts phases 1 to 3 into **slices**. Phases 4 to 6 are small enough to stay one slice each.
+
+Each slice:
+
+- ends with something the person can try for themselves, described under **Try it**;
+- is merged to `main` with the build green and the slices before it still working;
+- has its own test, under **Proves it**, that runs in CI from then on;
+- adds its own checks to `eom doctor`, so `doctor` grows with the slices.
+
+Section numbers (§) point into [plan.md](plan.md).
+
+## Phase 1: local, Claude Code only
+
+Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) runs end to end on a local branch, driven by a real Claude Code session through the plugin, installed from a release build. Seven slices get there. Each one runs a little more of that pipeline than the one before.
+
+### Slice 1. Foundations: the binary, the store and the validator
+
+**Try it.** Install `eom` from a CI build, run `eom init` in a repository, read the `eom/` files it writes, and run `eom validate`. Break `minimal.yaml` on purpose (drop a route, add a backward move without `cycles_exhausted`) and see `validate` name the problem. `eom status` and `eom log` answer, with nothing in them yet.
+
+**Includes.**
+
+- The Rust workspace, CI, and builds for macOS (arm64 and x86_64) and Linux on every push. Signed, published releases come in slice 7.
+- `eom install` (records the binary's path, runs migrations), `eom migrate`, and the contract-range check (§7).
+- The SQLite store, per project, keyed by project id and the git common dir (§3). It holds the **whole phase 1 data model from day one**, because these are hard to add later (§16): items, orders, lease generations, item ownership (driver records with process id and start time), entries, the `$return` record, both loop counters, jobs (including jobs that start themselves forward), the event log, and the outbox table, which nothing drains until phase 2.
+- `eom init`: writes `eom/project.yaml`, `eom/pipelines/minimal.yaml` and the default actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`, and says that phase 1 commits run without hooks or signing (§16).
+- `eom validate`: every routing rule in §5 (results to route, `$return` for retry-style person results, backward moves and their exemptions, `outcome` on done steps), plus actions and their schemas.
+- `eom status` and `eom log`, reading the store.
+
+**Depends on.** Nothing.
+
+**Proves it.** Unit tests for every validator rule, run against `minimal.yaml`, `delivery.yaml` and broken copies of both. A migration test from an empty store. A test that the binary refuses a contract outside its range.
+
+### Slice 2. Items, jobs and worktrees
+
+**Try it.** Add `eom mcp` to Claude Code as a plain MCP server (no plugin yet). Ask Claude to create an item: a worktree appears under `.eom/worktrees/`, and `eom status` shows it. Cancel it, see the archive ref in `eom log`, and bring the work back with the restore recipe.
+
+**Includes.**
+
+- `eom mcp`, the stdio server built on `rmcp`, with the driver's read and item tools: `item_create`, `item_cancel`, `item_detail`, `project_status`. Tool annotations as in §6.
+- The job runner (§7): jobs that start themselves forward, dead-job detection and safe retry, `eom job run`, `eom job wait` (result file only), and `eom script-run`.
+- The shipped `worktree` script (re-runnable, branching from the local base branch, snapshotting the item's rules from that commit) and `cleanup` script (archive first to `refs/eom/archive/<KEY>/<n>`, then remove).
+- `eom gc`, and the restore recipe in `troubleshooting.md`.
+- A temporary test pipeline, worktree → a person step → done, so an item can finish before the agent steps exist.
+
+**Depends on.** Slice 1.
+
+**Proves it.** Unit tests for jobs (self-starting, dead-job detection, the 50-second `job wait`). Abandon an item with unpushed and uncommitted work, restore it from its archive ref, and check `eom gc` prunes only archives past 30 days (§17). A `worktree` retry after a failed setup reuses the worktree.
+
+### Slice 3. Orders and the driver loop
+
+**Try it.** In the same plain MCP setup, ask Claude to "call `next` and do what it says" on an item whose pipeline is worktree → review → done. Claude spawns a reviewer subagent with the prompt EO Mini gave, the reviewer reads the branch and submits, and the item reaches `done`. Answer a `needs-attention` question with `eom decide` from a terminal.
+
+**Includes.**
+
+- The rest of the driver and worker tools: `next`, `brief`, `submit` (answers checked against the action's schema; no commits yet), `ask`, `heartbeat`, `release`, `decide`.
+- Every `next` kind in §6, with its `rule`, and the precedence across items: spawns and sealed runs first, unrelayed decisions next, then one passive answer that lists each waiting item.
+- Orders, leases measuring silence, generations, `replaces`, a slow worker's submit kept until the order is re-leased (§7).
+- Background workers: `worker_running`, deferred releases as `release_pending`, silence measured from the worker's own calls (§6).
+- Ownership by host session process, orphan adoption, `owned_elsewhere`, forced takeover on the person's words, and never `idle` while an item is open (§7).
+- Entries ("why you're here"), `$return`, `max_attempts`, `max_cycles`, `needs-attention`, and run-time filtering of person results.
+- `eom decide` and `eom release` on the command line.
+
+**Depends on.** Slice 2.
+
+**Proves it.** The scripted fake driver from §17, with every listed mistake: stopping early, a stale token, a stale `decision_id`, `submit` twice, a release on a background launch notice, `next` while a background worker runs, a spawn that fails after `next` leased the order, a driver restarted mid-item, two items where one waits on a question. Unit tests for routing, `$return`, entries, both loop limits and lease generations.
+
+### Slice 4. Commits and verification
+
+**Try it.** Run the real `minimal.yaml` on a small project of your own, still with plain MCP. The implementer edits the worktree and submits; EO Mini commits, runs your tests in the verify checkout, and passes the commit to review. Break a test and watch the item come back to the implementer with the failing output.
+
+**Includes.**
+
+- The commit job (§7): staging rules, merge commits, refusing leftover conflict markers, hooks and signing off, never staging `verify.copy` files.
+- The verify checkout (a linked worktree on a detached `HEAD`): `checkout --force`, `clean -fdx` keeping `verify.keep`, `verify.setup` tracked per checkout, `verify.copy`; run in the person's own environment in this phase.
+- The checks `commit`, `staged-files` (lists files, warns about size in phase 1), `no-rule-edits`, `agent-config-edits` and `tests`, and `verify_failed` versus `failed`.
+- Leftovers in the brief, `no_change` and its refusals, the last verified commit, and the `done` step's branch-tip check.
+
+**Depends on.** Slice 3.
+
+**Proves it.** A Node project whose `node_modules` isn't committed passes; a second item's fresh verify checkout runs setup. A `verify_failed` loop ends at `attempts_exhausted`. A stray commit on the branch tip is archived at `done`. A worker that rewrites the worktree's `.git` file is caught (§17).
+
+### Slice 5. The Claude Code plugin
+
+**Try it.** Install the plugin, run `/eom:eom-drive` and say "create an item for …". Claude drives the item to `done` on its own, spawning the shipped implementer and reviewer, with no permission prompts once you've accepted the rules `eom init` showed you.
+
+**Includes.**
+
+- The plugin: `.mcp.json` and the `bin/eom` shim (`exec`s the recorded binary, falls back to standard locations, passes the contract range).
+- The `eom-drive` skill, and the `eom-implementer` and `eom-reviewer` agent definitions (§9, §15).
+- The local permission rules `eom init` proposes, written only on the person's yes (§9).
+- `eom doctor` checks for the plugin, the contracts, the permission mode and the rules.
+- Without a monitor yet, `next` gives the `eom job wait` rules, so long test runs still work.
+
+**Depends on.** Slice 4.
+
+**Proves it.** The first conformance run with a real Claude Code session (§17): count paraphrased prompts, steps done by the driver itself, early stops and answers given for the person; check workers edit only in the worktree, on their own model, and list what host context reached them. Run it in Manual, `auto` and `acceptEdits` modes.
+
+### Slice 6. Wake lines
+
+**Try it.** Start an item whose tests take a few minutes and leave the session alone. When the job ends, a line from the monitor wakes Claude and it carries on. A question for you shows up the same way, and answering it from a terminal with `eom decide` also wakes the session.
+
+**Includes.**
+
+- `eom wait` as a plugin monitor with `when: on-skill-invoke:eom-drive`: wake lines only on stdout, logs to a file, supervising its own loop (§11).
+- Listener registration and pairing by walking the process tree, routing lines to the owner's listener or any live one, and "listener unpaired" in `project_status`.
+- The re-announce schedule for unleased orders (30 minutes, an hour, then every 4 hours), and lines that stand alone after `/clear`.
+- `next` choosing its rule by whether this session has a live listener.
+
+**Depends on.** Slice 5.
+
+**Proves it.** Listener tests: a killed `eom wait` comes back or its lines reach another listener; two sessions each get only their own items' lines; an unpaired listener falls back to the `eom job wait` rule. A conformance run where the driver is woken by a line, not by the person.
+
+### Slice 7. Releases and the install guide
+
+**Try it.** On a clean machine, hand an agent `INSTALL.md` and the repository, and let it install EO Mini, connect Claude Code, set up a project and report back what you still need to do.
+
+**Includes.**
+
+- Published release builds for macOS (arm64, x86_64) and Linux (static), with checksums, downloadable with `gh release download` while the repository is private.
+- `INSTALL.md` (§14) with a check after each step, `troubleshooting.md`, `eom self-update` and `eom uninstall`.
+- `eom doctor` complete for phase 1.
+- The docs say that tests run without the OS sandbox in phase 1.
+
+**Depends on.** Slice 6.
+
+**Proves it.** An agent follows `INSTALL.md` on a clean macOS and a clean Linux machine and `eom doctor` comes back clean. A `self-update` across a schema change migrates the store and keeps items in flight.
+
+## Phase 2: pull requests
+
+Settle the open points listed in §16 before slice 2.3. Six slices:
+
+1. **The verify sandbox.** `sandbox-exec` and `bwrap`, EO Mini's own build caches, the environment allowlist, setup with network only when a setup input changed, and the dry run at init. Asking about hooks and signing at init. *Try it:* your project's tests pass under the sandbox, and a test that reaches the network fails as a setup problem.
+2. **Scans and secrets.** `secret-scan` on what the item introduces, `staged-files` refusing oversized files, `allow_finding` stored per item, the secret entry kind that asks instead of editing, the redactor and the secret store. *Try it:* a fake key in a commit comes back to the worker, and a fixture you allow stays allowed.
+3. **Publishing.** `sync` (merge, never rebase), `publish` and its results, draft PRs, `origin/<base>`, `approve-push` for public remotes, the outbox drain, and `blocked_by`. *Try it:* an item opens a draft PR on GitHub.
+4. **Watching the PR.** `watch-pr` with watch state, the collaborator filter and CI failures sent to the implementer; `mark-ready`, `ready-pr`, `reopen-pr`, and merged and closed PRs. *Try it:* a failing CI run brings the item back, and marking the PR ready moves it on.
+5. **Comments and replies.** The read-only planner, `plan-replies`, `approve-change`, `reply-pr` and `approve-reply`. *Try it:* a reviewer's comment turns into a plan you approve, a change and a posted reply.
+6. **While nobody is there.** `eom poll --notify`, the OS timer and re-announced `poll` lines. *Try it:* close every session, leave a review comment, and get a notification.
+
+## Phase 3: Codex
+
+1. **The experiment** (§11): MCP outside the sandbox, tools without approval, the 10-minute schedule, how the Codex app hosts chats, whether a tick's workers outlive its run, and the shell timeout. Its results can change the next two slices.
+2. **Driving from Codex.** `eom install --agent codex`, the agent files, skills and tool annotations. *Try it:* `$eom-drive` runs `minimal.yaml` in a Codex chat.
+3. **The scheduled watcher.** The `poll` and `item_park` tools, the watcher driver lease and the scheduled task that `eom-setup` creates. *Try it:* a review comment is picked up by the 10-minute tick with no chat open.
+
+## Phases 4 to 6
+
+One slice each, as in §16: sealed reviewer runs, custom scripts and the pipeline-editing skills, and the optional minimal UI.

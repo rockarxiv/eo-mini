@@ -14,6 +14,7 @@ EO Mini never starts an agent on its own; the one exception is a sealed review r
 Plan only. No code yet.
 
 - [`docs/plan.md`](docs/plan.md): the design, the MCP tools, the step loop, scripts, subagent isolation, how pull request review reaches the agent, the repository layout, what EO Mini guarantees and what it only guides, failure handling, the agent install guide, the skills that ship, the build order, testing, and the decisions still open.
+- [`docs/slices.md`](docs/slices.md): the build order cut into small slices, each with something to try and the test that proves it.
 - [`docs/eo-today.md`](docs/eo-today.md): how EO runs agents and scripts today, with file references, for the parts EO Mini borrows.
 
 ## License
