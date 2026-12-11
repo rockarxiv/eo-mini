@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod claude;
+pub mod codex;
 pub mod commands;
 pub mod contract;
 pub mod doctor;

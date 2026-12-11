@@ -81,7 +81,20 @@ Check: `claude plugin list` shows `eom@eo-mini`, and `eom doctor` says the plugi
 
 A Claude Code session that is already running won't see the plugin. Tell the person to start a new session.
 
-Codex isn't supported in this version.
+## 3b. Connect Codex (if the person uses it)
+
+Codex has no plugin for EO Mini. Instead, `eom install --agent codex`, run in the repository, writes what Codex needs into it:
+
+```sh
+cd <the repository>
+eom install --agent codex
+```
+
+It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive` skill to `.agents/skills/`. Running it again changes only what differs.
+
+Check: `eom doctor` in the repository says Codex starts `eom` with its tools approved, that the agents and skill match this eom, and whether Codex trusts the repository. Codex reads `.codex/config.toml` only in a project it trusts: if the doctor says it doesn't, tell the person to open the folder in Codex and trust it when asked. Don't edit `~/.codex/config.toml` for them. Codex starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says.
+
+Tell the person to commit `.codex/config.toml`, `.codex/agents/` and `.agents/skills/eom-drive/`, and to start a new Codex chat at the repository's top folder.
 
 ## 4. Set up the project (only if the person named a repository)
 
@@ -116,9 +129,9 @@ Check: no `FAIL` lines. Each `warn` line says what to do; fix those you can, and
 Tell the person, in plain words:
 
 - what you installed, and where (`eom --version`, the binary's path);
-- what they still need to do: commit `eom/`, restart Claude Code, decide on the permission rules, anything `eom doctor` left;
+- what they still need to do: commit `eom/` (and the Codex files, if you ran step 3b), restart Claude Code or start a new Codex chat, decide on the permission rules, anything `eom doctor` left;
 - whether the sandbox works (`eom doctor`), and what `eom init`'s dry run said;
-- how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …".
+- how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …". In Codex, start a chat there and run `$eom-drive`.
 
 ## Updating
 
@@ -128,13 +141,13 @@ claude plugin marketplace update eo-mini
 claude plugin update eom@eo-mini
 ```
 
-`eom self-update` downloads the newest release with `gh`, checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do.
+`eom self-update` downloads the newest release with `gh`, checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. In each repository driven from Codex, run `eom install --agent codex` again, which updates the agents and skill, and start a new chat.
 
 ## Uninstalling
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`.
 2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` and the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/` if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
 4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

@@ -37,6 +37,8 @@ pub fn shared() -> &'static Path {
             // `eom mcp` doesn't open a connection to GitHub to see whether
             // it can (tests/hosts.rs names an outcome instead).
             std::env::set_var("EOM_NETWORK_PROBE", "not probed in tests");
+            // Codex's user config, where trust is recorded (tests/codex.rs).
+            std::env::set_var("CODEX_HOME", dir.join("codex-home"));
             for m in eom::hosts::SANDBOX_MARKERS {
                 std::env::remove_var(m);
             }

@@ -147,6 +147,8 @@ pub struct Server {
     set_up: bool,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
+    /// The repository has EO Mini's Codex agent files.
+    codex_agents: bool,
     /// The repository's top, when the session started in a folder below it.
     wrong_folder: Option<PathBuf>,
     tool_router: ToolRouter<Server>,
@@ -171,6 +173,10 @@ impl Server {
                 (real(&cwd) != real(top)).then(|| top.clone())
             }
             _ => None,
+        };
+        let codex_agents = match &found {
+            Found::Project(p) => crate::codex::agents_installed(&p.repo.toplevel),
+            _ => false,
         };
         let mut tool_router = Self::tool_router();
         if !set_up {
@@ -198,6 +204,7 @@ impl Server {
             run: Arc::new(Mutex::new(None)),
             set_up,
             plugin: crate::claude::from_plugin(),
+            codex_agents,
             wrong_folder,
             tool_router,
         }
@@ -275,6 +282,7 @@ impl Server {
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
             .with_plugin(self.plugin)
+            .with_codex_agents(self.codex_agents)
     }
 
     #[tool(
