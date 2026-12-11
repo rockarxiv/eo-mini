@@ -27,8 +27,16 @@ use super::{Input, Output, SandboxInput, VerifyInput, check_pointer, find_admin_
 use crate::git::Safe;
 use crate::sandbox;
 
-/// New files above this size get a warning (phase 1 only warns).
+/// New files above this size get a warning, for jobs queued without a size
+/// limit (as phase 1 did).
 pub const SIZE_LIMIT: u64 = 1024 * 1024;
+
+/// The size limit for new and binary files, in megabytes, unless
+/// `verify.size_limit_mb` says otherwise.
+pub const DEFAULT_SIZE_LIMIT_MB: u64 = 5;
+
+/// How many changed files the secret scan reads at most.
+const SCAN_FILES: usize = 5000;
 
 /// How much of a failing command's output goes into the entry.
 const OUTPUT_TAIL: usize = 4000;
@@ -141,39 +149,42 @@ fn verify(input: &Input) -> Result<Output> {
     }
 
     // Stage tracked changes and new files that .gitignore doesn't exclude,
-    // never the files `verify.copy` lists.
-    let mut add: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
-    for c in &input.copy {
-        add.push(format!(":(exclude,literal){c}"));
-    }
-    let add_refs: Vec<&str> = add.iter().map(String::as_str).collect();
-    wt.run(&add_refs)
-        .context("can't stage the worktree's changes")?;
-    let staged = wt
-        .try_run(&["diff", "--cached", "--quiet", "HEAD", "--"])
-        .is_none();
+    // never the files `verify.copy` lists. A recheck commits nothing: it
+    // checks the commit the worktree already holds.
     let mut committed = false;
-    if staged || merging {
-        let message = v.message.trim();
-        if message.is_empty() {
-            bail!("the commit message is empty");
+    if !v.recheck {
+        let mut add: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
+        for c in &input.copy {
+            add.push(format!(":(exclude,literal){c}"));
         }
-        wt.run(&[
-            "-c",
-            if v.sign {
-                "commit.gpgSign=true"
-            } else {
-                "commit.gpgSign=false"
-            },
-            "commit",
-            "--quiet",
-            "--no-verify",
-            "--cleanup=strip",
-            "-m",
-            message,
-        ])
-        .context("can't commit the worktree")?;
-        committed = true;
+        let add_refs: Vec<&str> = add.iter().map(String::as_str).collect();
+        wt.run(&add_refs)
+            .context("can't stage the worktree's changes")?;
+        let staged = wt
+            .try_run(&["diff", "--cached", "--quiet", "HEAD", "--"])
+            .is_none();
+        if staged || merging {
+            let message = v.message.trim();
+            if message.is_empty() {
+                bail!("the commit message is empty");
+            }
+            wt.run(&[
+                "-c",
+                if v.sign {
+                    "commit.gpgSign=true"
+                } else {
+                    "commit.gpgSign=false"
+                },
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "--cleanup=strip",
+                "-m",
+                message,
+            ])
+            .context("can't commit the worktree")?;
+            committed = true;
+        }
     }
     let commit = wt.run(&["rev-parse", "HEAD"])?;
     let parents: Vec<String> = wt
@@ -192,6 +203,8 @@ fn verify(input: &Input) -> Result<Output> {
     let mut checks: Vec<Check> = Vec::new();
     let mut new_files: Vec<String> = Vec::new();
     let mut large: Vec<Value> = Vec::new();
+    let mut secret_findings: Vec<crate::scan::Finding> = Vec::new();
+    let mut allowed_found: Vec<String> = Vec::new();
     let mut agent_config: Vec<String> = Vec::new();
     let mut rule_edits: Vec<String> = Vec::new();
     let mut setup_note = Value::Null;
@@ -223,7 +236,20 @@ fn verify(input: &Input) -> Result<Output> {
             }
             "staged-files" => {
                 new_files = added.clone();
-                for f in &added {
+                let limit = v
+                    .size_limit_mb
+                    .map(|mb| mb * 1024 * 1024)
+                    .unwrap_or(SIZE_LIMIT);
+                // New files, and changed files git treats as binary.
+                let mut sized: Vec<String> = added.clone();
+                if v.size_limit_mb.is_some() {
+                    for f in binary_paths(&wt, &previous, &commit)? {
+                        if changed.contains(&f) && !sized.contains(&f) {
+                            sized.push(f);
+                        }
+                    }
+                }
+                for f in &sized {
                     let size: u64 = wt
                         .try_run(&["cat-file", "-s", &format!("{commit}:{f}")])
                         .and_then(|s| s.parse().ok())
@@ -232,25 +258,101 @@ fn verify(input: &Input) -> Result<Output> {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| LOCKFILES.contains(&n));
-                    if size > SIZE_LIMIT && !lockfile {
+                    if size > limit && !lockfile {
                         large.push(json!({ "path": f, "bytes": size }));
                     }
                 }
-                let note = if large.is_empty() {
-                    format!("{} new file(s)", added.len())
-                } else {
-                    format!(
-                        "{} new file(s); {} over {} KiB, which phase 1 only warns about",
-                        added.len(),
-                        large.len(),
-                        SIZE_LIMIT / 1024
-                    )
+                let names = || {
+                    large
+                        .iter()
+                        .map(|l| {
+                            format!(
+                                "{} ({:.1} MB)",
+                                l["path"].as_str().unwrap_or_default(),
+                                l["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
-                checks.push(Check {
-                    name: name.clone(),
-                    ok: true,
-                    note,
-                    output: None,
+                checks.push(match v.size_limit_mb {
+                    Some(mb) if !large.is_empty() => Check {
+                        name: name.clone(),
+                        ok: false,
+                        note: format!(
+                            "these files are over the {mb} MB limit for new and binary files: {}. Take them out of the change (remove them, or add them to .gitignore) and submit again; if the item needs them, call ask",
+                            names()
+                        ),
+                        output: None,
+                    },
+                    Some(_) => Check {
+                        name: name.clone(),
+                        ok: true,
+                        note: format!("{} new file(s)", added.len()),
+                        output: None,
+                    },
+                    None => Check {
+                        name: name.clone(),
+                        ok: true,
+                        note: if large.is_empty() {
+                            format!("{} new file(s)", added.len())
+                        } else {
+                            format!(
+                                "{} new file(s); {} over {} KiB, which this job only warns about",
+                                added.len(),
+                                large.len(),
+                                SIZE_LIMIT / 1024
+                            )
+                        },
+                        output: None,
+                    },
+                });
+            }
+            "secret-scan" => {
+                let found = scan_item(&wt, &previous, &commit, &parents, &changed)?;
+                for f in found {
+                    if v.allowed_findings.contains(&f.fingerprint) {
+                        if !allowed_found.contains(&f.fingerprint) {
+                            allowed_found.push(f.fingerprint.clone());
+                        }
+                    } else if !secret_findings
+                        .iter()
+                        .any(|s| s.fingerprint == f.fingerprint && s.path == f.path)
+                    {
+                        secret_findings.push(f);
+                    }
+                }
+                checks.push(if secret_findings.is_empty() {
+                    Check {
+                        name: name.clone(),
+                        ok: true,
+                        note: if allowed_found.is_empty() {
+                            "nothing that looks like a secret in what the item changed".into()
+                        } else {
+                            format!(
+                                "nothing new that looks like a secret; {} finding(s) the person allowed",
+                                allowed_found.len()
+                            )
+                        },
+                        output: None,
+                    }
+                } else {
+                    Check {
+                        name: name.clone(),
+                        ok: false,
+                        note: format!(
+                            "the change adds what looks like a secret:\n{}",
+                            secret_findings
+                                .iter()
+                                .map(|f| format!(
+                                    "- {}:{} ({}): {}",
+                                    f.path, f.line, f.rule, f.preview
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ),
+                        output: None,
+                    }
                 });
             }
             "no-rule-edits" => {
@@ -328,6 +430,12 @@ fn verify(input: &Input) -> Result<Output> {
         "agent_config": agent_config,
         "rule_edits": rule_edits,
     });
+    if !secret_findings.is_empty() {
+        result_entry["secret_findings"] = json!(secret_findings);
+    }
+    if !allowed_found.is_empty() {
+        result_entry["allowed_findings"] = json!(allowed_found);
+    }
 
     // The tests run last, and only when the quick checks passed.
     let quick_failed = checks.iter().any(|c| !c.ok);
@@ -592,6 +700,91 @@ fn item_paths(
         });
     }
     Ok(paths)
+}
+
+/// Paths git treats as binary between two commits.
+fn binary_paths(wt: &Safe, from: &str, to: &str) -> Result<Vec<String>> {
+    let out = wt.run(&["diff", "--numstat", "-z", "--no-renames", from, to, "--"])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|rec| rec.strip_prefix("-\t-\t"))
+        .map(str::to_string)
+        .collect())
+}
+
+/// The lines a file's diff adds, with their line numbers in `to`.
+fn added_lines(wt: &Safe, from: &str, to: &str, path: &str) -> Vec<(u64, String)> {
+    let Some(diff) = wt.try_run(&[
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        from,
+        to,
+        "--",
+        &format!(":(literal){path}"),
+    ]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut line_no: u64 = 0;
+    for l in diff.lines() {
+        if let Some(h) = l.strip_prefix("@@ ") {
+            // @@ -a,b +c,d @@
+            line_no = h
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix('+'))
+                .and_then(|p| p.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+        } else if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        } else if let Some(text) = l.strip_prefix('+') {
+            out.push((line_no, text.to_string()));
+            line_no += 1;
+        }
+    }
+    out
+}
+
+/// What looks like a secret in the lines the item introduced since `previous`
+/// (plan §4). On a merge commit, lines that the other side already had came
+/// from the base branch, which the item can't change, so they're skipped.
+fn scan_item(
+    wt: &Safe,
+    previous: &str,
+    commit: &str,
+    parents: &[String],
+    changed: &[String],
+) -> Result<Vec<crate::scan::Finding>> {
+    let binary = binary_paths(wt, previous, commit)?;
+    let mut found = Vec::new();
+    for path in changed.iter().take(SCAN_FILES) {
+        if binary.contains(path) {
+            continue;
+        }
+        let lines = added_lines(wt, previous, commit, path);
+        if lines.is_empty() {
+            continue;
+        }
+        let theirs: std::collections::HashSet<String> = if parents.len() > 1 {
+            wt.try_run(&["show", &format!("{}:{path}", parents[1])])
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        } else {
+            Default::default()
+        };
+        for (n, text) in lines {
+            if theirs.contains(&text) {
+                continue;
+            }
+            found.extend(crate::scan::scan_line(path, n, &text));
+        }
+    }
+    Ok(found)
 }
 
 enum Tests {

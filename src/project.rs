@@ -95,10 +95,18 @@ pub struct VerifyConfig {
     /// Git hooks run as a check inside the sandbox (`pre-commit`, `commit-msg`).
     #[serde(default)]
     pub hooks: Vec<String>,
+    /// New and binary files over this many megabytes fail `staged-files`;
+    /// lockfiles are exempt.
+    #[serde(default = "size_limit")]
+    pub size_limit_mb: u64,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn size_limit() -> u64 {
+    crate::shipped::verify::DEFAULT_SIZE_LIMIT_MB
 }
 
 impl Default for VerifyConfig {
@@ -114,6 +122,7 @@ impl Default for VerifyConfig {
             env: Vec::new(),
             read: Vec::new(),
             hooks: Vec::new(),
+            size_limit_mb: size_limit(),
         }
     }
 }

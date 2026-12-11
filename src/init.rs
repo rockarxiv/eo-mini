@@ -292,6 +292,7 @@ verify:
   env: {env}   # more environment variables passed into the sandbox, by name
   read: {read}   # folders in your home folder the sandbox may read (toolchains on PATH are found by themselves)
   hooks: {hooks}   # git hooks run as a check inside the sandbox: pre-commit, commit-msg
+  size_limit_mb: {size_limit}   # new and binary files over this size fail the staged-files check (lockfiles are exempt)
 commits:
   sign: {sign}   # sign the commits EO Mini makes (eom init checks it works without a prompt)
 ",
@@ -311,6 +312,7 @@ commits:
         env = yaml_list(&c.verify.env),
         read = yaml_list(&c.verify.read),
         hooks = yaml_list(&c.verify.hooks),
+        size_limit = c.verify.size_limit_mb,
         sign = c.commits.sign,
     )
 }

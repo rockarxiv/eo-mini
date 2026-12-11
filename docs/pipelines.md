@@ -86,6 +86,8 @@ An action (`eom/actions/<name>.yaml`) is what an agent step asks for: its result
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
+| `bad-size-limit` | `verify.size_limit_mb` is at least 1. |
+| `allowed-findings-parse`, `bad-fingerprint` | `eom/allowed-findings.yaml` is in the right format, and each fingerprint is 16 hexadecimal characters, as `eom decide --for-future-items` writes them. |
 | `no-sandbox` | (warning) `verify.sandbox` is off, so setup and tests run in the person's normal environment. |
 | `no-pipelines`, `default-pipeline` | There's at least one pipeline, and `default_pipeline` names one. |
 | `unreadable` | Every file can be read. |

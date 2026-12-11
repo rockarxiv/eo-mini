@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod work;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

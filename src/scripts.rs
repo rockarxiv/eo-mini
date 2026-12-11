@@ -35,8 +35,16 @@ pub struct Manifest {
     pub time_limit_secs: u64,
     /// Programs it needs on `PATH`.
     pub needs: &'static [&'static str],
+    /// Secrets from the secret store it gets when it runs (plan §4). Left out
+    /// of the manifest's JSON when empty, so older snapshots keep their hash.
+    #[serde(skip_serializing_if = "no_secrets")]
+    pub secrets: &'static [&'static str],
     /// The slice that makes it runnable.
     pub runnable_from: &'static str,
+}
+
+fn no_secrets(s: &&'static [&'static str]) -> bool {
+    s.is_empty()
 }
 
 pub static SHIPPED: &[Manifest] = &[
@@ -50,6 +58,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 1800,
         needs: &["git"],
+        secrets: &[],
         runnable_from: "slice 2",
     },
     Manifest {
@@ -62,6 +71,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 300,
         needs: &["git"],
+        secrets: &[],
         runnable_from: "slice 2",
     },
     Manifest {
@@ -74,6 +84,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 3600,
         needs: &["git", "sh"],
+        secrets: &[],
         runnable_from: "slice 4",
     },
     Manifest {
@@ -86,6 +97,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 600,
         needs: &["git"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
     Manifest {
@@ -109,6 +121,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 600,
         needs: &["git", "gh"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
     Manifest {
@@ -121,6 +134,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 120,
         needs: &["gh"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
     Manifest {
@@ -133,6 +147,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 300,
         needs: &["gh"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
     Manifest {
@@ -145,6 +160,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 120,
         needs: &["gh"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
     Manifest {
@@ -166,6 +182,7 @@ pub static SHIPPED: &[Manifest] = &[
         safe_to_repeat: true,
         time_limit_secs: 120,
         needs: &["gh"],
+        secrets: &[],
         runnable_from: "phase 2",
     },
 ];

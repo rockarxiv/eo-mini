@@ -43,6 +43,9 @@ pub struct Rules {
     /// `name@version` → SHA-256 of the manifest built into this binary.
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
+    /// `eom/allowed-findings.yaml`, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_findings: Option<String>,
 }
 
 impl Rules {
@@ -67,6 +70,15 @@ impl Rules {
             }
         }
         out
+    }
+
+    /// The fingerprints `eom/allowed-findings.yaml` allows for every item.
+    pub fn allowed_fingerprints(&self) -> Vec<String> {
+        self.allowed_findings
+            .as_deref()
+            .and_then(|s| crate::scan::AllowedFindings::parse(s).ok())
+            .map(|a| a.fingerprints())
+            .unwrap_or_default()
     }
 
     /// Records the manifests of the shipped scripts `pipeline` uses.
@@ -121,6 +133,13 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
             pipelines: BTreeMap::new(),
             actions: BTreeMap::new(),
             scripts: BTreeMap::new(),
+            allowed_findings: crate::git::try_run(
+                &top,
+                &[
+                    "show",
+                    &format!("{c}:{rel}/{}", crate::scan::ALLOWED_FINDINGS_FILE),
+                ],
+            ),
         };
         for (sub, map) in [
             ("pipelines", &mut rules.pipelines),
@@ -154,6 +173,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         pipelines: BTreeMap::new(),
         actions: BTreeMap::new(),
         scripts: BTreeMap::new(),
+        allowed_findings: fs::read_to_string(eom_dir.join(crate::scan::ALLOWED_FINDINGS_FILE)).ok(),
     };
     for (sub, map) in [
         ("pipelines", &mut rules.pipelines),

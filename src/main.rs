@@ -166,8 +166,17 @@ enum Command {
         /// Words to go with it, for the worker that picks the item up.
         #[arg(long)]
         answer: Option<String>,
+        /// With allow_finding: also allow the finding for every later item,
+        /// by adding it to eom/allowed-findings.yaml (commit that file).
+        #[arg(long)]
+        for_future_items: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Keep secrets for this project's scripts, in the OS keyring.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
     /// Give back an order whose worker ended without submitting, like `release` in MCP.
     Release {
@@ -201,6 +210,22 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum SecretCommand {
+    /// Keep a secret. Reads the value from stdin (without echo at a terminal).
+    Set {
+        /// The secret's name, like NPM_TOKEN.
+        name: String,
+    },
+    /// List the secrets kept for this project, by name.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a secret.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum JobCommand {
     /// Wait for a job to end and say how it ended. Gives up after 50 seconds; call it again then.
     Wait {
@@ -218,6 +243,41 @@ enum JobCommand {
         store: PathBuf,
         id: String,
     },
+}
+
+/// Reads a secret's value from stdin, without echo when it's a terminal.
+fn read_secret(name: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let mut saved: Option<libc::termios> = None;
+    if tty {
+        eprint!("Value for {name} (not shown): ");
+        // SAFETY: tcgetattr and tcsetattr on stdin with a termios we own.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                saved = Some(t);
+                t.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if let Some(t) = saved {
+        // SAFETY: restores the settings read above.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+        }
+        eprintln!();
+    }
+    read?;
+    let value = line.trim_end_matches(['\n', '\r']).to_string();
+    if value.is_empty() {
+        anyhow::bail!("no value was given for {name}");
+    }
+    Ok(value)
 }
 
 fn print_json<T: serde::Serialize>(v: &T) {
@@ -601,8 +661,13 @@ fn main() -> ExitCode {
             id,
             result,
             answer,
+            for_future_items,
             json,
         } => {
+            if for_future_items && result != "allow_finding" {
+                eprintln!("eom: --for-future-items goes with the allow_finding result");
+                return ExitCode::from(exit::PROBLEMS as u8);
+            }
             let engine = match current_exe()
                 .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
             {
@@ -611,17 +676,84 @@ fn main() -> ExitCode {
             };
             match engine.decide(&id, &result, answer.as_deref(), "cli") {
                 Ok(d) => {
+                    let future = if for_future_items {
+                        match engine.allow_for_future_items(&id, answer.as_deref()) {
+                            Ok(f) => Some(f),
+                            Err(e) => {
+                                eprintln!("eom: {e:#}");
+                                return ExitCode::from(exit::PROBLEMS as u8);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if json {
-                        print_json(&d);
+                        let mut v = serde_json::to_value(&d).expect("serializing");
+                        if let Some((file, added)) = &future {
+                            v["allowed_findings_file"] = serde_json::json!(file);
+                            v["allowed_findings_added"] = serde_json::json!(added);
+                        }
+                        print_json(&v);
                     } else {
                         let step = d.step.as_deref().unwrap_or("-");
                         println!(
                             "Recorded {} for {}. It's now on {step}, waiting on {}.",
                             d.result, d.item, d.waiting_on
                         );
+                        if let Some((file, added)) = future {
+                            println!(
+                                "Added {added} finding(s) to {}. Commit it on the base branch so later items skip them.",
+                                file.display()
+                            );
+                        }
                     }
                     ExitCode::SUCCESS
                 }
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    ExitCode::from(exit::PROBLEMS as u8)
+                }
+            }
+        }
+
+        Command::Secret { command } => {
+            let engine = match current_exe()
+                .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
+            {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            let store = engine.secrets();
+            let res = match command {
+                SecretCommand::Set { name } => read_secret(&name).and_then(|value| {
+                    let s = store.set(&name, &value)?;
+                    if let Some(w) = &s.warning {
+                        eprintln!("eom: {w}");
+                    }
+                    println!("Kept {name} in {}.", s.backend.describe());
+                    Ok(())
+                }),
+                SecretCommand::List { json } => store.list().map(|all| {
+                    if json {
+                        print_json(&all);
+                    } else if all.is_empty() {
+                        println!("No secrets are kept for this project.");
+                    } else {
+                        for s in all {
+                            println!("{}  ({})", s.name, s.backend.describe());
+                        }
+                    }
+                }),
+                SecretCommand::Remove { name } => store.remove(&name).map(|gone| {
+                    if gone {
+                        println!("Removed {name}.");
+                    } else {
+                        println!("There's no secret {name} for this project.");
+                    }
+                }),
+            };
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("eom: {e:#}");
                     ExitCode::from(exit::PROBLEMS as u8)

@@ -38,6 +38,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V2,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V3,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -239,6 +243,38 @@ CREATE TABLE outbox (
 "#;
 
 /// Slice 6: the `eom wait` listeners and the wake lines they printed (plan §11).
+const SCHEMA_V3: &str = r#"
+-- Secret-scan findings on an item's commits (plan §4). `open` until a later
+-- commit passes the scan or the person allows it; `allowed` findings are
+-- skipped by every later scan of the item. `order_id` is the order whose
+-- submission the scan stopped, so an allowed finding can be checked again
+-- without a new worker.
+CREATE TABLE findings (
+    id           INTEGER PRIMARY KEY,
+    item_id      INTEGER NOT NULL REFERENCES items(id),
+    fingerprint  TEXT NOT NULL,
+    rule         TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    line         INTEGER NOT NULL,
+    preview      TEXT NOT NULL,
+    commit_sha   TEXT,
+    order_id     INTEGER REFERENCES orders(id),
+    state        TEXT NOT NULL CHECK (state IN ('open', 'allowed', 'resolved')),
+    decision_id  TEXT,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+CREATE INDEX findings_item ON findings(item_id, state);
+
+-- The names of the secrets kept for this project and where each is kept;
+-- never the values (plan §4).
+CREATE TABLE secrets (
+    name        TEXT PRIMARY KEY,
+    backend     TEXT NOT NULL CHECK (backend IN ('keychain', 'secret_service', 'file')),
+    created_at  INTEGER NOT NULL
+) STRICT;
+"#;
+
 const SCHEMA_V2: &str = r#"
 -- One row per `eom wait` process. It pairs with the agent session whose
 -- host process it runs under, as `eom mcp` does for drivers.
