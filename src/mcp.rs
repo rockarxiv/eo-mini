@@ -341,7 +341,7 @@ impl Server {
 
     #[tool(
         name = "submit",
-        description = "For a worker: record your answer to your order. EO Mini checks it against the answer schema and moves the item on.",
+        description = "For a worker: record your answer to your order. EO Mini checks it against the answer schema and moves the item on; for a step that verifies its work, EO Mini first commits the worktree with your commit message and runs the project's checks on that commit.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -365,6 +365,13 @@ impl Server {
                             .collect::<Vec<_>>()
                             .join("; "))
                         .unwrap_or_default(),
+                    v["rule"].as_str().unwrap_or_default()
+                );
+            }
+            if v["status"] == "refused" {
+                anyhow::bail!(
+                    "the answer isn't taken: {}. {}",
+                    v["why"].as_str().unwrap_or_default(),
                     v["rule"].as_str().unwrap_or_default()
                 );
             }

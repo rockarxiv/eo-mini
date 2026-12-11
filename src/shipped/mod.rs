@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod cleanup;
+pub mod verify;
 pub mod worktree;
 
 /// The item a script works on.
@@ -51,6 +52,42 @@ pub struct Input {
     /// For cleanup: why the item ended, for the archive's message.
     #[serde(default)]
     pub reason: Option<String>,
+    /// The item's verify checkout, in EO Mini's data folder (plan §7).
+    #[serde(default)]
+    pub verify_checkout: Option<PathBuf>,
+    /// For cleanup at a `done` step: the commit the branch must end at, the
+    /// last reviewed and verified one.
+    #[serde(default)]
+    pub expect_tip: Option<String>,
+    /// For the commit and verify job.
+    #[serde(default)]
+    pub verify: Option<VerifyInput>,
+}
+
+/// What the commit and verify job needs besides the item's worktree.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifyInput {
+    /// The worker's commit message.
+    pub message: String,
+    /// The step's checks, in order.
+    pub checks: Vec<String>,
+    /// The last verified commit; the base commit when there's none yet.
+    #[serde(default)]
+    pub last_verified: Option<String>,
+    /// Where the setup fingerprint of the verify checkout is kept.
+    pub setup_state: PathBuf,
+    #[serde(default)]
+    pub test_cmd: Option<String>,
+    /// `verify.setup`, or `setup_cmd`.
+    #[serde(default)]
+    pub setup: Option<String>,
+    #[serde(default)]
+    pub keep: Vec<String>,
+    /// `verify.setup_inputs`; the usual lockfiles when empty.
+    #[serde(default)]
+    pub setup_inputs: Vec<String>,
+    #[serde(default)]
+    pub allow_rule_edits: bool,
 }
 
 /// What a shipped script writes on stdout.
@@ -86,6 +123,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
     Ok(match (name, version) {
         ("worktree", 1) => worktree::run(input),
         ("cleanup", 1) => cleanup::run(input),
+        ("verify", 1) => verify::run(input),
         _ => {
             if crate::scripts::shipped(name, version).is_some() {
                 bail!("eom:{name}@{version} isn't runnable in this version of eom yet");
@@ -96,7 +134,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
 }
 
 /// The shipped scripts this binary can run.
-pub const RUNNABLE: &[(&str, u32)] = &[("worktree", 1), ("cleanup", 1)];
+pub const RUNNABLE: &[(&str, u32)] = &[("worktree", 1), ("cleanup", 1), ("verify", 1)];
 
 pub fn runnable(name: &str, version: u32) -> bool {
     RUNNABLE.contains(&(name, version))

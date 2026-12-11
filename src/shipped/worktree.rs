@@ -183,22 +183,34 @@ fn check_inputs(input: &Input) -> Result<()> {
 
 /// Copies `verify.copy` files the worktree doesn't have yet.
 fn copy_files(input: &Input) -> Result<Vec<String>> {
+    copy_into(&input.repo.toplevel, &input.copy, &input.worktree, false)
+}
+
+/// Copies the `verify.copy` files that exist in `toplevel` into `dest`.
+/// Paths that leave the folder are skipped. Existing files are kept unless
+/// `overwrite`.
+pub(super) fn copy_into(
+    toplevel: &Path,
+    copy: &[String],
+    dest: &Path,
+    overwrite: bool,
+) -> Result<Vec<String>> {
     let mut copied = Vec::new();
-    for rel in &input.copy {
+    for rel in copy {
         let p = Path::new(rel);
         if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
             continue;
         }
-        let from = input.repo.toplevel.join(p);
-        let to = input.worktree.join(p);
-        if !from.is_file() || to.exists() {
+        let from = toplevel.join(p);
+        let to = dest.join(p);
+        if !from.is_file() || (to.exists() && !overwrite) {
             continue;
         }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::copy(&from, &to)
-            .with_context(|| format!("can't copy {} into the worktree", from.display()))?;
+            .with_context(|| format!("can't copy {} into {}", from.display(), dest.display()))?;
         copied.push(rel.clone());
     }
     Ok(copied)

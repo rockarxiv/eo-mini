@@ -184,6 +184,69 @@ fn worker_prompt(role: &str, tok: &str) -> String {
     )
 }
 
+/// The item's worktree beside its last verified commit.
+pub(crate) struct WorktreeState {
+    pub head: String,
+    /// The last verified commit, or the base commit on the first lap.
+    pub verified: String,
+    pub first_lap: bool,
+    /// Commits beyond `verified`, newest first, as `<hash> <subject>`.
+    pub commits: Vec<String>,
+    /// `git status --porcelain` lines.
+    pub changes: Vec<String>,
+    pub merging: bool,
+}
+
+impl WorktreeState {
+    pub fn has_leftovers(&self) -> bool {
+        !self.commits.is_empty() || !self.changes.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.commits.is_empty() {
+            parts.push(format!("{} unverified commit(s)", self.commits.len()));
+        }
+        if !self.changes.is_empty() {
+            parts.push(format!(
+                "uncommitted changes in {} file(s)",
+                self.changes.len()
+            ));
+        }
+        parts.join(" and ")
+    }
+
+    /// The brief's leftovers paragraph.
+    fn leftovers_text(&self, workdir: &str) -> String {
+        let short = &self.verified[..self.verified.len().min(12)];
+        let mut out = format!(
+            "The worktree holds work beyond the last verified commit ({short}), left by an earlier attempt:"
+        );
+        if !self.commits.is_empty() {
+            out.push_str("\nUnverified commits:");
+            for c in &self.commits {
+                out.push_str(&format!("\n- {c}"));
+            }
+        }
+        if !self.changes.is_empty() {
+            out.push_str("\nUncommitted changes (git status):");
+            for c in self.changes.iter().take(30) {
+                out.push_str(&format!("\n  {c}"));
+            }
+            if self.changes.len() > 30 {
+                out.push_str(&format!("\n  … and {} more", self.changes.len() - 30));
+            }
+        }
+        if self.merging {
+            out.push_str("\nA merge is in progress there.");
+        }
+        out.push_str(&format!(
+            "\nBuild on this work, or, if it's broken, reset it (`git reset --hard {short}` and `git clean -fd` in {workdir}) and start again."
+        ));
+        out
+    }
+}
+
 /// One item that has nothing for the driver to do now, and why.
 struct Passive {
     key: String,
@@ -794,6 +857,9 @@ impl Engine {
             let spec: Value = serde_json::from_str(&spec).unwrap_or(Value::Null);
             let doing = match spec["script"].as_str() {
                 Some(s) if kind == "script" => format!("running eom:{s}@{}", spec["version"]),
+                _ if kind == "verify" => {
+                    "committing the worker's change and running its checks".to_string()
+                }
                 _ => format!("its {kind} job"),
             };
             return Ok(Passive {
@@ -1052,12 +1118,13 @@ impl Engine {
             (None, Some(t)) => format!("{} (the branch tip)", short(t)),
             (None, None) => "nothing yet".to_string(),
         };
-        let leftovers = if order.generation > 1 || item.step_attempts > 0 {
-            format!(
+        let leftovers = match self.worktree_state(&item)? {
+            Some(w) if w.has_leftovers() => w.leftovers_text(&workdir),
+            Some(_) => String::new(),
+            None if order.generation > 1 || item.step_attempts > 0 => format!(
                 "An earlier attempt at this step may have left changes in {workdir}; look at `git status` there before you start."
-            )
-        } else {
-            String::new()
+            ),
+            None => String::new(),
         };
         let values: Vec<(&str, String)> = vec![
             ("item.key", item.key.clone()),
@@ -1091,6 +1158,84 @@ impl Engine {
             "answer_schema": action.schema,
             "rules": "Use only brief, item_detail, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat between them; an order that hears nothing for two hours is given to someone else.",
         }))
+    }
+
+    /// What the item's worktree holds beyond its last verified commit (plan
+    /// §7), or `None` when it has no worktree git knows.
+    pub(crate) fn worktree_state(&self, item: &Item) -> Result<Option<WorktreeState>> {
+        let Some(path) = item.worktree.as_deref().map(Path::new) else {
+            return Ok(None);
+        };
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        let Some(admin) = crate::shipped::find_admin_dir(&self.project.repo.common_dir, path)
+        else {
+            return Ok(None);
+        };
+        let wt = git::Safe::worktree(&admin, path);
+        let Some(head) = wt.try_run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) else {
+            return Ok(None);
+        };
+        let verified = item
+            .last_verified_commit
+            .clone()
+            .or(item.base_commit.clone())
+            .unwrap_or_else(|| head.clone());
+        let commits: Vec<String> = wt
+            .try_run(&[
+                "log",
+                "--format=%h %s",
+                "-n",
+                "20",
+                &format!("{verified}..{head}"),
+            ])
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let changes: Vec<String> = wt
+            .try_run(&["status", "--porcelain=v1", "--untracked-files=all"])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect();
+        Ok(Some(WorktreeState {
+            head,
+            verified,
+            first_lap: item.last_verified_commit.is_none(),
+            commits,
+            changes,
+            merging: admin.join("MERGE_HEAD").exists(),
+        }))
+    }
+
+    /// Why a `no_change` answer can't be taken now, if it can't (plan §7).
+    fn no_change_refusal(&self, item: &Item) -> Result<Option<String>> {
+        let Some(w) = self.worktree_state(item)? else {
+            return Ok(None);
+        };
+        let workdir = item.worktree.clone().unwrap_or_default();
+        if w.merging {
+            return Ok(Some(format!(
+                "a merge is in progress in {workdir}. Resolve the conflict markers and submit done with a commit message, or call ask"
+            )));
+        }
+        if w.has_leftovers() {
+            return Ok(Some(format!(
+                "no_change means the last verified commit ({}) stands, but {workdir} holds work beyond it: {}. Build on it and submit done with a commit message, or reset it (`git reset --hard {}` and `git clean -fd` in {workdir}) and submit no_change again",
+                &w.verified[..w.verified.len().min(12)],
+                w.summary(),
+                &w.verified[..w.verified.len().min(12)],
+            )));
+        }
+        if w.first_lap && w.head == w.verified {
+            return Ok(Some(
+                "nothing exists beyond the base branch yet, so there's no verified work to stand. If you think nothing needs changing, call ask so the person decides"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
     }
 
     fn entry_view(&self, entry_id: Option<i64>) -> Result<Value> {
@@ -1137,6 +1282,24 @@ impl Engine {
                 );
             }
             let item = self.item_by_id(order.item_id)?;
+            let verifying: Option<String> = self
+                .conn()
+                .query_row(
+                    "SELECT id FROM jobs WHERE order_id = ?1 AND kind = 'verify' AND state IN ('queued', 'running')",
+                    [order.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(job) = verifying {
+                return Ok(json!({
+                    "status": "verifying",
+                    "repeat": true,
+                    "item": item.key,
+                    "result": order.result,
+                    "job": job,
+                    "rule": "This answer was recorded already, and EO Mini is checking it. Your work on this order is done; stop here.",
+                }));
+            }
             return Ok(json!({
                 "status": "routed",
                 "repeat": true,
@@ -1168,12 +1331,19 @@ impl Engine {
                 action.results.join(", ")
             );
         }
-        if step.verify.as_ref().is_some_and(|v| !v.is_empty()) {
-            bail!(
-                "step {} verifies its work, which EO Mini does from slice 4",
-                step.id
-            );
+        let verifies = step.verify.as_ref().is_some_and(|v| !v.is_empty());
+        if verifies
+            && result == "no_change"
+            && let Some(refusal) = self.no_change_refusal(&item)?
+        {
+            return Ok(json!({
+                "status": "refused",
+                "why": refusal,
+                "rule": "The order is still yours. Do what this says, then call submit again with the same token, or call ask.",
+            }));
         }
+        let verify_now = verifies && result != "no_change";
+        let mut verify_job: Option<String> = None;
         self.tx(|| {
             let current = self.order_by_id(order.id)?;
             if current.generation != generation
@@ -1202,6 +1372,21 @@ impl Engine {
                 "submitted",
                 json!({ "order": tok, "result": result }),
             )?;
+            if step.role.as_deref() == Some("reviewer") {
+                self.conn().execute(
+                    "UPDATE items SET last_reviewed_commit = last_verified_commit WHERE id = ?1",
+                    [order.item_id],
+                )?;
+            }
+            if verify_now {
+                let message = answer["commit_message"]
+                    .as_str()
+                    .or(answer["summary"].as_str())
+                    .unwrap_or("EO Mini: the worker's change")
+                    .to_string();
+                verify_job = Some(self.queue_verify(&item, order.id, &step, &message)?);
+                return Ok(());
+            }
             let kind = if result == "changes_requested" {
                 "changes_requested"
             } else {
@@ -1213,6 +1398,15 @@ impl Engine {
         })?;
         let _ = self.tick_at(self.now());
         let item = self.item_by_id(order.item_id)?;
+        if let Some(job) = verify_job {
+            return Ok(json!({
+                "status": "verifying",
+                "item": item.key,
+                "result": result,
+                "job": job,
+                "rule": "EO Mini is committing your work and running the checks; the driver hears how it went. Your work on this order is done. Stop here and report back in a line.",
+            }));
+        }
         Ok(json!({
             "status": "routed",
             "item": item.key,
@@ -1495,6 +1689,31 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 lines.push(format!("They said: {a}"));
             }
         }
+        "verify_failed" => {
+            let v = &p["verification"];
+            match v["commit"].as_str() {
+                Some(c) => lines.push(format!(
+                    "Your last submission was committed as {}, and EO Mini's checks failed on it. That commit stays in the worktree; fix it and submit again.",
+                    &c[..c.len().min(12)]
+                )),
+                None => lines.push(
+                    "EO Mini couldn't take your last submission: a check failed before it could commit."
+                        .to_string(),
+                ),
+            }
+            for c in v["checks"].as_array().into_iter().flatten() {
+                if c["ok"].as_bool() == Some(false) {
+                    lines.push(format!(
+                        "- {}: {}",
+                        c["check"].as_str().unwrap_or("check"),
+                        c["note"].as_str().unwrap_or_default()
+                    ));
+                    if let Some(o) = c["output"].as_str().filter(|o| !o.is_empty()) {
+                        lines.push(format!("```\n{o}\n```"));
+                    }
+                }
+            }
+        }
         "rework" => {
             lines.push("The person asked for rework.".to_string());
             if let Some(a) = p["answer"].as_str() {
@@ -1510,6 +1729,31 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 if let Some(s) = p[k].as_str() {
                     lines.push(s.to_string());
                 }
+            }
+            let v = &p["verification"];
+            if let Some(s) = v["summary"].as_str() {
+                lines.push(s.to_string());
+            }
+            let files: Vec<&str> = v["new_files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !files.is_empty() {
+                lines.push(format!("New files in the change: {}.", files.join(", ")));
+            }
+            let agent: Vec<&str> = v["agent_config"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !agent.is_empty() {
+                lines.push(format!(
+                    "The change edits agent settings, which need a close look: {}.",
+                    agent.join(", ")
+                ));
             }
         }
     }

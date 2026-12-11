@@ -171,9 +171,15 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         },
     }
 
-    if !p.eom_dir.join("pipelines").join("try.yaml").is_file() {
+    let default = &p.config.default_pipeline;
+    if !p
+        .eom_dir
+        .join("pipelines")
+        .join(format!("{default}.yaml"))
+        .is_file()
+    {
         checks.push(warn(
-            "eom/pipelines/try.yaml is missing, so there's no pipeline items can run on yet",
+            format!("eom/pipelines/{default}.yaml, the default pipeline, is missing"),
             "Run `eom init` again to add it, then commit eom/.",
         ));
     }

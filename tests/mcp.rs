@@ -1,6 +1,6 @@
 //! `eom mcp` end to end: the MCP handshake, the tool list and its
 //! annotations, an item made, followed and cancelled through the tools, and
-//! the try pipeline driven to done with next, brief and submit.
+//! the minimal pipeline driven to done with next, brief and submit.
 
 mod common;
 
@@ -252,29 +252,26 @@ fn decide_on_the_command_line_finishes_the_item() {
 }
 
 #[test]
-fn the_try_pipeline_runs_through_next_brief_and_submit() {
+fn the_minimal_pipeline_runs_through_next_brief_and_submit() {
     let repo = Repo::new(&[]);
     let mut c = Client::start_as(&repo.dir, "claude-code");
     let engine = repo.engine();
 
-    let (created, err) = c.call(
-        "item_create",
-        json!({ "title": "Look it over", "pipeline": "try" }),
-    );
+    let (created, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
     assert!(!err, "{created}");
     // While the worktree job runs, next says to wait on it.
     let (v, _) = c.call("next", json!({}));
     if v["kind"] == "eom_working" {
         assert!(v["rule"].as_str().unwrap().contains("eom job wait"), "{v}");
     }
-    eventually("the review step", || {
-        step(&engine, "APP-1").as_deref() == Some("review")
+    eventually("the implement step", || {
+        step(&engine, "APP-1").as_deref() == Some("implement")
     });
 
     let (v, err) = c.call("next", json!({}));
     assert!(!err, "{v}");
     assert_eq!(v["kind"], "spawn_subagent", "{v}");
-    assert_eq!(v["role"], "reviewer");
+    assert_eq!(v["role"], "implementer");
     assert_eq!(v["agent"], "general-purpose");
     assert_eq!(v["contract"], 1);
     assert!(
@@ -285,58 +282,90 @@ fn the_try_pipeline_runs_through_next_brief_and_submit() {
         "{v}"
     );
     let token = v["order"].as_str().unwrap().to_string();
-
     let (b, err) = c.call("brief", json!({ "order_token": token }));
     assert!(!err, "{b}");
     let workdir = repo.worktree("APP-1").canonicalize().unwrap();
     assert_eq!(
-        std::path::Path::new(b["workdir"].as_str().unwrap())
+        Path::new(b["workdir"].as_str().unwrap())
             .canonicalize()
             .unwrap(),
         workdir
     );
-    assert!(
-        b["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("no commits beyond main"),
-        "{b}"
-    );
+    std::fs::write(workdir.join("greeting.txt"), "hello\n").unwrap();
 
     // A bad answer is a tool error that says what to fix.
     let (bad, err) = c.call(
         "submit",
-        json!({ "order_token": token, "answer": { "result": "approved" } }),
+        json!({ "order_token": token, "answer": { "result": "done" } }),
     );
     assert!(err, "{bad}");
-    assert!(bad["error"].as_str().unwrap().contains("summary"), "{bad}");
-
+    assert!(
+        bad["error"].as_str().unwrap().contains("commit_message"),
+        "{bad}"
+    );
     let (s, err) = c.call(
         "submit",
-        json!({ "order_token": token, "answer": { "result": "changes_requested", "summary": "Needs a test.", "changes": ["Add a test"] } }),
+        json!({ "order_token": token, "answer": { "result": "done", "commit_message": "Add a greeting" } }),
     );
     assert!(!err, "{s}");
-    assert_eq!(s["step"], "needs-attention");
+    assert_eq!(s["status"], "verifying", "{s}");
+    eventually("the review step", || {
+        step(&engine, "APP-1").as_deref() == Some("review")
+    });
+    let verified = engine
+        .item("APP-1")
+        .unwrap()
+        .last_verified_commit
+        .expect("a verified commit");
+    assert_eq!(
+        git(&workdir, &["log", "-1", "--format=%s"]),
+        "Add a greeting"
+    );
 
-    let (q, _) = c.call("next", json!({}));
-    assert_eq!(q["kind"], "needs_person", "{q}");
-    // The try pipeline has no rework; all three of its results apply.
-    assert_eq!(q["results"], json!(["retry", "keep", "abandon"]));
-    let id = q["decision_id"].as_str().unwrap();
-    let (e, err) = c.call(
-        "decide",
-        json!({ "decision_id": id, "result": "keep", "quote": "  " }),
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+    assert_eq!(v["role"], "reviewer");
+    let token = v["order"].as_str().unwrap().to_string();
+    let (b, _) = c.call("brief", json!({ "order_token": token }));
+    let text_of = |b: &Value| b["instructions"].as_str().unwrap().to_string();
+    assert!(text_of(&b).contains(&verified[..12]), "{b}");
+    assert!(
+        b["why_here"].as_str().unwrap().contains("greeting.txt"),
+        "{b}"
     );
-    assert!(err, "{e}");
-    let (d, err) = c.call(
-        "decide",
-        json!({ "decision_id": id, "result": "keep", "quote": "keep it as it is" }),
+    let (s, err) = c.call(
+        "submit",
+        json!({ "order_token": token, "answer": { "result": "changes_requested", "summary": "Say more.", "changes": ["Greet the world"] } }),
     );
-    assert!(!err, "{d}");
-    assert_eq!(d["rule"], "Call next.");
+    assert!(!err, "{s}");
+    assert_eq!(s["step"], "implement");
+
+    // Back at implement, a no_change answer is taken: the verified commit stands.
+    let (v, _) = c.call("next", json!({}));
+    let token = v["order"].as_str().unwrap().to_string();
+    let (b, _) = c.call("brief", json!({ "order_token": token }));
+    assert!(text_of(&b).contains("Greet the world"), "{b}");
+    let (s, err) = c.call(
+        "submit",
+        json!({ "order_token": token, "answer": { "result": "no_change", "reason": "It already greets." } }),
+    );
+    assert!(!err, "{s}");
+    assert_eq!(s["step"], "review", "{s}");
+
+    let (v, _) = c.call("next", json!({}));
+    let token = v["order"].as_str().unwrap().to_string();
+    let (s, err) = c.call(
+        "submit",
+        json!({ "order_token": token, "answer": { "result": "approved", "summary": "Fine." } }),
+    );
+    assert!(!err, "{s}");
     eventually("the worktree to go", || !repo.worktree("APP-1").exists());
+    assert_eq!(
+        git(&repo.dir, &["rev-parse", "refs/heads/eom/APP-1"]),
+        verified
+    );
     let (v, _) = c.call("next", json!({}));
     assert_eq!(v["kind"], "idle", "{v}");
     let log = text(&eom(&repo.dir, &["log", "APP-1"]));
-    assert!(log.contains("keep it as it is"), "{log}");
+    assert!(log.contains("verified"), "{log}");
 }

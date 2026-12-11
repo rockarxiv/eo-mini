@@ -80,14 +80,14 @@ fn request_id_makes_one_item() {
 fn pipelines_this_slice_cant_run_are_refused() {
     let repo = Repo::new(&[]);
     let engine = repo.engine();
-    let err = engine
+    // Slice 4 runs the minimal pipeline, verify checks and all.
+    let made = engine
         .create_item(&NewItem {
             title: "Agent work".into(),
             ..NewItem::default()
         })
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("slice 4"), "{err}");
+        .unwrap();
+    assert!(made.created);
     let err = engine
         .create_item(&NewItem {
             title: "Waits".into(),

@@ -133,6 +133,19 @@ fn clean(input: &Input) -> Result<Output> {
     }
 
     let mut removed = Vec::new();
+    // The verify checkout is EO Mini's own; it goes whenever the worktree does.
+    if input.remove.iter().any(|r| r == "worktree")
+        && let Some(vc) = input.verify_checkout.as_deref()
+    {
+        if find_admin_dir(&input.repo.common_dir, vc).is_some() {
+            let vc_s = vc.to_string_lossy().to_string();
+            repo.run(&["worktree", "remove", "--force", "--force", "--", &vc_s])?;
+            removed.push("verify_checkout");
+        } else if vc.exists() {
+            fs::remove_dir_all(vc).with_context(|| format!("can't remove {}", vc.display()))?;
+            removed.push("verify_checkout");
+        }
+    }
     if input.remove.iter().any(|r| r == "worktree") {
         if let Some(admin) = &admin {
             if admin.join("MERGE_HEAD").exists() {
@@ -144,6 +157,22 @@ fn clean(input: &Input) -> Result<Output> {
         }
         let _ = repo.try_run(&["worktree", "prune"]);
     }
+    // A `done` step: the branch must end at the last reviewed, verified
+    // commit. A stray commit on top was archived above; move the branch back.
+    let mut moved_back = serde_json::Value::Null;
+    if let (Some(expect), Some(tip)) = (input.expect_tip.as_deref(), branch_tip.as_deref())
+        && expect != tip
+        && !input.remove.iter().any(|r| r == "branch")
+    {
+        if archive.is_null() {
+            bail!(
+                "the branch {} is at {tip}, not at the last verified commit {expect}, and nothing archived it, so it stays",
+                input.branch
+            );
+        }
+        repo.run(&["update-ref", &branch_ref, expect, tip])?;
+        moved_back = json!({ "from": tip, "to": expect });
+    }
     if input.remove.iter().any(|r| r == "branch") && branch_tip.is_some() {
         if archive.is_null() {
             bail!("nothing archived the branch {}, so it stays", input.branch);
@@ -154,7 +183,7 @@ fn clean(input: &Input) -> Result<Output> {
 
     Ok(Output::ok(
         "done",
-        json!({ "archive": archive, "removed": removed }),
+        json!({ "archive": archive, "removed": removed, "moved_back": moved_back }),
     ))
 }
 

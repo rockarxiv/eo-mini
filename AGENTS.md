@@ -26,12 +26,12 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/init.rs`, `src/doctor.rs`, `src/commands.rs`: `eom init`, `eom doctor`, and install, migrate, status and log.
 - `src/engine.rs`: items, routing through a pipeline (with `$return` and both loop limits), decisions, and the job bookkeeping (`tick`: finish ended jobs, notice dead ones, start due ones).
 - `src/jobs.rs`: `eom job run`, `eom job wait` and `eom script-run`, and the job files under the project's data folder.
-- `src/shipped/`: the shipped scripts (`worktree`, `cleanup`). They run git through `git::Safe`: the repository named explicitly, hooks off.
+- `src/shipped/`: the shipped scripts (`worktree`, `cleanup`, and `verify`, the commit and verify job that `submit` queues). They run git through `git::Safe`: the repository named explicitly, hooks off.
 - `src/snapshot.rs`: the rules an item keeps, copied from `eom/` at its base commit.
 - `src/orders.rs`: orders, leases and the driver loop: `next`, `brief`, `submit`, `ask`, `heartbeat`, `release`, deferred releases, ownership and adoption.
 - `src/mcp.rs`: `eom mcp`, on `rmcp`. `src/gc.rs`: `eom gc`. `src/proc.rs`: process ids and start times, for dead-job detection.
-- `templates/`: the pipelines and actions `eom init` writes and `eom validate --builtin` checks. `try.yaml` is temporary: it goes once `minimal.yaml` runs, in slice 4.
-- `tests/`: `cli.rs`, `store.rs`, `validate.rs` (slice 1); `jobs.rs` and `mcp.rs` (slice 2); `driver.rs`, the scripted fake driver (slice 3); helpers and the test-only `hold` and `loop` pipelines in `tests/common/`. `Engine::clock` holds the time still in tests.
+- `templates/`: the pipelines and actions `eom init` writes and `eom validate --builtin` checks. Phase 1 items run on `minimal.yaml`.
+- `tests/`: `cli.rs`, `store.rs`, `validate.rs` (slice 1); `jobs.rs` and `mcp.rs` (slice 2); `driver.rs`, the scripted fake driver (slice 3); `verify.rs`, commits and verification (slice 4); helpers and the test-only `hold` and `loop` pipelines in `tests/common/`. `Engine::clock` holds the time still in tests.
 
 ## Rules
 
