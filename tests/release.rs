@@ -233,6 +233,9 @@ fn self_update_refuses_a_bad_checksum_and_a_release_that_drops_a_script_in_use()
 #[test]
 fn uninstall_shows_first_then_removes_the_binary_and_its_record() {
     let install = Install::new();
+    // The shared data folder exists only once some test has used a project;
+    // this test may run first.
+    fs::create_dir_all(std::env::var_os("EOM_DATA_DIR").unwrap()).unwrap();
     let out = install.run(&["uninstall"]);
     assert!(out.status.success(), "{}", text(&out));
     let said = text(&out);
