@@ -1,0 +1,38 @@
+# The reviewer's action: the brief it is given and the answer it must send.
+# EO Mini ships this default. Edit it to change the brief or the answer for this project.
+name: review
+description: Review the item's last verified commit against the base branch.
+results: [approved, changes_requested]
+handles: [handoff, answer, retry]
+brief: |
+  You are reviewing {{item.key}}: {{item.title}}
+
+  {{item.body}}
+
+  Review {{review_range}} in {{workdir}}. The tests already passed on {{last_verified_commit}}.
+  Read the change; don't edit any file.
+
+  Why you're here:
+  {{entry}}
+
+  Submit "approved" if the change does what the item asks and is ready to keep.
+  Submit "changes_requested" with each change the implementer should make.
+  If the person has to decide something, call ask instead of guessing.
+schema:
+  type: object
+  additionalProperties: false
+  required: [result, summary]
+  properties:
+    result:
+      enum: [approved, changes_requested]
+    summary:
+      type: string
+      minLength: 1
+      description: What you looked at and what you found.
+    changes:
+      type: array
+      items: { type: string, minLength: 1 }
+      description: The changes the implementer should make, one per entry.
+  allOf:
+    - if: { properties: { result: { const: changes_requested } } }
+      then: { required: [changes], properties: { changes: { minItems: 1 } } }

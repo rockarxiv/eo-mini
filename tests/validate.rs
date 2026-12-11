@@ -1,0 +1,819 @@
+//! Every validator rule, run against minimal.yaml, delivery.yaml and broken copies of both.
+
+use std::collections::BTreeMap;
+
+use eom::actions::{self, Action};
+use eom::project::ProjectConfig;
+use eom::templates;
+use eom::validate::{self, Context, Finding, Severity};
+use serde_yaml_ng::{Mapping, Value};
+
+// ------------------------------------------------------------------ helpers
+
+fn doc(src: &str) -> Value {
+    serde_yaml_ng::from_str(src).unwrap()
+}
+
+fn minimal() -> Value {
+    doc(templates::MINIMAL)
+}
+
+fn delivery() -> Value {
+    doc(templates::DELIVERY)
+}
+
+fn steps(v: &mut Value) -> &mut Vec<Value> {
+    v.get_mut("steps").unwrap().as_sequence_mut().unwrap()
+}
+
+fn step<'a>(v: &'a mut Value, id: &str) -> &'a mut Mapping {
+    steps(v)
+        .iter_mut()
+        .find(|s| s.get("id").and_then(|i| i.as_str()) == Some(id))
+        .unwrap_or_else(|| panic!("no step {id}"))
+        .as_mapping_mut()
+        .unwrap()
+}
+
+fn routes<'a>(v: &'a mut Value, id: &str) -> &'a mut Mapping {
+    step(v, id)
+        .entry("routes".into())
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+        .unwrap()
+}
+
+fn set(v: &mut Value, id: &str, key: &str, value: Value) {
+    step(v, id).insert(key.into(), value);
+}
+
+fn unset(v: &mut Value, id: &str, key: &str) {
+    step(v, id).remove(key);
+}
+
+fn route(v: &mut Value, id: &str, result: &str, target: &str) {
+    routes(v, id).insert(result.into(), target.into());
+}
+
+fn unroute(v: &mut Value, id: &str, result: &str) {
+    assert!(
+        routes(v, id).remove(result).is_some(),
+        "{id} had no route {result}"
+    );
+}
+
+fn check_with(
+    v: &Value,
+    actions: &BTreeMap<String, Action>,
+    project: Option<&ProjectConfig>,
+) -> Vec<Finding> {
+    let src = serde_yaml_ng::to_string(v).unwrap();
+    let ctx = Context { actions, project };
+    validate::validate_pipeline("test.yaml", &src, &ctx)
+}
+
+fn check(v: &Value) -> Vec<Finding> {
+    check_with(v, &actions::builtin(), None)
+}
+
+fn check_src(src: &str) -> Vec<Finding> {
+    let ctx = Context {
+        actions: &actions::builtin(),
+        project: None,
+    };
+    validate::validate_pipeline("test.yaml", src, &ctx)
+}
+
+/// Asserts a finding with this code on this step (or the pipeline, for `None`).
+#[track_caller]
+fn has(findings: &[Finding], code: &str, step: Option<&str>) {
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code && f.step.as_deref() == step),
+        "expected [{code}] on {step:?}, got:\n{}",
+        show(findings)
+    );
+}
+
+#[track_caller]
+fn has_message(findings: &[Finding], code: &str, needle: &str) {
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == code && f.message.contains(needle)),
+        "expected [{code}] mentioning {needle:?}, got:\n{}",
+        show(findings)
+    );
+}
+
+#[track_caller]
+fn lacks(findings: &[Finding], code: &str) {
+    assert!(
+        !findings.iter().any(|f| f.code == code),
+        "didn't expect [{code}], got:\n{}",
+        show(findings)
+    );
+}
+
+#[track_caller]
+fn clean(findings: &[Finding]) {
+    assert!(
+        findings.is_empty(),
+        "expected no findings, got:\n{}",
+        show(findings)
+    );
+}
+
+fn show(findings: &[Finding]) -> String {
+    findings.iter().map(|f| format!("  {f}\n")).collect()
+}
+
+// ------------------------------------------------------------------ the shipped templates
+
+#[test]
+fn shipped_pipelines_and_actions_are_clean() {
+    let report = validate::validate_builtin();
+    clean(&report.findings);
+    assert_eq!(
+        report.files.len(),
+        templates::PIPELINES.len() + templates::ACTIONS.len()
+    );
+}
+
+#[test]
+fn minimal_is_clean() {
+    clean(&check(&minimal()));
+}
+
+#[test]
+fn delivery_is_clean() {
+    clean(&check(&delivery()));
+}
+
+// ------------------------------------------------------------------ results every step must route
+
+#[test]
+fn action_results_must_be_routed() {
+    let mut v = minimal();
+    unroute(&mut v, "review", "approved");
+    let f = check(&v);
+    has(&f, "unrouted-result", Some("review"));
+    has_message(&f, "unrouted-result", "`approved`");
+}
+
+#[test]
+fn needs_input_must_be_routed_on_every_agent_step() {
+    let mut v = minimal();
+    unroute(&mut v, "implement", "needs_input");
+    has(&check(&v), "unrouted-result", Some("implement"));
+
+    let mut v = delivery();
+    unroute(&mut v, "plan-replies", "needs_input");
+    has(&check(&v), "unrouted-result", Some("plan-replies"));
+}
+
+#[test]
+fn verify_failed_and_failed_must_be_routed_on_verify_steps() {
+    let mut v = minimal();
+    unroute(&mut v, "implement", "verify_failed");
+    has_message(&check(&v), "unrouted-result", "`verify_failed`");
+
+    let mut v = minimal();
+    unroute(&mut v, "implement", "failed");
+    has_message(&check(&v), "unrouted-result", "`failed`");
+
+    // sync is a script step with verify: [tests]
+    let mut v = delivery();
+    unroute(&mut v, "sync", "verify_failed");
+    has(&check(&v), "unrouted-result", Some("sync"));
+}
+
+#[test]
+fn failed_must_be_routed_on_script_and_watch_steps() {
+    let mut v = minimal();
+    unroute(&mut v, "worktree", "failed");
+    has(&check(&v), "unrouted-result", Some("worktree"));
+
+    let mut v = delivery();
+    unroute(&mut v, "watch-pr", "failed");
+    has(&check(&v), "unrouted-result", Some("watch-pr"));
+}
+
+#[test]
+fn script_results_must_be_routed() {
+    let mut v = delivery();
+    unroute(&mut v, "publish", "remote_changed");
+    has_message(&check(&v), "unrouted-result", "`remote_changed`");
+}
+
+#[test]
+fn attempts_exhausted_must_be_routed_on_agent_steps_and_steps_with_max_attempts() {
+    let mut v = minimal();
+    unroute(&mut v, "review", "attempts_exhausted");
+    has(&check(&v), "unrouted-result", Some("review"));
+
+    let mut v = minimal();
+    set(&mut v, "worktree", "max_attempts", 2.into());
+    has_message(&check(&v), "unrouted-result", "`attempts_exhausted`");
+}
+
+#[test]
+fn timed_out_must_be_routed_when_a_watch_gives_up() {
+    let mut v = delivery();
+    unroute(&mut v, "watch-pr", "timed_out");
+    has_message(&check(&v), "unrouted-result", "`timed_out`");
+
+    // Without give_up_after, timed_out can't happen, so routing it is an error too.
+    let mut v = delivery();
+    unset(&mut v, "watch-pr", "give_up_after");
+    has_message(&check(&v), "unknown-result", "`timed_out`");
+}
+
+#[test]
+fn person_results_must_be_routed() {
+    let mut v = minimal();
+    unroute(&mut v, "needs-attention", "abandon");
+    has(&check(&v), "unrouted-result", Some("needs-attention"));
+}
+
+#[test]
+fn routes_for_results_a_step_never_produces_are_errors() {
+    let mut v = minimal();
+    route(&mut v, "review", "approvd", "done");
+    has(&check(&v), "unknown-result", Some("review"));
+
+    // A person step can only give the results it offers.
+    let mut v = minimal();
+    route(&mut v, "needs-attention", "finish", "done");
+    has(&check(&v), "unknown-result", Some("needs-attention"));
+
+    // `waiting` keeps an item on a watch step; it's never routed.
+    let mut v = delivery();
+    route(&mut v, "watch-pr", "waiting", "watch-pr");
+    has_message(&check(&v), "unknown-result", "`waiting`");
+}
+
+#[test]
+fn every_route_must_point_at_a_step() {
+    let mut v = minimal();
+    route(&mut v, "review", "approved", "shipped");
+    has(&check(&v), "unknown-target", Some("review"));
+}
+
+// ------------------------------------------------------------------ backward moves
+
+#[test]
+fn a_backward_move_needs_cycles_exhausted() {
+    let mut v = minimal();
+    unroute(&mut v, "review", "cycles_exhausted");
+    let f = check(&v);
+    has(&f, "backward-needs-cycles", Some("review"));
+    has_message(
+        &f,
+        "backward-needs-cycles",
+        "`changes_requested` → `implement`",
+    );
+}
+
+#[test]
+fn a_new_backward_move_without_cycles_exhausted_is_caught() {
+    // The "Try it" break: send the reviewer's approval back to the worktree step.
+    let mut v = minimal();
+    unroute(&mut v, "worktree", "failed");
+    route(&mut v, "worktree", "failed", "needs-attention");
+    let mut v2 = v.clone();
+    route(&mut v2, "implement", "no_change", "worktree");
+    has(&check(&v2), "backward-needs-cycles", Some("implement"));
+}
+
+#[test]
+fn a_step_routing_to_itself_isnt_a_backward_move() {
+    // implement's verify_failed: implement is counted by max_attempts instead.
+    let f = check(&minimal());
+    lacks(&f, "backward-needs-cycles");
+}
+
+#[test]
+fn routes_out_of_person_steps_are_exempt() {
+    // needs-attention's rework: implement moves back, but a person decided.
+    let mut v = minimal();
+    let f = check(&v);
+    lacks(&f, "backward-needs-cycles");
+    // Even a new backward person route is fine.
+    route(&mut v, "needs-attention", "rework", "worktree");
+    lacks(&check(&v), "backward-needs-cycles");
+}
+
+#[test]
+fn routes_into_watch_steps_are_exempt() {
+    // plan-replies' nothing_to_do: watch-pr goes back to waiting; it has no cycles_exhausted.
+    let v = delivery();
+    lacks(&check(&v), "backward-needs-cycles");
+    let mut v = delivery();
+    route(&mut v, "plan-replies", "planned_change", "watch-pr");
+    lacks(&check(&v), "backward-needs-cycles");
+}
+
+#[test]
+fn return_on_a_non_person_step_may_move_back() {
+    let mut v = minimal();
+    route(&mut v, "worktree", "failed", "$return");
+    has_message(&check(&v), "backward-needs-cycles", "`$return`");
+}
+
+// ------------------------------------------------------------------ $return
+
+#[test]
+fn retry_must_return_when_a_person_step_has_several_senders() {
+    let mut v = minimal();
+    route(&mut v, "needs-attention", "retry", "worktree");
+    let f = check(&v);
+    has(&f, "return-required", Some("needs-attention"));
+    has_message(&f, "return-required", "`implement`");
+}
+
+#[test]
+fn allow_finding_must_return_too() {
+    let mut v = delivery();
+    route(&mut v, "approve-reply", "allow_finding", "reply-pr");
+    has(&check(&v), "return-required", Some("approve-reply"));
+}
+
+#[test]
+fn retry_may_name_a_step_when_only_one_step_leads_there() {
+    let src = r#"
+name: One sender
+steps:
+  - id: build
+    kind: script
+    run: eom:worktree@1
+    routes: { created: finished, failed: stuck }
+  - id: stuck
+    kind: person
+    results: [retry, abandon]
+    routes: { retry: build, abandon: dropped }
+  - id: finished
+    kind: done
+    outcome: success
+  - id: dropped
+    kind: done
+    outcome: abandoned
+"#;
+    clean(&check_src(src));
+}
+
+// ------------------------------------------------------------------ done steps
+
+#[test]
+fn done_steps_need_an_outcome_and_never_route() {
+    let mut v = minimal();
+    unset(&mut v, "done", "outcome");
+    has(&check(&v), "missing-field", Some("done"));
+
+    let mut v = minimal();
+    set(&mut v, "done", "outcome", "merged".into());
+    has(&check(&v), "bad-outcome", Some("done"));
+
+    let mut v = minimal();
+    route(&mut v, "done", "again", "implement");
+    has(&check(&v), "done-has-routes", Some("done"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "abandoned",
+        "cleanup",
+        Value::Sequence(vec!["worktree".into(), "remote".into()]),
+    );
+    has(&check(&v), "bad-cleanup", Some("abandoned"));
+}
+
+#[test]
+fn a_pipeline_needs_a_done_step_and_cant_start_on_one() {
+    let mut v = minimal();
+    steps(&mut v).retain(|s| s.get("kind").and_then(|k| k.as_str()) != Some("done"));
+    has(&check(&v), "no-done-step", None);
+
+    let src = r#"
+name: Starts done
+steps:
+  - id: finished
+    kind: done
+    outcome: success
+"#;
+    has(&check_src(src), "first-step-done", Some("finished"));
+}
+
+// ------------------------------------------------------------------ outside text
+
+#[test]
+fn pr_comments_must_reach_a_planner_before_a_person() {
+    let mut v = delivery();
+    route(&mut v, "watch-pr", "others_commented", "approve-change");
+    let f = check(&v);
+    has(&f, "outside-text-to-person", Some("watch-pr"));
+    has_message(&f, "outside-text-to-person", "`others_commented`");
+
+    let mut v = delivery();
+    route(&mut v, "watch-pr", "changes_requested", "needs-attention");
+    has(&check(&v), "outside-text-to-person", Some("watch-pr"));
+
+    // CI failures carry logs, not comments, and go to the implementer directly.
+    lacks(&check(&delivery()), "outside-text-to-person");
+}
+
+// ------------------------------------------------------------------ features, scripts, actions
+
+#[test]
+fn sealed_isnt_available_yet_and_needs_failed() {
+    let mut v = delivery();
+    set(&mut v, "review", "isolation", "sealed".into());
+    unroute(&mut v, "review", "failed");
+    let f = check(&v);
+    has(&f, "not-yet-available", Some("review"));
+    has_message(&f, "unrouted-result", "sealed run");
+}
+
+#[test]
+fn unknown_isolation() {
+    let mut v = minimal();
+    set(&mut v, "review", "isolation", "docker".into());
+    has(&check(&v), "bad-isolation", Some("review"));
+}
+
+#[test]
+fn scripts_must_be_shipped_versions() {
+    let mut v = minimal();
+    set(&mut v, "worktree", "run", "eom:worktree@2".into());
+    has_message(&check(&v), "unknown-script", "@1");
+
+    let mut v = minimal();
+    set(&mut v, "worktree", "run", "eom:deploy@1".into());
+    has(&check(&v), "unknown-script", Some("worktree"));
+
+    let mut v = minimal();
+    set(&mut v, "worktree", "run", "eom:worktree".into());
+    has(&check(&v), "bad-run", Some("worktree"));
+
+    let mut v = minimal();
+    set(&mut v, "worktree", "run", "my-setup".into());
+    has(&check(&v), "unapproved-script", Some("worktree"));
+
+    let mut v = delivery();
+    set(&mut v, "sync", "run", "eom:watch-pr@1".into());
+    has(&check(&v), "script-kind-mismatch", Some("sync"));
+}
+
+#[test]
+fn agent_steps_need_a_known_action_and_role() {
+    let mut v = minimal();
+    set(&mut v, "review", "action", "audit".into());
+    has(&check(&v), "unknown-action", Some("review"));
+
+    let mut v = minimal();
+    set(&mut v, "review", "role", "boss".into());
+    has(&check(&v), "unknown-role", Some("review"));
+
+    let mut v = minimal();
+    unset(&mut v, "review", "role");
+    has(&check(&v), "missing-field", Some("review"));
+}
+
+#[test]
+fn step_shape() {
+    let mut v = minimal();
+    set(&mut v, "review", "kind", "robot".into());
+    has(&check(&v), "unknown-kind", Some("review"));
+
+    let mut v = minimal();
+    set(&mut v, "review", "run", "eom:worktree@1".into());
+    has(&check(&v), "field-not-for-kind", Some("review"));
+
+    let mut v = minimal();
+    set(&mut v, "review", "id", "implement".into());
+    has(&check(&v), "duplicate-step", Some("implement"));
+
+    let mut v = minimal();
+    set(&mut v, "review", "id", "Review".into());
+    has(&check(&v), "bad-step-id", Some("Review"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "implement",
+        "verify",
+        Value::Sequence(vec!["commit".into(), "lint".into()]),
+    );
+    has(&check(&v), "unknown-check", Some("implement"));
+
+    let mut v = minimal();
+    set(&mut v, "implement", "max_attempts", 0.into());
+    has(&check(&v), "bad-limit", Some("implement"));
+
+    let mut v = minimal();
+    v.as_mapping_mut()
+        .unwrap()
+        .insert("max_cycles".into(), 0.into());
+    has(&check(&v), "bad-limit", None);
+
+    let mut v = delivery();
+    set(&mut v, "watch-pr", "every", "often".into());
+    has(&check(&v), "bad-duration", Some("watch-pr"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "needs-attention",
+        "results",
+        Value::Sequence(vec![
+            "retry".into(),
+            "rework".into(),
+            "abandon".into(),
+            "failed".into(),
+        ]),
+    );
+    has(&check(&v), "reserved-result", Some("needs-attention"));
+}
+
+#[test]
+fn unknown_fields_and_bad_yaml_are_parse_errors() {
+    let mut v = minimal();
+    set(&mut v, "review", "rutes", Value::Mapping(Mapping::new()));
+    has(&check(&v), "parse", None);
+    has(&check_src("name: [unclosed"), "parse", None);
+}
+
+#[test]
+fn unreachable_steps_are_warnings() {
+    let mut v = minimal();
+    steps(&mut v).push(doc(
+        "{ id: orphan, kind: person, results: [ok], routes: { ok: done } }",
+    ));
+    let f = check(&v);
+    has(&f, "unreachable-step", Some("orphan"));
+    assert!(f.iter().all(|f| f.severity == Severity::Warning));
+}
+
+#[test]
+fn tests_check_warns_when_the_project_has_no_test_command() {
+    let project = ProjectConfig {
+        project_id: "p_abcdefgh".into(),
+        key_prefix: "EOM".into(),
+        base_branch: "main".into(),
+        default_pipeline: "minimal".into(),
+        test_cmd: None,
+        setup_cmd: None,
+        verify: Default::default(),
+    };
+    let f = check_with(&minimal(), &actions::builtin(), Some(&project));
+    has(&f, "tests-without-command", Some("implement"));
+    let with_tests = ProjectConfig {
+        test_cmd: Some("cargo test".into()),
+        ..project
+    };
+    clean(&check_with(
+        &minimal(),
+        &actions::builtin(),
+        Some(&with_tests),
+    ));
+}
+
+// ------------------------------------------------------------------ actions and their schemas
+
+fn action_doc() -> Value {
+    doc(templates::ACTION_REVIEW)
+}
+
+fn check_action(v: &Value) -> Vec<Finding> {
+    let src = serde_yaml_ng::to_string(v).unwrap();
+    validate::validate_action("review.yaml", &src, Some("review")).1
+}
+
+#[test]
+fn shipped_actions_are_clean() {
+    for (file, src) in templates::ACTIONS {
+        let name = file.trim_end_matches(".yaml");
+        clean(&validate::validate_action(file, src, Some(name)).1);
+    }
+}
+
+#[test]
+fn the_schema_must_enumerate_the_results() {
+    let mut v = action_doc();
+    v["results"] = doc("[approved, changes_requested, skipped]");
+    has(&check_action(&v), "schema-results", None);
+
+    let mut v = action_doc();
+    v["schema"]["required"] = doc("[summary]");
+    has_message(&check_action(&v), "schema-results", "required");
+}
+
+#[test]
+fn the_schema_must_be_valid() {
+    let mut v = action_doc();
+    v["schema"]["properties"]["summary"]["type"] = doc("strng");
+    has(&check_action(&v), "schema-invalid", None);
+}
+
+#[test]
+fn action_shape() {
+    let mut v = action_doc();
+    v["results"] = doc("[approved, needs_input]");
+    has(&check_action(&v), "reserved-result", None);
+
+    let mut v = action_doc();
+    v["handles"] = doc("[handoff, gossip]");
+    has(&check_action(&v), "unknown-entry-kind", None);
+
+    let mut v = action_doc();
+    v["brief"] = "Look at {{item.key}} and {{secret}}".into();
+    has_message(&check_action(&v), "unknown-placeholder", "`secret`");
+
+    let mut v = action_doc();
+    v["name"] = "audit".into();
+    has(&check_action(&v), "action-name", None);
+
+    has(
+        &validate::validate_action("x.yaml", "name: x\nresults: [a]\n", Some("x")).1,
+        "action-parse",
+        None,
+    );
+}
+
+#[test]
+fn a_project_action_with_a_new_result_needs_routes_for_it() {
+    let mut a = action_doc();
+    a["results"] = doc("[approved, changes_requested, skipped]");
+    a["schema"]["properties"]["result"]["enum"] = doc("[approved, changes_requested, skipped]");
+    let src = serde_yaml_ng::to_string(&a).unwrap();
+    let (parsed, f) = validate::validate_action("review.yaml", &src, Some("review"));
+    clean(&f);
+    let mut available = actions::builtin();
+    available.insert("review".into(), parsed.unwrap());
+    let f = check_with(&minimal(), &available, None);
+    has_message(&f, "unrouted-result", "`skipped`");
+}
+
+// ------------------------------------------------------------------ project.yaml
+
+#[test]
+fn project_settings() {
+    let good = "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\n";
+    clean(&validate::validate_project_config("project.yaml", good).1);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: eom\nbase_branch: main\n",
+    )
+    .1;
+    has(&f, "key-prefix", None);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\nverify:\n  copy: [../secrets.env]\n",
+    )
+    .1;
+    has(&f, "bad-path", None);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\n",
+    )
+    .1;
+    has(&f, "project-parse", None);
+}
+
+// ------------------------------------------------------------------ the rest of the codes
+
+#[test]
+fn more_step_shape() {
+    let mut v = minimal();
+    set(&mut v, "implement", "verify", Value::Sequence(vec![]));
+    has(&check(&v), "bad-verify", Some("implement"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "implement",
+        "verify",
+        Value::Sequence(vec!["commit".into(), "commit".into()]),
+    );
+    has(&check(&v), "bad-verify", Some("implement"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "needs-attention",
+        "results",
+        doc("[retry, rework, abandon, retry]"),
+    );
+    has(&check(&v), "duplicate-result", Some("needs-attention"));
+
+    let mut v = minimal();
+    set(
+        &mut v,
+        "needs-attention",
+        "results",
+        doc("[retry, rework, abandon, Not-OK]"),
+    );
+    has(&check(&v), "bad-result-name", Some("needs-attention"));
+
+    let mut v = minimal();
+    v["steps"] = Value::Sequence(vec![]);
+    has(&check(&v), "empty-pipeline", None);
+}
+
+#[test]
+fn more_action_shape() {
+    let mut v = action_doc();
+    v["results"] = Value::Sequence(vec![]);
+    has(&check_action(&v), "action-results", None);
+
+    let mut v = action_doc();
+    v["results"] = doc("[approved, approved, changes_requested]");
+    has(&check_action(&v), "action-results", None);
+
+    let mut v = action_doc();
+    v["results"] = doc("[approved, Changes-Requested]");
+    has(&check_action(&v), "bad-result-name", None);
+
+    let mut v = action_doc();
+    v["brief"] = "  ".into();
+    has(&check_action(&v), "empty-brief", None);
+}
+
+#[test]
+fn more_project_settings() {
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: abc\nkey_prefix: EOM\nbase_branch: main\n",
+    )
+    .1;
+    has(&f, "project-id", None);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: ' '\n",
+    )
+    .1;
+    has(&f, "base-branch", None);
+}
+
+fn write_eom_dir(root: &std::path::Path) -> std::path::PathBuf {
+    let eom = root.join("eom");
+    std::fs::create_dir_all(eom.join("pipelines")).unwrap();
+    std::fs::create_dir_all(eom.join("actions")).unwrap();
+    std::fs::write(
+        eom.join("project.yaml"),
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_cmd: cargo test\n",
+    )
+    .unwrap();
+    std::fs::write(eom.join("pipelines/minimal.yaml"), templates::MINIMAL).unwrap();
+    eom
+}
+
+#[test]
+fn project_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let eom = write_eom_dir(tmp.path());
+    let r = validate::validate_project_dir(&eom, tmp.path());
+    clean(&r.findings);
+
+    // Project actions override the built-in ones and are checked too.
+    std::fs::write(
+        eom.join("actions/review.yaml"),
+        "name: review\nresults: []\n",
+    )
+    .unwrap();
+    let r = validate::validate_project_dir(&eom, tmp.path());
+    assert!(
+        r.has_code("action-parse") || r.has_code("action-results"),
+        "{}",
+        show(&r.findings)
+    );
+    std::fs::remove_file(eom.join("actions/review.yaml")).unwrap();
+
+    std::fs::write(
+        eom.join("project.yaml"),
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_cmd: cargo test\ndefault_pipeline: delivery\n",
+    )
+    .unwrap();
+    assert!(validate::validate_project_dir(&eom, tmp.path()).has_code("default-pipeline"));
+
+    std::fs::remove_file(eom.join("pipelines/minimal.yaml")).unwrap();
+    assert!(validate::validate_project_dir(&eom, tmp.path()).has_code("no-pipelines"));
+
+    std::fs::remove_file(eom.join("project.yaml")).unwrap();
+    assert!(validate::validate_project_dir(&eom, tmp.path()).has_code("project-missing"));
+}
+
+#[test]
+fn unreadable_files_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let eom = write_eom_dir(tmp.path());
+    // A file that isn't text can't be read as a pipeline.
+    std::fs::write(eom.join("pipelines/broken.yaml"), [0xff, 0xfe, 0x00]).unwrap();
+    let r = validate::validate_project_dir(&eom, tmp.path());
+    assert!(r.has_code("unreadable"), "{}", show(&r.findings));
+}

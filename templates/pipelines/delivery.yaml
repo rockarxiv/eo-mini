@@ -1,0 +1,139 @@
+# The phase 2 pipeline: pull requests on GitHub. Not runnable until phase 2; shipped so `eom validate` and CI keep it correct.
+name: Delivery
+max_cycles: 6
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1                  # also runs project.yaml's setup command
+    routes: { created: implement, failed: needs-attention }
+
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    verify: [commit, staged-files, secret-scan, no-rule-edits, agent-config-edits, tests]   # EO Mini commits, then checks that commit
+    max_attempts: 3
+    routes:
+      done: review
+      no_change: review                  # the worker explains why nothing needed changing
+      verify_failed: implement           # again, with the failure in the entry
+      failed: needs-attention
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+
+  - id: review
+    kind: agent
+    role: reviewer
+    action: review
+    isolation: in_session                # `sealed` from phase 4 (§16)
+    routes:
+      approved: sync
+      changes_requested: implement
+      needs_input: needs-attention
+      failed: needs-attention            # required once this step is sealed
+      attempts_exhausted: needs-attention
+      cycles_exhausted: needs-attention
+
+  - id: sync
+    kind: script
+    run: eom:sync@1                      # fetch; merge the PR branch's new commits, then the base branch
+    verify: [tests]                      # a merge makes a new commit, so it's tested again
+    routes:
+      synced: publish
+      conflict: implement                # merge left in progress; the worker resolves the markers
+      verify_failed: implement
+      failed: needs-attention
+      cycles_exhausted: needs-attention
+
+  - id: publish
+    kind: script
+    run: eom:publish@1                   # scan; push the verified commit; open a draft PR if the branch never had one
+    routes:
+      opened: mark-ready
+      pushed_draft: mark-ready           # the PR is still a draft
+      unchanged_draft: mark-ready        # nothing new, and the PR is still a draft
+      pushed: reply-pr
+      unchanged: reply-pr                # nothing new to push, but approved replies may be pending
+      remote_changed: sync               # someone pushed to the branch meanwhile
+      pr_merged: merged                  # only when the last verified commit is already on the remote
+      pr_merged_unpushed: needs-attention   # merged while newer verified work waited; the person decides
+      pr_closed: needs-attention         # never reopened or replaced without the person
+      blocked: needs-attention           # secret or large file found
+      failed: needs-attention
+      cycles_exhausted: needs-attention
+
+  - id: mark-ready
+    kind: person
+    question: "The draft PR is up. Mark it ready for review?"
+    results: [ready, rework, abandon]
+    routes: { ready: ready-pr, rework: implement, abandon: abandoned }
+
+  - id: ready-pr
+    kind: script
+    run: eom:ready-pr@1                  # marks the PR ready for review
+    routes: { done: reply-pr, failed: needs-attention }   # replies approved meanwhile still get posted
+
+  - id: reply-pr
+    kind: script
+    run: eom:reply-pr@1                  # posts the approved plan's replies, if any are pending
+    routes: { replied: watch-pr, nothing_pending: watch-pr, blocked: approve-reply, failed: needs-attention }   # a blocked reply goes back to the person with the finding
+
+  - id: watch-pr
+    kind: watch
+    run: eom:watch-pr@1
+    every: 10m                           # default; how often the poller checks (§11)
+    give_up_after: 14d                   # counted from the last PR activity or person decision
+    routes:                              # one result per check, in this order of priority
+      merged: merged                     # only when the last verified commit is on the remote
+      merged_unpushed: needs-attention   # merged while newer verified work waited
+      closed: needs-attention            # the person decides: reopen, rework or abandon
+      conflict: sync
+      checks_failed: implement
+      changes_requested: plan-replies
+      author_commented: plan-replies     # the person's own comments, not EO Mini's
+      others_commented: plan-replies     # collaborators only, by default (§4)
+      timed_out: needs-attention
+      failed: needs-attention
+      cycles_exhausted: needs-attention
+
+  - id: plan-replies
+    kind: agent
+    role: planner                        # read-only (§9)
+    action: plan_comment_response
+    routes:
+      planned_change: approve-change
+      planned_reply: approve-reply
+      nothing_to_do: watch-pr
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+
+  - id: approve-change
+    kind: person
+    results: [approved, rejected]
+    routes: { approved: implement, rejected: watch-pr }
+
+  - id: approve-reply
+    kind: person
+    results: [approved, edited, allow_finding, rejected]   # `edited` carries the person's own reply text; after a block, `approved` is hidden
+    routes: { approved: reply-pr, edited: reply-pr, allow_finding: $return, rejected: watch-pr }
+
+  - id: needs-attention
+    kind: person
+    results: [retry, rework, reopen, new_pr, finish, allow_finding, abandon]
+    routes: { retry: $return, rework: implement, reopen: reopen-pr, new_pr: publish, finish: merged, allow_finding: $return, abandon: abandoned }
+    # new_pr: publish opens a fresh PR on a new branch, recorded on the item. finish: the PR merged; keep the leftovers archived and end as merged.
+
+  - id: reopen-pr
+    kind: script
+    run: eom:reopen-pr@1                 # reopens a closed PR
+    routes: { done: publish, failed: needs-attention, cycles_exhausted: needs-attention }   # publish pushes any verified work that waited
+
+  - id: merged
+    kind: done
+    outcome: success
+    cleanup: [worktree]                  # keeps the local branch; archives first (§7); a done step never routes out
+
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+    cleanup: [worktree, branch]          # local branch only; the PR is left as it is
