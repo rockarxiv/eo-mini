@@ -58,12 +58,10 @@ pub fn create(engine: &Engine, driver: &Driver, title: &str) -> String {
 
 /// Ticks until the item's jobs are over and it's on `want`.
 pub fn busy(engine: &Engine, key: &str) -> bool {
-    engine
-        .detail(key)
-        .unwrap()
-        .jobs
-        .iter()
-        .any(|j| j.kind != "release" && (j.state == "running" || j.state == "queued"))
+    engine.detail(key).unwrap().jobs.iter().any(|j| {
+        !matches!(j.kind.as_str(), "release" | "watch" | "check")
+            && (j.state == "running" || j.state == "queued")
+    })
 }
 
 pub fn wait_for_step(engine: &Engine, key: &str, want: &str) {

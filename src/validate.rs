@@ -549,6 +549,7 @@ fn script_results(s: &Step, kind: Kind, out: &mut Out) -> Results {
                             Use::Watch => "a watch step",
                             Use::Cleanup => "a done step's cleanup",
                             Use::Verify => "EO Mini's commit job, on submit",
+                            Use::Check => "EO Mini's PR check while the person decides",
                         },
                         kind.name()
                     ),

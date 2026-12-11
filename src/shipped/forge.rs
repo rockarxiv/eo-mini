@@ -24,6 +24,9 @@ pub struct Pr {
     pub head_sha: String,
     pub head_ref: String,
     pub base_ref: String,
+    /// GitHub's word on merging it: `dirty` means a conflict with the base.
+    /// GitHub works it out lazily, so it can be missing or `unknown`.
+    pub mergeable_state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +52,8 @@ struct RawPr {
     merged: Option<bool>,
     head: RawRef,
     base: RawRef,
+    #[serde(default)]
+    mergeable_state: Option<String>,
 }
 
 impl From<RawPr> for Pr {
@@ -62,6 +67,7 @@ impl From<RawPr> for Pr {
             head_sha: r.head.sha,
             head_ref: r.head.name,
             base_ref: r.base.name,
+            mergeable_state: r.mergeable_state,
         }
     }
 }
@@ -106,8 +112,8 @@ impl Gh {
         self.repo.split('/').next().unwrap_or_default()
     }
 
-    /// Runs `gh` with these arguments and parses its JSON answer.
-    pub fn run(&self, args: &[&str]) -> Result<Value> {
+    /// Runs `gh` with these arguments and returns what it printed.
+    pub fn exec(&self, args: &[&str]) -> Result<String> {
         let out = Command::new("gh")
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
@@ -124,7 +130,12 @@ impl Gh {
             })
             .into());
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Runs `gh` with these arguments and parses its JSON answer.
+    pub fn run(&self, args: &[&str]) -> Result<Value> {
+        let text = self.exec(args)?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -135,6 +146,80 @@ impl Gh {
         let mut all = vec!["api"];
         all.extend_from_slice(args);
         self.run(&all)
+    }
+
+    /// Every page of a list (at most 1,000 entries).
+    pub fn list(&self, path: &str) -> Result<Vec<Value>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for page in 1..=10 {
+            let v = self.api(&[&format!("{path}{sep}per_page=100&page={page}")])?;
+            let Value::Array(items) = v else {
+                bail!("GitHub's answer for {path} wasn't a list");
+            };
+            let n = items.len();
+            all.extend(items);
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The account `gh` is signed in as.
+    pub fn login(&self) -> Result<String> {
+        let v = self.api(&["user"])?;
+        v["login"]
+            .as_str()
+            .map(str::to_string)
+            .context("GitHub didn't say who gh is signed in as")
+    }
+
+    /// Whether `user` can push to the repository (a collaborator, plan §4).
+    pub fn is_collaborator(&self, user: &str) -> bool {
+        self.api(&[&format!("repos/{}/collaborators/{user}", self.repo)])
+            .is_ok()
+    }
+
+    /// The PR's conversation comments, review comments and reviews.
+    pub fn issue_comments(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&format!("repos/{}/issues/{number}/comments", self.repo))
+    }
+
+    pub fn review_comments(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&format!("repos/{}/pulls/{number}/comments", self.repo))
+    }
+
+    pub fn reviews(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&format!("repos/{}/pulls/{number}/reviews", self.repo))
+    }
+
+    /// The check runs on a commit.
+    pub fn check_runs(&self, sha: &str) -> Result<Vec<Value>> {
+        let v = self.api(&[&format!(
+            "repos/{}/commits/{sha}/check-runs?per_page=100",
+            self.repo
+        )])?;
+        Ok(v["check_runs"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Marks a draft PR ready for review. GitHub's REST API can't, so this is
+    /// `gh pr ready`.
+    pub fn ready(&self, number: i64) -> Result<()> {
+        self.exec(&["pr", "ready", &number.to_string(), "--repo", &self.repo])?;
+        Ok(())
+    }
+
+    /// Reopens a closed PR.
+    pub fn reopen(&self, number: i64) -> Result<Pr> {
+        let v = self.api(&[
+            "-X",
+            "PATCH",
+            &format!("repos/{}/pulls/{number}", self.repo),
+            "-f",
+            "state=open",
+        ])?;
+        parse_pr(v)
     }
 
     pub fn pr(&self, number: i64) -> Result<Pr> {

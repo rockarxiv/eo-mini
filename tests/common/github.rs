@@ -94,6 +94,70 @@ impl Github {
         self.save(&st);
     }
 
+    /// Adds a comment to PR `n`: `kind` is "comment" (the conversation),
+    /// "review" (with `extra.state`) or "inline" (with `extra.path`/`line`).
+    pub fn comment(&self, n: i64, kind: &str, user: &str, body: &str, extra: Value) -> i64 {
+        let mut st = self.load();
+        let id = st["next_comment"].as_i64().unwrap_or(1000);
+        st["next_comment"] = json!(id + 1);
+        let mut c = json!({ "id": id, "kind": kind, "pr": n, "user": user, "body": body });
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                c[k] = v;
+            }
+        }
+        if !st["comments"].is_array() {
+            st["comments"] = json!([]);
+        }
+        st["comments"].as_array_mut().unwrap().push(c);
+        self.save(&st);
+        id
+    }
+
+    /// Lets `user` push to the repository.
+    pub fn add_collaborator(&self, user: &str) {
+        let mut st = self.load();
+        if !st["collaborators"].is_array() {
+            st["collaborators"] = json!([]);
+        }
+        st["collaborators"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(user));
+        self.save(&st);
+    }
+
+    /// Records a finished check run on commit `sha`.
+    pub fn check(&self, sha: &str, name: &str, conclusion: &str) {
+        let mut st = self.load();
+        if !st["checks"].is_object() {
+            st["checks"] = json!({});
+        }
+        let runs = st["checks"]
+            .as_object_mut()
+            .unwrap()
+            .entry(sha.to_string())
+            .or_insert(json!([]));
+        let id = runs.as_array().unwrap().len() as i64 + 1 + (sha.len() as i64 * 1000);
+        runs.as_array_mut().unwrap().push(json!({
+            "id": id,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "html_url": format!("https://github.com/{SLUG}/runs/{id}"),
+            "output": { "title": format!("{name} {conclusion}"), "summary": format!("{name} said: {conclusion}"), "text": "" },
+        }));
+        self.save(&st);
+    }
+
+    /// Merges PR `n` on GitHub.
+    pub fn merge(&self, n: i64) {
+        self.set_pr(n, |p| {
+            p["merged"] = json!(true);
+            p["state"] = json!("closed");
+        });
+    }
+
     /// The remote's commit for `branch`, if it has the branch.
     pub fn tip(&self, branch: &str) -> Option<String> {
         let out = std::process::Command::new("git")

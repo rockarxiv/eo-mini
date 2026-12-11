@@ -119,12 +119,12 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
 
     // Take the store back to schema 1, as an older eom left it: schema 2
     // only added the listener tables, schema 3 findings and secret names,
-    // and schema 4 the item's pull request columns.
+    // schema 4 the item's pull request columns, and schema 5 watch state.
     let path = store_path(&repo);
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
+            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; ALTER TABLE items DROP COLUMN pr_state; ALTER TABLE items DROP COLUMN pr_branch; DROP TABLE watches; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
         )
         .unwrap();
     }

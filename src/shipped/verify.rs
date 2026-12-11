@@ -489,6 +489,7 @@ fn verify(input: &Input) -> Result<Output> {
                     result_entry["failed"] = json!(["tests"]);
                     if item_changed_inputs {
                         return Ok(Output {
+                            state: serde_json::Value::Null,
                             result: "verify_failed".into(),
                             comment: Some(format!("{message}\n{output}")),
                             entry: result_entry,
@@ -534,6 +535,7 @@ fn verify(input: &Input) -> Result<Output> {
             comment.push_str(" It changes agent settings; look at those files closely.");
         }
         return Ok(Output {
+            state: serde_json::Value::Null,
             result: "verified".into(),
             comment: Some(comment),
             entry: result_entry,
@@ -549,6 +551,7 @@ fn verify(input: &Input) -> Result<Output> {
         })
         .collect();
     Ok(Output {
+        state: serde_json::Value::Null,
         result: "verify_failed".into(),
         comment: Some(detail.join("\n\n")),
         entry: result_entry,
@@ -565,6 +568,7 @@ fn failed_check(name: &str, note: String, output: Option<String>) -> Output {
         output,
     };
     Output {
+        state: serde_json::Value::Null,
         result: "verify_failed".into(),
         comment: Some(format!("{name}: {note}")),
         entry: json!({ "checks": [check.to_json()], "failed": [name] }),

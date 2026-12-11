@@ -110,3 +110,7 @@ When a test fails because of that (it couldn't resolve a host, or couldn't write
 ## `publish` found a secret or a large file
 
 `publish` scans every commit it would push that isn't already on GitHub. A `publish_blocked` entry names the file and line (never the value). Choose `rework` to have the worker remove it, or `allow_finding` if it isn't a real secret; nothing was pushed.
+
+## The item sits on its PR watch
+
+An item on a `watch` step waits for GitHub. `eom log <KEY>` shows each check; the next one runs when it's due, on the next tick (`eom wait`, a session's `next`, or the poller from slice 6). Comments from people who can't push to the repository are recorded as news (`eom log <KEY>`, `pr_news`) and never turn into work; add them as collaborators on GitHub if their comments should. When three checks in a row fail (usually `gh` signed out or missing access to the repository), the item goes to the person with the last error; fix `gh auth status` and choose `retry`. After `give_up_after` with nothing happening on the PR, the item goes to the person with `timed_out`. If the PR was closed, the person can `reopen` it or ask for a `new_pr` on a fresh branch; if it was merged while they decided, `finish` ends the item.
