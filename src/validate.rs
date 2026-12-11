@@ -861,6 +861,36 @@ fn check_schema(a: &Action, out: &mut Out) {
     }
 }
 
+/// Validates `eom/allowed-findings.yaml`: its format, and fingerprints that
+/// look like EO Mini's (16 hex digits).
+pub fn validate_allowed_findings(file: &str, src: &str) -> Vec<Finding> {
+    let mut out = Out::new(file);
+    match crate::scan::AllowedFindings::parse(src) {
+        Err(e) => out.error(
+            None,
+            "allowed-findings-parse",
+            format!("eom/allowed-findings.yaml isn't in the right format: {e}"),
+        ),
+        Ok(a) => {
+            for f in &a.allowed {
+                if f.fingerprint.len() != 16
+                    || !f.fingerprint.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    out.error(
+                        None,
+                        "bad-fingerprint",
+                        format!(
+                            "`{}` isn't a finding's fingerprint; copy fingerprints from `eom log`, or let `decide` add them",
+                            f.fingerprint
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    out.findings
+}
+
 /// Validates `eom/project.yaml`'s text.
 pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>, Vec<Finding>) {
     let mut out = Out::new(file);
@@ -951,6 +981,13 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             );
         }
     }
+    if c.verify.size_limit_mb == 0 {
+        out.error(
+            None,
+            "bad-size-limit",
+            "`verify.size_limit_mb` must be at least 1".into(),
+        );
+    }
     if !c.verify.sandbox {
         out.warn(
             None,
@@ -1012,6 +1049,12 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
             None
         }
     };
+
+    let allowed_file = eom_dir.join(crate::scan::ALLOWED_FINDINGS_FILE);
+    if let Ok(src) = fs::read_to_string(&allowed_file) {
+        let f = validate_allowed_findings(&show(&allowed_file), &src);
+        report.extend(show(&allowed_file), f);
+    }
 
     let mut available = actions::builtin();
     for file in yaml_files(&eom_dir.join("actions")) {
@@ -1143,6 +1186,12 @@ pub fn validate_files(files: &[PathBuf], ctx: &Context) -> Report {
         };
         if path.file_name().is_some_and(|n| n == "project.yaml") {
             let (_, f) = validate_project_config(&shown, &src);
+            report.extend(shown, f);
+        } else if path
+            .file_name()
+            .is_some_and(|n| n == crate::scan::ALLOWED_FINDINGS_FILE)
+        {
+            let f = validate_allowed_findings(&shown, &src);
             report.extend(shown, f);
         } else if looks_like_action(path, &src) {
             let (_, f) = validate_action(&shown, &src, Some(&stem(path)));

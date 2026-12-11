@@ -118,12 +118,12 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
     };
 
     // Take the store back to schema 1, as an older eom left it: schema 2
-    // only added the listener tables.
+    // only added the listener tables, and schema 3 findings and secret names.
     let path = store_path(&repo);
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
+            "DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
         )
         .unwrap();
     }
@@ -145,7 +145,7 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
         .unwrap_or_else(|| panic!("our store wasn't migrated: {r}"));
     assert_eq!(
         (mine["from"].as_u64(), mine["to"].as_u64()),
-        (Some(1), Some(2)),
+        (Some(1), Some(eom::store::SCHEMA_VERSION as u64)),
         "{r}"
     );
 
@@ -156,7 +156,7 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
             .unwrap()
             .schema_version()
             .unwrap(),
-        2
+        eom::store::SCHEMA_VERSION
     );
     assert_eq!(step(&engine, &key).as_deref(), Some("implement"));
     let driver = engine.register_driver(Some(&info)).unwrap();

@@ -721,6 +721,181 @@ impl Engine {
         }
     }
 
+    /// The secret store for this project.
+    pub fn secrets(&self) -> crate::secrets::SecretStore<'_> {
+        crate::secrets::SecretStore {
+            conn: self.conn(),
+            project_id: self.project.config.project_id.clone(),
+            data_dir: self.data_dir.clone(),
+        }
+    }
+
+    /// The person's separate yes after allowing a finding: adds the findings
+    /// that decision allowed to `eom/allowed-findings.yaml` in the main
+    /// checkout, for items that start after it's committed (plan §4).
+    /// Returns the file and how many fingerprints it added.
+    pub fn allow_for_future_items(
+        &self,
+        decision_id: &str,
+        note: Option<&str>,
+    ) -> Result<(PathBuf, usize)> {
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT fingerprint, rule, path FROM findings WHERE decision_id = ?1 AND state = 'allowed' ORDER BY id",
+            )?;
+            stmt.query_map([decision_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if rows.is_empty() {
+            bail!(
+                "decision {decision_id} allowed no findings, so there's nothing to add for future items"
+            );
+        }
+        let file = self
+            .project
+            .eom_dir
+            .join(crate::scan::ALLOWED_FINDINGS_FILE);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut allowed = crate::scan::AllowedFindings::parse(&text)
+            .with_context(|| format!("{} can't be read", file.display()))?;
+        let mut added = 0;
+        for (fp, rule, path) in rows {
+            if allowed.allowed.iter().any(|a| a.fingerprint == fp) {
+                continue;
+            }
+            allowed.allowed.push(crate::scan::AllowedFinding {
+                fingerprint: fp,
+                rule: Some(rule),
+                path: Some(path),
+                note: note.map(str::to_string),
+            });
+            added += 1;
+        }
+        let header = "# Secret-scan findings the person allowed for every item (plan §4).\n# Each fingerprint is a hash of the rule and the matched text. Commit this file\n# on the base branch; items that start after that skip these findings.\n";
+        std::fs::write(
+            &file,
+            format!("{header}{}", serde_yaml_ng::to_string(&allowed)?),
+        )
+        .with_context(|| format!("can't write {}", file.display()))?;
+        Ok((file, added))
+    }
+
+    /// The item's open secret-scan findings.
+    pub fn open_findings(&self, item_id: i64) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM findings WHERE item_id = ?1 AND state = 'open'",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The fingerprints the person allowed for this item.
+    fn allowed_fingerprints(&self, item_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT DISTINCT fingerprint FROM findings WHERE item_id = ?1 AND state = 'allowed' ORDER BY fingerprint",
+        )?;
+        let rows = stmt
+            .query_map([item_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Records a scan's findings as the item's open ones, replacing those of
+    /// an earlier scan. Runs inside a transaction.
+    fn record_findings(
+        &self,
+        item_id: i64,
+        order_id: Option<i64>,
+        commit: Option<&str>,
+        findings: &[crate::scan::Finding],
+    ) -> Result<()> {
+        let now = self.now();
+        self.conn().execute(
+            "UPDATE findings SET state = 'resolved', updated_at = ?1 WHERE item_id = ?2 AND state = 'open'",
+            params![now, item_id],
+        )?;
+        for f in findings {
+            self.conn().execute(
+                "INSERT INTO findings (item_id, fingerprint, rule, path, line, preview, commit_sha, order_id, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?9)",
+                params![item_id, f.fingerprint, f.rule, f.path, f.line as i64, f.preview, commit, order_id, now],
+            )?;
+        }
+        self.event(
+            Some(item_id),
+            "secret_finding",
+            json!({
+                "commit": commit,
+                "findings": findings.iter().map(|f| json!({ "path": f.path, "line": f.line, "rule": f.rule, "fingerprint": f.fingerprint })).collect::<Vec<_>>(),
+            }),
+        )
+    }
+
+    /// After the person allowed a finding: records it, and checks the
+    /// commit the scan stopped again without a new worker, answering as the
+    /// worker did then (plan §4). False when there's no such commit to check,
+    /// so the step opens an order as usual. Runs inside a transaction.
+    fn recheck_allowed(&self, item: &Item, step: &Step, decision: Option<&str>) -> Result<bool> {
+        let now = self.now();
+        let open: Vec<(i64, Option<i64>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, order_id FROM findings WHERE item_id = ?1 AND state = 'open' ORDER BY id",
+            )?;
+            stmt.query_map([item.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if open.is_empty() {
+            return Ok(false);
+        }
+        self.conn().execute(
+            "UPDATE findings SET state = 'allowed', decision_id = ?1, updated_at = ?2 WHERE item_id = ?3 AND state = 'open'",
+            params![decision, now, item.id],
+        )?;
+        self.event(
+            Some(item.id),
+            "finding_allowed",
+            json!({ "decision": decision, "count": open.len() }),
+        )?;
+        let Some(order_id) = open.iter().find_map(|(_, o)| *o) else {
+            return Ok(false);
+        };
+        let original: Option<(String, Option<String>, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT step, answer, result FROM orders WHERE id = ?1",
+                [order_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((ostep, Some(answer), Some(result))) = original else {
+            return Ok(false);
+        };
+        if ostep != step.id || step.verify.as_ref().is_none_or(|v| v.is_empty()) {
+            return Ok(false);
+        }
+        let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
+        let token = ids::random_id("t_", 12);
+        self.conn().execute(
+            "INSERT INTO orders (token_id, item_id, step, entry_id, state, answer, answer_generation, result, created_at, ended_at)
+             VALUES (?1, ?2, ?3, (SELECT MAX(id) FROM entries WHERE item_id = ?2), 'submitted', ?4, 0, ?5, ?6, ?6)",
+            params![token, item.id, step.id, answer.to_string(), result, now],
+        )?;
+        let new_order = self.conn().last_insert_rowid();
+        let message = answer["commit_message"]
+            .as_str()
+            .or(answer["summary"].as_str())
+            .unwrap_or("EO Mini: the worker's change")
+            .to_string();
+        let fresh = self.item_by_id(item.id)?;
+        let job = self.queue_verify_with(&fresh, new_order, step, &message, true)?;
+        self.event(
+            Some(item.id),
+            "rechecking",
+            json!({ "job": job, "step": step.id, "why": "the person allowed the scan's finding" }),
+        )?;
+        Ok(true)
+    }
+
     /// Puts an item on step `to` and starts what that step does.
     fn enter(
         &self,
@@ -786,7 +961,12 @@ impl Engine {
                 )?;
             }
             Some(Kind::Person) => {
-                let results = applicable_results(&step.results.clone().unwrap_or_default(), &item);
+                let has_findings = self.open_findings(item_id)? > 0;
+                let results = applicable_results(
+                    &step.results.clone().unwrap_or_default(),
+                    &item,
+                    has_findings,
+                );
                 let worker_question = (result == pipeline::NEEDS_INPUT)
                     .then(|| payload["question"].as_str().map(str::to_string))
                     .flatten();
@@ -827,6 +1007,9 @@ impl Engine {
                 let cleanup = step.cleanup.clone().unwrap_or_default();
                 self.end_item(&item, &ir.rules, &outcome, cleanup, None, now)?;
             }
+            Some(Kind::Agent)
+                if result == "allow_finding"
+                    && self.recheck_allowed(&item, &step, payload["decision"].as_str())? => {}
             Some(Kind::Agent) => {
                 let token = ids::random_id("t_", 12);
                 self.conn().execute(
@@ -924,6 +1107,7 @@ impl Engine {
             verify_checkout: item.verify_path.clone().map(PathBuf::from),
             expect_tip: None,
             verify: None,
+            secrets: Default::default(),
         })
     }
 
@@ -942,6 +1126,19 @@ impl Engine {
         order_id: i64,
         step: &Step,
         message: &str,
+    ) -> Result<String> {
+        self.queue_verify_with(item, order_id, step, message, false)
+    }
+
+    /// Queues the commit and verify job; with `recheck`, it commits nothing
+    /// and checks the commit the worktree holds (after an allowed finding).
+    fn queue_verify_with(
+        &self,
+        item: &Item,
+        order_id: i64,
+        step: &Step,
+        message: &str,
+        recheck: bool,
     ) -> Result<String> {
         let ir = self.item_rules(item)?;
         let config = ir.rules.config()?;
@@ -973,6 +1170,17 @@ impl Engine {
             },
             hooks: config.verify.hooks.clone(),
             sign: config.commits.sign,
+            allowed_findings: {
+                let mut all = self.allowed_fingerprints(item.id)?;
+                for f in ir.rules.allowed_fingerprints() {
+                    if !all.contains(&f) {
+                        all.push(f);
+                    }
+                }
+                all
+            },
+            size_limit_mb: Some(config.verify.size_limit_mb),
+            recheck,
         });
         self.conn().execute(
             "UPDATE items SET verify_path = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1570,6 +1778,11 @@ impl Engine {
         match result {
             "verified" => {
                 let commit = entry["commit"].as_str().map(str::to_string);
+                // A commit that passes the scan settles the item's open findings.
+                self.conn().execute(
+                    "UPDATE findings SET state = 'resolved', updated_at = ?1 WHERE item_id = ?2 AND state = 'open'",
+                    params![self.now(), item_id],
+                )?;
                 self.conn().execute(
                     "UPDATE items SET last_verified_commit = ?1, updated_at = ?2 WHERE id = ?3",
                     params![commit, self.now(), item_id],
@@ -1595,11 +1808,28 @@ impl Engine {
                     "verify_failed",
                     json!({ "commit": entry["commit"], "failed": entry["failed"], "order": tok, "job": job.id }),
                 )?;
+                // A secret finding has its own entry kind, so the worker's
+                // brief says what to do about it (plan §4).
+                let findings: Vec<crate::scan::Finding> = entry
+                    .get("secret_findings")
+                    .and_then(|f| serde_json::from_value(f.clone()).ok())
+                    .unwrap_or_default();
+                let kind = if findings.is_empty() {
+                    "verify_failed"
+                } else {
+                    self.record_findings(
+                        item_id,
+                        job.order_id,
+                        entry["commit"].as_str(),
+                        &findings,
+                    )?;
+                    "secret_finding"
+                };
                 self.route(
                     item_id,
                     step,
                     pipeline::VERIFY_FAILED,
-                    "verify_failed",
+                    kind,
                     json!({ "order": tok, "job": job.id, "comment": comment, "verification": entry }),
                 )
             }
@@ -1741,10 +1971,6 @@ impl Engine {
 fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
     for s in &pipeline.steps {
         match s.kind() {
-            Some(Kind::Agent) if s.verify.iter().flatten().any(|c| c == "secret-scan") => bail!(
-                "pipeline `{name}` runs the `secret-scan` check at `{}`, which EO Mini runs from phase 2. Take it out of the step's verify list for now",
-                s.id
-            ),
             Some(Kind::Watch) => bail!(
                 "pipeline `{name}` has a watch step (`{}`), which EO Mini runs from phase 2",
                 s.id
@@ -1834,9 +2060,13 @@ pub(crate) fn is_backward(p: &Pipeline, from: &str, to: &str) -> bool {
 }
 
 /// The results of a person step that can apply to this item now (plan §5):
-/// `rework` only once a worktree exists; results about pull requests and scan
-/// findings never in phase 1, which has neither.
-pub(crate) fn applicable_results(results: &[String], item: &Item) -> Vec<String> {
+/// `rework` only once a worktree exists, `allow_finding` only after a scan
+/// finding; results about pull requests not yet.
+pub(crate) fn applicable_results(
+    results: &[String],
+    item: &Item,
+    has_findings: bool,
+) -> Vec<String> {
     let has_worktree = item
         .worktree
         .as_deref()
@@ -1845,7 +2075,8 @@ pub(crate) fn applicable_results(results: &[String], item: &Item) -> Vec<String>
         .iter()
         .filter(|r| match r.as_str() {
             "rework" => has_worktree,
-            "finish" | "reopen" | "new_pr" | "allow_finding" => false,
+            "allow_finding" => has_findings,
+            "finish" | "reopen" | "new_pr" => false,
             _ => true,
         })
         .cloned()

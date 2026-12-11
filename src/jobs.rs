@@ -143,13 +143,30 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         "UPDATE jobs SET pid = ?1, pid_start_time = ?2 WHERE id = ?3 AND state = 'running' AND pid IS NULL",
         rusqlite::params![me as i64, start, id],
     )?;
-    drop(store);
 
     let spec: serde_json::Value =
         serde_json::from_str(&spec).context("the job's spec can't be read")?;
     let script = spec["script"].as_str().unwrap_or_default().to_string();
     let version = spec["version"].as_u64().unwrap_or(0);
-    let input = spec["input"].to_string();
+    // The secrets the script declares go in with its input, never into the
+    // job's stored spec, and its output is redacted with their values.
+    let declared: &[&str] = crate::scripts::shipped(&script, version as u32)
+        .map(|m| m.secrets)
+        .unwrap_or(&[]);
+    let mut input_value = spec["input"].clone();
+    let mut secret_values: Vec<String> = Vec::new();
+    if !declared.is_empty() {
+        let secrets = crate::secrets::SecretStore {
+            conn: store.conn(),
+            project_id: store.meta("project_id")?.unwrap_or_default(),
+            data_dir: data_dir.clone(),
+        }
+        .values(declared)?;
+        secret_values = secrets.values().cloned().collect();
+        input_value["secrets"] = serde_json::json!(secrets);
+    }
+    drop(store);
+    let input = input_value.to_string();
     let limit = Duration::from_secs(limit.unwrap_or(3600).max(1) as u64);
 
     let res = match run_script(eom_bin, &format!("{script}@{version}"), &input, limit) {
@@ -157,7 +174,12 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
             Ok(out) => JobResult {
                 job: id.to_string(),
                 exit_status: status,
-                output: Some(out),
+                // Before it reaches the event log or an entry (plan §4).
+                output: Some(Output {
+                    result: out.result,
+                    comment: out.comment.map(|c| crate::scan::redact(&c, &secret_values)),
+                    entry: crate::scan::redact_json(&out.entry, &secret_values),
+                }),
                 error: None,
                 finished_at: ids::now_ms(),
             },
@@ -170,7 +192,10 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
                     if stderr.trim().is_empty() {
                         String::new()
                     } else {
-                        format!(": {}", shipped::tail(&stderr, 1000))
+                        format!(
+                            ": {}",
+                            crate::scan::redact(&shipped::tail(&stderr, 1000), &secret_values)
+                        )
                     }
                 )),
                 finished_at: ids::now_ms(),

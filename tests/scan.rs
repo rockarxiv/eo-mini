@@ -1,0 +1,289 @@
+//! Slice 2.2: scans and secrets. The proofs from docs/slices.md: a fake key
+//! in a commit comes back to the worker, and a fixture the person allows
+//! stays allowed. Also: oversized files are refused, test output is
+//! redacted, and the secret store keeps names, not values.
+
+mod common;
+
+use serde_json::{Value, json};
+
+use common::work::*;
+use common::*;
+
+/// A token-shaped string built at run time, so this file doesn't look like
+/// it holds one.
+fn fake_token() -> String {
+    format!("ghp_{}{}", "Zx81QmTr5Lk2Wv9Pn4Hs7", "Gd3Jb6Yc0Fa1Ue8Ri2Ko")
+}
+
+fn project() -> Repo {
+    Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+    })
+}
+
+fn decision_results(engine: &eom::engine::Engine, key: &str) -> Vec<String> {
+    engine
+        .store
+        .pending_decisions()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item == key)
+        .map(|d| d.results)
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_fake_key_comes_back_to_the_worker_and_an_allowed_fixture_stays_allowed() {
+    let repo = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Add a client test");
+    wait_for_step(&engine, &key, "implement");
+    let wt = repo.worktree(&key);
+
+    // Before any finding, the person isn't offered allow_finding.
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(
+        wt.join("client_test.sh"),
+        format!("TOKEN=\"{}\"\necho ok\n", fake_token()),
+    )
+    .unwrap();
+    done(&engine, &tok, "Add a client test");
+    wait_for_step(&engine, &key, "implement");
+
+    // It comes back to the worker as a secret finding, without the secret.
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "secret_finding", "{payload}");
+    let shown = payload.to_string();
+    assert!(!shown.contains(&fake_token()), "{shown}");
+    let f = &payload["verification"]["secret_findings"][0];
+    assert_eq!(f["path"], "client_test.sh", "{payload}");
+    assert_eq!(f["line"], 1, "{payload}");
+    assert_eq!(f["rule"], "github-token", "{payload}");
+    let fingerprint = f["fingerprint"].as_str().unwrap().to_string();
+    assert!(engine.item(&key).unwrap().last_verified_commit.is_none());
+    let log = engine.store.conn().query_row(
+        "SELECT group_concat(data, ' ') FROM events WHERE item_id = (SELECT id FROM items WHERE key = ?1)",
+        [&key],
+        |r| r.get::<_, String>(0),
+    ).unwrap();
+    assert!(
+        !log.contains(&fake_token()),
+        "the event log holds the secret"
+    );
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    let why = b["why_here"].as_str().unwrap();
+    assert!(why.contains("client_test.sh:1"), "{why}");
+    assert!(why.contains("call ask"), "{why}");
+
+    // The worker thinks it's a fixture and asks; the person allows it.
+    let r = engine
+        .ask(
+            &tok,
+            "It's a made-up token for the client test, not a real one. Allow it?",
+        )
+        .unwrap();
+    assert!(r["status"].as_str().is_some(), "{r}");
+    wait_for_step(&engine, &key, "needs-attention");
+    let results = decision_results(&engine, &key);
+    assert!(
+        results.contains(&"allow_finding".to_string()),
+        "{results:?}"
+    );
+    let d = decision(&engine, &key);
+    engine
+        .decide(&d, "allow_finding", Some("It's a test fixture."), "cli")
+        .unwrap();
+
+    // EO Mini checks the same commit again itself, with no new worker, and
+    // the item moves on as the worker's answer said.
+    wait_for_step(&engine, &key, "review");
+    let item = engine.item(&key).unwrap();
+    let verified = item.last_verified_commit.clone().unwrap();
+    assert!(
+        git(&wt, &["show", &format!("{verified}:client_test.sh")]).contains("TOKEN="),
+        "the allowed commit is the one verified"
+    );
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "handoff", "{payload}");
+    assert_eq!(
+        payload["verification"]["allowed_findings"],
+        json!([fingerprint]),
+        "{payload}"
+    );
+
+    // A later change that keeps the fixture still passes.
+    let tok = lease(&engine, &driver, &key, "review");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "changes_requested", "summary": "More.", "changes": ["Add a README line"] }),
+        )
+        .unwrap();
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("README.md"), "app\nwith a client test\n").unwrap();
+    done(&engine, &tok, "Mention the client test");
+    wait_for_step(&engine, &key, "review");
+
+    // As a separate yes, the person allows it for later items too.
+    let (file, added) = engine
+        .allow_for_future_items(&d, Some("test fixture"))
+        .unwrap();
+    assert_eq!(added, 1);
+    let yaml = std::fs::read_to_string(&file).unwrap();
+    assert!(yaml.contains(&fingerprint), "{yaml}");
+    let out = eom(&repo.dir, &["validate"]);
+    assert!(out.status.success(), "{}", text(&out));
+    git(&repo.dir, &["add", "eom/allowed-findings.yaml"]);
+    git(
+        &repo.dir,
+        &["commit", "-q", "-m", "Allow the client test's token"],
+    );
+
+    let other = create(&engine, &driver, "Reuse the fixture");
+    wait_for_step(&engine, &other, "implement");
+    let tok = lease(&engine, &driver, &other, "implement");
+    std::fs::write(
+        repo.worktree(&other).join("again.sh"),
+        format!("T={}\n", fake_token()),
+    )
+    .unwrap();
+    done(&engine, &tok, "Reuse it");
+    wait_for_step(&engine, &other, "review");
+}
+
+#[test]
+fn a_removed_secret_settles_the_finding() {
+    let repo = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Configure the client");
+    wait_for_step(&engine, &key, "implement");
+    let wt = repo.worktree(&key);
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("config.sh"), format!("TOKEN={}\n", fake_token())).unwrap();
+    done(&engine, &tok, "Configure");
+    wait_for_step(&engine, &key, "implement");
+    assert_eq!(last_entry(&engine, &key).0, "secret_finding");
+    let item_id = engine.item(&key).unwrap().id;
+    assert_eq!(engine.open_findings(item_id).unwrap(), 1);
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("config.sh"), "TOKEN=\"$CLIENT_TOKEN\"\n").unwrap();
+    done(&engine, &tok, "Read the token from the environment");
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(engine.open_findings(item_id).unwrap(), 0);
+}
+
+#[test]
+fn an_oversized_new_file_is_refused() {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.verify.size_limit_mb = 1;
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Add data");
+    wait_for_step(&engine, &key, "implement");
+    let wt = repo.worktree(&key);
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(wt.join("big.bin"), vec![7u8; 1024 * 1024 + 10]).unwrap();
+    // A big lockfile is fine.
+    std::fs::write(wt.join("package-lock.json"), "x".repeat(1024 * 1024 + 10)).unwrap();
+    done(&engine, &tok, "Add data");
+    wait_for_step(&engine, &key, "implement");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "verify_failed", "{payload}");
+    assert_eq!(payload["verification"]["failed"], json!(["staged-files"]));
+    let large: Vec<&str> = payload["verification"]["large_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["path"].as_str())
+        .collect();
+    assert_eq!(large, vec!["big.bin"], "{payload}");
+}
+
+#[test]
+fn test_output_is_redacted() {
+    let repo = Repo::with(
+        &[(
+            "test.sh",
+            "echo \"calling with ghp_$(printf 'Zx81QmTr5Lk2Wv9Pn4Hs7Gd3Jb6Yc0Fa1Ue8Ri2Ko')\"\ntest -e PASS\n",
+        )],
+        |c| {
+            c.test_cmd = Some("sh test.sh".into());
+        },
+    );
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Make it pass");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("notes.txt"), "hi\n").unwrap();
+    done(&engine, &tok, "Notes");
+    wait_for_step(&engine, &key, "implement");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "verify_failed", "{payload}");
+    let text = payload.to_string();
+    assert!(!text.contains(&fake_token()), "{text}");
+    assert!(text.contains("calling with [redacted]"), "{text}");
+}
+
+#[test]
+fn the_secret_store_keeps_names_and_a_private_file() {
+    let repo = Repo::new(&[]);
+    let run = |args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut child = std::process::Command::new(eom_bin())
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("EOM_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&["secret", "set", "NPM_TOKEN"], "s3cr3t-value\n");
+    assert!(out.status.success(), "{}", text(&out));
+    let out = run(&["secret", "set", "lower"], "x\n");
+    assert!(!out.status.success());
+    let out = run(&["secret", "list", "--json"], "");
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list[0]["name"], "NPM_TOKEN", "{list}");
+    assert_eq!(list[0]["backend"], "file", "{list}");
+
+    let engine = repo.engine();
+    let file = engine.data_dir.join("secrets.json");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // The store has the name, never the value.
+    let db = std::fs::read(engine.data_dir.join("store.db")).unwrap();
+    assert!(
+        !db.windows(12).any(|w| w == b"s3cr3t-value"),
+        "the value is in the store"
+    );
+    assert_eq!(
+        engine.secrets().get("NPM_TOKEN").unwrap().as_deref(),
+        Some("s3cr3t-value")
+    );
+
+    let out = run(&["secret", "remove", "NPM_TOKEN"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(engine.secrets().list().unwrap().is_empty());
+    assert_eq!(engine.secrets().get("NPM_TOKEN").unwrap(), None);
+}

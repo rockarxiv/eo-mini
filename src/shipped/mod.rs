@@ -62,6 +62,10 @@ pub struct Input {
     /// For the commit and verify job.
     #[serde(default)]
     pub verify: Option<VerifyInput>,
+    /// The secrets the script declares, filled in by the job runner when it
+    /// starts the script; never stored with the job.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
 }
 
 /// What the commit and verify job needs besides the item's worktree.
@@ -97,6 +101,18 @@ pub struct VerifyInput {
     /// Sign EO Mini's commit.
     #[serde(default)]
     pub sign: bool,
+    /// Fingerprints of secret-scan findings the person allowed, for this
+    /// item and in `eom/allowed-findings.yaml`.
+    #[serde(default)]
+    pub allowed_findings: Vec<String>,
+    /// New and binary files over this many megabytes fail `staged-files`.
+    /// A job queued without it only warns, as phase 1 did.
+    #[serde(default)]
+    pub size_limit_mb: Option<u64>,
+    /// Check the commit already in the worktree again, committing nothing:
+    /// after the person allowed a finding (plan §4).
+    #[serde(default)]
+    pub recheck: bool,
 }
 
 /// The verify sandbox's settings for a job (plan §4).

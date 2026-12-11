@@ -1811,6 +1811,37 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 }
             }
         }
+        "secret_finding" => {
+            let v = &p["verification"];
+            if let Some(c) = v["commit"].as_str() {
+                lines.push(format!(
+                    "Your last submission was committed as {}, and EO Mini's secret scan found what looks like a secret in it. That commit stays in the worktree.",
+                    &c[..c.len().min(12)]
+                ));
+            }
+            for f in v["secret_findings"].as_array().into_iter().flatten() {
+                lines.push(format!(
+                    "- {}:{} ({}): {}",
+                    f["path"].as_str().unwrap_or("?"),
+                    f["line"].as_u64().unwrap_or(0),
+                    f["rule"].as_str().unwrap_or("secret"),
+                    f["preview"].as_str().unwrap_or_default()
+                ));
+            }
+            lines.push(
+                "If it's a real secret, remove it from the change (and from any commit that still holds it), then submit again. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
+                    .to_string(),
+            );
+            for c in v["checks"].as_array().into_iter().flatten() {
+                if c["ok"].as_bool() == Some(false) && c["check"] != "secret-scan" {
+                    lines.push(format!(
+                        "- {}: {}",
+                        c["check"].as_str().unwrap_or("check"),
+                        c["note"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
+        }
         "rework" => {
             if let Some(why) = p["stopped"].as_str() {
                 lines.push(format!("The item had stopped for the person: {why}"));

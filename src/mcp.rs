@@ -127,6 +127,11 @@ pub struct DecideParams {
     pub answer: Option<String>,
     /// The person's own words choosing this, quoted exactly.
     pub quote: String,
+    /// Only with `allow_finding`, and only when the person separately said
+    /// yes to allowing the finding for every later item too: EO Mini adds it
+    /// to eom/allowed-findings.yaml, which the person then commits.
+    #[serde(default)]
+    pub allow_for_future_items: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -474,6 +479,10 @@ impl Server {
             if p.quote.trim().is_empty() {
                 anyhow::bail!("decide needs the person's own words in quote");
             }
+            let future = p.allow_for_future_items == Some(true);
+            if future && p.result != "allow_finding" {
+                anyhow::bail!("allow_for_future_items goes with the allow_finding result");
+            }
             let driver = me.driver_id(engine).ok();
             let d = engine.decide_as(
                 &p.decision_id,
@@ -484,6 +493,13 @@ impl Server {
                 driver.as_deref(),
             )?;
             let mut v = serde_json::to_value(d)?;
+            if future {
+                let (file, added) =
+                    engine.allow_for_future_items(&p.decision_id, Some(p.quote.trim()))?;
+                v["allowed_findings_file"] = json!(file);
+                v["allowed_findings_added"] = json!(added);
+                v["note"] = json!("Tell the person to commit eom/allowed-findings.yaml on the base branch, so later items skip the finding.");
+            }
             v["rule"] = json!("Call next.");
             Ok(v)
         })

@@ -40,6 +40,16 @@ The tests run in the item's verify checkout, `<data folder>/projects/<project>/v
 
 If the setup fails there and the item didn't change a setup input, the item goes to `needs-attention` instead, because the fix is yours: correct the command in `eom/project.yaml` (committed on the base branch; items keep the settings they started with) or what it needs, then answer `retry`. Deleting the verify checkout folder makes the next run start fresh.
 
+## A check found a secret
+
+The `secret-scan` check looks at the lines an item adds. When it finds something that looks like a key, token or password, the item goes back to the worker with where it is (file and line) but not the value. A real secret should come out of the commit; the worker removes it and submits again. If it's a test fixture or an example, the worker leaves the commit alone and asks you. Answer `allow_finding` (`eom decide <ID> allow_finding`), and EO Mini checks the same commit again itself, with that finding allowed for this item only. To allow it for later items too, add `--for-future-items` (a separate yes); that writes its fingerprint to `eom/allowed-findings.yaml`, which counts once you commit it on the base branch.
+
+`staged-files` refuses new or changed files over `verify.size_limit_mb` (5 MB unless set; lockfiles are exempt). Large data belongs outside the repository or in Git LFS; raise the limit in `eom/project.yaml` if this project really needs bigger files.
+
+## Secrets for scripts
+
+`eom secret set NAME` reads a value from the terminal (or standard input) and keeps it in the macOS keychain, the Secret Service on Linux, or, when neither is there, a file only you can read in the project's data folder (`EOM_SECRET_STORE=file` chooses the file). EO Mini's store keeps only the name. `eom secret list` shows the names and where each is kept, and `eom secret remove NAME` deletes one. A script gets only the secrets its manifest declares, and every job's output is redacted of those values and of anything shaped like a token.
+
 ## The item's branch moved back at `done`
 
 At a `done` step, the branch has to end at the last reviewed and verified commit. If a commit sits on top of it (someone committed in the worktree after the review), cleanup archives the worktree first, so that commit is the archive's parent, then moves the branch back. `eom log <KEY>` shows `moved_back` with both commits. Restore the commit from the archive as above if you want it.
