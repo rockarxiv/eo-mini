@@ -8,7 +8,7 @@ EO Mini is **the control**, and the agent is **the engine**.
 
 - **EO Mini decides what comes next.** It holds the pipeline, knows which step comes next, writes each step's brief, says exactly what the answer must look like (a JSON schema), checks the answer, verifies what it can for itself, and records where the item goes.
 - **The agent drives.** The agent session the person is already in (Claude Code or Codex) calls EO Mini's MCP tools in a loop: "what's next?", spawn the subagent it is told to spawn, hand the answer back, ask again. When nobody calls, nothing moves, except checks and jobs that cost no model tokens (§6, §11).
-- **EO Mini never starts an agent on its own.** Every agent session is started by the person, by an agent the person is running, or, for a sealed step, by EO Mini at the driver's explicit request (§9). Otherwise EO Mini starts plain processes only: its own scripts and jobs.
+- **EO Mini never starts an agent on its own.** Every agent session is started by the person, by an agent the person is running, or, for a sealed step, by EO Mini at the driver's explicit request (§9). Sealed steps are an optional backlog item (§16), so for now every agent session is started by the person or their agent. Otherwise EO Mini starts plain processes only: its own scripts and jobs.
 
 So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It owns no sign-ins, no runtimes, no desktop window and no long-running daemon. A minimal UI may come later (§16), reading the same SQLite store, so it needs no daemon either.
 
@@ -162,7 +162,7 @@ steps:
     kind: agent
     role: reviewer
     action: review
-    isolation: in_session                # `sealed` from phase 4 (§16)
+    isolation: in_session                # `sealed` is an optional backlog item (§16)
     routes:
       approved: sync
       changes_requested: implement
@@ -315,7 +315,7 @@ steps:
     cleanup: [worktree, branch]
 ```
 
-`eom validate` also checks that every route points somewhere, every action has a schema, every `run:` names a shipped script version or an approved custom one, that no step uses a feature the installed version doesn't have yet (such as `sealed` before phase 4), and that every result a person step offers is routed. CI runs `eom validate` on every shipped template.
+`eom validate` also checks that every route points somewhere, every action has a schema, every `run:` names a shipped script version or an approved custom one, that no step uses a feature the installed version doesn't have yet (such as `sealed`, an optional backlog item), and that every result a person step offers is routed. CI runs `eom validate` on every shipped template.
 
 At run time, a person step shows only the results that can apply: `rework` only once a worktree exists, `reopen` only for a closed PR, `new_pr` only where there was a PR, `finish` only for a merged PR, `allow_finding` only after a scan finding, and not `approved` on a reply the scan blocked. While an item waits at `needs-attention`, `project_status` and the poller still check its PR, so a merge on GitHub is noticed and the person is offered `finish`.
 
@@ -344,7 +344,7 @@ At run time, a person step shows only the results that can apply: `rework` only 
 | `item_cancel(item, reason, quote)` | Ends an item as abandoned: fences its orders, stops its jobs, archives its work, then cleans up (§7). If a worker may still be running, the answer tells the driver to stop it, and the worktree is removed only once that worker has been silent for 3 minutes. Like `decide`, only on the person's own words. |
 | `next(item?, driver?, force?)` | Leases the next order the driver should act on and returns an **instruction** (below). Never waits. Across items, a worker to spawn or a sealed run to start comes first, oldest first; then a person decision the driver hasn't yet relayed. A decision already relayed and still unanswered is passive (`awaiting_person`), so one open question never hides another item's work. Every answer carries `pending_decisions`, the open questions, so none is forgotten. With no action, `next` gives one passive answer that lists each waiting item with its own state and rule (`worker_running`, `release_pending`, `eom_working`, `awaiting_person`, `waiting`); a state that ends by itself without a listener (`release_pending`, `eom_working`) puts its `eom job wait` rule first. Without `item`, it considers the items this driver owns (§7). With `item`, it takes that item over; the driver skill says to do that only when the person asks, and `force` (needed while another live driver holds a lease on it) only on their words. `driver: "watcher"` is for the Codex scheduled tick (§11). |
 | `item_park(item)` | Lets the watcher driver (the Codex scheduled tick) take an item while its owner's chat is still open (§7). On the person's words, or when the chat is about to end. Phase 3. |
-| `start_sealed(order_token)` | Starts the sealed run for an order as an EO Mini job (§9). |
+| `start_sealed(order_token)` | Starts the sealed run for an order as an EO Mini job (§9). Optional backlog item (§16). |
 | `poll()` | Runs one round of due watch checks and queued jobs, and reports which items have work. Never waits for the jobs. Used by the Codex watcher (§11). |
 | `decide(decision_id, result, quote, answer?)` | Records a person's decision on one specific pending question, with their words quoted and, optionally, their answer (§5). A stale `decision_id` is refused. The person can also run `eom decide <decision_id> <result> [--answer …]`, which shows the question before it records anything. |
 | `release(order_token, reason)` | Gives an order back. Harmless on an order that was already submitted or handed on. While the worker may still be at work, the release is deferred and answered with `release_pending` (below). An order released without an answer counts toward `max_attempts`. |
@@ -457,13 +457,13 @@ The driver's whole job is a `switch` on `kind`. That is what the driver skill te
 
 ## 9. Subagents: keeping them clean
 
-EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its brief and the item read tools. What can still reach a subagent is the **host's** context. EO Mini offers two levels per step (`isolation:` in the pipeline):
+EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its brief and the item read tools. What can still reach a subagent is the **host's** context. EO Mini offers two levels per step (`isolation:` in the pipeline). Only `in_session` is planned; the sealed levels are an optional backlog item (§16), since the in-session reviewer already works and a sealed run would only give it a fresher read.
 
 | Level | How | What still reaches the worker | When |
 |---|---|---|---|
 | `in_session` (default) | The driver spawns a subagent from the shipped definition, passing only the prompt EO Mini gave. | Claude Code: the definition sets `omitClaudeMd: true` and a `tools:` list, but managed CLAUDE.md, settings hooks and the skills list still reach it. Codex: the project's AGENTS.md and inherited MCP servers; the agent file sets `features.memories = false` and switches off `features.apps` and `features.plugins`. | Implementer and planner: fast, cheap, visible in the session. |
-| `sealed` (phase 4) | The driver calls `start_sealed`. EO Mini starts one fresh headless run in a fresh checkout of the item's verified commit (not the live worktree) as its own job, and renews the order's lease while it runs. If the run ends without submitting, the order ends as `failed` at once, with the run's last output. | See below. | Reviewer (its value is a fresh read). |
-| `sealed_bare` (phase 4) | As `sealed`, with Claude Code's `--bare`. Needs an API key and is billed on it; `eom validate` warns. | Only what EO Mini gave it. | When the reviewer must see nothing else. |
+| `sealed` (optional, backlog) | The driver calls `start_sealed`. EO Mini starts one fresh headless run in a fresh checkout of the item's verified commit (not the live worktree) as its own job, and renews the order's lease while it runs. If the run ends without submitting, the order ends as `failed` at once, with the run's last output. | See below. | Reviewer (its value is a fresh read). |
+| `sealed_bare` (optional, backlog) | As `sealed`, with Claude Code's `--bare`. Needs an API key and is billed on it; `eom validate` warns. | Only what EO Mini gave it. | When the reviewer must see nothing else. |
 
 **The three workers.**
 
@@ -478,7 +478,7 @@ EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its
 - A session started in a subfolder of the repository can't reach `.eom/worktrees`. `eom mcp` notices, and `next` tells the driver to restart at the repository root.
 - Codex: the workspace-write sandbox lets workers edit the worktree, but keeps `.git` read-only and turns the network off. That's why EO Mini, not the worker, makes commits, and why EO Mini runs the authoritative tests. A worker's own test run may fail for want of the network; the brief says so. Codex agent files can't change the sandbox or MCP servers, so workers run in the driver's.
 
-**Sealed runs, per host.** These flags come from the current docs, and the exact set is to be checked when phase 4 starts:
+**Sealed runs, per host.** These flags come from the current docs, and the exact set is to be checked if sealed runs are picked up from the backlog (§16):
 
 - **Claude Code:** `claude -p` started in a **fresh checkout of the verified commit**, not the live worktree, with `--permission-mode dontAsk`, an explicit `--allowedTools` list (the EO Mini tools, Read, Grep, Glob and a few read-only git commands), `--strict-mcp-config --mcp-config <eom only>`, `--setting-sources user` plus an EO Mini `--settings` file, `--disable-slash-commands`, and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. Project settings are left out because the docs say a headless run executes a project's `.claude/settings.json` hooks even in an untrusted folder, and in the item's branch those files may be agent-written (§4). That uses the person's own sign-in. Without `--bare`, a headless run still loads CLAUDE.md files, user hooks, skills and plugins as an interactive one would, so the reviewer may still see the branch's CLAUDE.md and the person's own hooks and plugins. The conformance test lists what actually loaded. `isolation: sealed_bare` adds `--bare`, which skips all of that, but needs an API key and is billed on it. It's the only level that holds the worker to "only what EO Mini gave it".
 - **Codex:** `codex exec --sandbox read-only --ephemeral --ignore-user-config`, also in a fresh checkout of the verified commit, with the `eom` MCP server passed by `-c mcp_servers.eom…` (`--ignore-user-config` can't be combined with trusting the project, so project config isn't loaded) and `features.memories=false`. What else these flags skip isn't documented; the test lists it.
@@ -643,9 +643,15 @@ Phases 1 to 3 are cut into smaller slices, each one something to try with its ow
 1. **Thin slice, Claude Code only, local.** `minimal.yaml`: worktree → implement → review (`in_session`) → done, on a local branch, with no pushes and no outside text. Tools: `item_create`, `item_cancel`, `next`, `brief`, `item_detail`, `submit` with EO Mini's commit and verify, `ask`, `heartbeat`, `release`, `project_status`, `decide`. CLI: `eom install`, `init`, `migrate`, `validate`, `status`, `log`, `decide`, `release`, `doctor`, `gc`, `wait`, `job run`, `job wait`, `script-run`, `self-update`, `uninstall`, a documented `git` recipe for restoring an archive, and the plugin shim; the binary's contract check. EO Mini's own local commits run without git hooks and without signing in this phase, and `eom init` says so; asking about hooks and signing starts in phase 2, when commits are pushed. The `worktree` and `cleanup` scripts, with cleanup archiving first (§7) and `eom gc` pruning archives after 30 days, `needs-attention` with `$return`, and the verify checkout with `verify.setup` (§7), which in this phase runs in the person's normal environment, since EO Mini's own caches come with the sandbox. Release builds for macOS (arm64 and x86_64) and Linux. Tests run without the OS sandbox in this phase, since only the person's own requests reach the workers; the docs say so. Shipped scripts only. The plugin with `eom-drive`, the implementer and reviewer, and the `eom wait` monitor (it wakes the driver when jobs finish). In the data model from day one, because they're hard to add later: orders, lease generations, item ownership, entries, `$return`, both loop limits, jobs that start themselves forward, the event log, and the outbox table (nothing drains it until phase 2).
 2. **PRs.** `delivery.yaml`: `sync`, `publish`, `mark-ready`, `ready-pr`, `reply-pr`, `reopen-pr`, `watch-pr` with watch state and the collaborator filter, the planner, the outbox drain, the secret scan, the redactor and the secret store, `approve-push` for public remotes, the verify sandbox with EO Mini's own caches, hook and signing checks, re-announced `poll` lines, `eom poll --notify` and the timer. Settled before slice 2.3: the PR-state check at person steps is a small job, not part of `project_status` (slice 2.4); `watch-pr: merged_unpushed` can't happen in `delivery.yaml`, since every way into `watch-pr` passes `publish`, but `watch-pr` still checks for it; a merge is detected by the PR's head commit (`headRefOid`) being the pushed verified commit or containing it, which also covers squash merges; `approve-push` sits between `sync` and `publish` with `approved: publish`, `rework: implement` and `abandon: abandoned`; a Codex tick reporting a pending decision once, not every run, waits for phase 3; and scans skip commits already on the remote PR branch (a collaborator's) or on the base branch.
 3. **Codex.** First the Codex checks from §11's experiment (MCP outside the sandbox, tools without approval, the 10-minute schedule); then agent files, the project config, the `poll` and `item_park` tools and the scheduled-task watcher.
-4. **Sealed runs.**
+4. *Moved to the backlog below.* The number is kept so that phases 5 and 6, and the references to them, stay as they were.
 5. **Custom scripts and pipeline editing skills.**
 6. **A minimal UI** (optional): a small window or local page that reads the same SQLite store and calls the same commands as `eom status` and `eom decide`. No daemon.
+
+### Backlog
+
+Optional work, outside the build order. Nothing in phases 5 and 6 depends on it.
+
+- **Sealed reviewer runs (optional, was phase 4).** `isolation: sealed` and `sealed_bare` (§9), `start_sealed` and the `run_sealed` answer from `next` (§6). The reviewer would run as a fresh headless session in a clean checkout of the verified commit, seeing only its brief and the change. Moved here on December 12: the in-session reviewer already works, so this is an upgrade to pick up only if a fresher read proves worth the extra runs.
 
 ## 17. Testing
 
@@ -663,7 +669,7 @@ Phases 1 to 3 are cut into smaller slices, each one something to try with its ow
 1. **Name.** "EO Mini" and `eom` are placeholders. Open.
 2. **Language.** Rust. Decided December 11. It gives one static binary, the easiest thing to install, and a fast backend for the minimal UI EO Mini will probably get later. The code is written fresh, with EO's TypeScript as the reference (§2); EO's Rust crates are generated JavaScript bridges, not libraries to copy. The MCP server uses `rmcp`, the official Rust SDK. Release builds use a pure-Rust D-Bus client (`zbus`) for the Linux Secret Service, so the Linux binary stays static; macOS binaries can't be fully static and don't need to be.
 3. **Who runs scripts and makes commits.** EO Mini, as jobs (§7, §10). Decided.
-4. **Default isolation.** `in_session` for workers, `sealed` for the reviewer once phase 4 lands (§16). Decided.
+4. **Default isolation.** `in_session` for every worker, the reviewer included. `sealed` for the reviewer is an optional backlog item (§16), not a planned default. Decided; changed December 12.
 5. **How PR review reaches the agent.** A zero-token poller, `eom wait`, woken into the owning Claude Code session by the plugin monitor. A scheduled task per project in the Codex app. An OS timer with notifications for when nobody is there. 10 minutes by default. EO Mini never starts an agent on its own. Decided December 11; the Codex and background parts are to be tested (§11).
 6. **Where pipelines live.** Committed in the project under `eom/`, snapshotted per item. Decided.
 7. **Agents supported at first.** Claude Code first, Codex in phase 3. Decided.

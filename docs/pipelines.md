@@ -18,7 +18,7 @@ steps:
 
 | Kind | Fields | Results it can give |
 |---|---|---|
-| `agent` | `role` (implementer, reviewer, planner), `action`, optional `isolation` (`worktree`; `sealed` comes later), `verify`, `max_attempts` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; with `isolation: sealed`, `failed` |
+| `agent` | `role` (implementer, reviewer, planner), `action`, optional `isolation` (`worktree`; `sealed` is an optional backlog item), `verify`, `max_attempts` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; with `isolation: sealed`, `failed` |
 | `script` | `run` (`eom:<name>@<version>`), `verify`, `max_attempts` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
 | `watch` | `run` (a watch script), `every` (default 10m), `give_up_after` | the script's results, `failed`; with `give_up_after`, `timed_out` |
 | `person` | `question`, `results` | exactly the `results` listed |
@@ -55,7 +55,7 @@ Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`
 | `bad-step-id`, `duplicate-step` | Step ids are lower-case names, each used once. |
 | `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
 | `unknown-role`, `unknown-action` | Agent steps name a shipped role and an action in `eom/actions/` or shipped with eom. |
-| `bad-isolation`, `not-yet-available` | `isolation` is `worktree`; `sealed` isn't available yet. |
+| `bad-isolation`, `not-yet-available` | `isolation` is `worktree`; `sealed` isn't available (it's an optional backlog item). |
 | `bad-run`, `unknown-script`, `script-kind-mismatch`, `unapproved-script` | `run` is `eom:<name>@<version>` naming a shipped script and version, and the script fits the step (a watch script on a watch step). Project scripts come later. |
 | `bad-verify`, `unknown-check` | `verify` lists known checks, each once, and isn't empty. |
 | `bad-limit` | `max_attempts` and `max_cycles` are at least 1. |
