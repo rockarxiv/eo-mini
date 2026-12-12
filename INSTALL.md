@@ -2,9 +2,11 @@
 
 These instructions are for an agent (Claude Code, say) installing EO Mini for a person. Do the steps in order, run each check, and stop to ask the person wherever a step says so. Don't decide those things for them. At the end, report back as step 7 says.
 
-EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it. This version runs on macOS (Apple silicon and Intel) and Linux (x86_64). On anything else, build from source (step 2b).
+EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it. This version runs on macOS (Apple silicon and Intel), Linux (x86_64) and Windows (x86_64). On anything else, build from source (step 2b).
 
 The project's tests and setup commands run inside an OS sandbox: `sandbox-exec` on macOS (built in) and `bwrap` (bubblewrap) on Linux. On Linux, check `bwrap --version`; if it's missing, ask the person to install it (`apt install bubblewrap`, `dnf install bubblewrap` or their distribution's package). Don't install it for them. `eom doctor` checks that the sandbox starts.
+
+Windows has no sandbox yet: the tests and setup commands run with everything the person's account can reach, and `eom doctor` warns about it. Tell the person before you set up a project there. On Windows, EO Mini also needs Git for Windows, whose `sh` runs those commands (`git --version` in step 1 checks it), and Claude Code runs the plugin through Git Bash.
 
 ## 1. Check the prerequisites
 
@@ -28,6 +30,7 @@ Pick the target for this machine from `uname -sm`:
 | `Darwin arm64` | `aarch64-apple-darwin` |
 | `Darwin x86_64` | `x86_64-apple-darwin` |
 | `Linux x86_64` | `x86_64-unknown-linux-musl` |
+| Windows (x86_64) | `x86_64-pc-windows-msvc` (see below) |
 
 Then download the newest release, check its checksum and put the binary in `~/.local/bin`:
 
@@ -44,6 +47,19 @@ install -m 755 "eom-$T/eom" ~/.local/bin/eom
 
 Check: the checksum line ends in `OK`, and `eom install` prints `Recorded …/.local/bin/eom`. If the checksum fails, stop and tell the person; don't install that file.
 
+On Windows, run these in Git Bash. The download is a zip, and `eom.exe` goes in the same `~/.local/bin`:
+
+```sh
+T=x86_64-pc-windows-msvc
+cd "$(mktemp -d)"
+gh release download --repo rockarxiv/eo-mini --pattern "eom-$T.zip*"
+sha256sum -c "eom-$T.zip.sha256"
+/c/Windows/System32/tar.exe -xf "eom-$T.zip"   # Windows' own tar unpacks zips
+mkdir -p ~/.local/bin
+cp "eom-$T/eom.exe" ~/.local/bin/eom.exe
+~/.local/bin/eom install
+```
+
 The builds aren't signed. If macOS refuses to run `eom` because it can't check the developer, run `xattr -d com.apple.quarantine ~/.local/bin/eom` and try again.
 
 ### 2b. From source (any other machine, or if the person prefers)
@@ -56,6 +72,8 @@ cargo build --release --locked
 mkdir -p ~/.local/bin && install -m 755 target/release/eom ~/.local/bin/eom
 ~/.local/bin/eom install
 ```
+
+On Windows the binary is `target/release/eom.exe`; copy it to `~/.local/bin/eom.exe` instead.
 
 ### Check
 
@@ -116,7 +134,7 @@ Check: `eom validate` says there are no problems.
 
 - **Permission rules.** `eom permissions` lists the rules that let EO Mini's tools run and its workers edit the item worktrees and run the tests without asking each time. Show them to the person. Only if they say yes, run `eom permissions --write`, which adds them to `.claude/settings.local.json` (which stays on this computer).
 
-Custom scripts and the background timer come in a later version.
+Custom scripts and the background timer come in a later version. On Windows, `eom timer` isn't available yet; the session's monitor still picks up work while Claude Code is open.
 
 ## 6. Run the doctor
 

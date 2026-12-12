@@ -5,7 +5,6 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -30,7 +29,7 @@ impl Install {
         shared();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let bin = root.join("bin/eom");
+        let bin = root.join("bin").join(update::BINARY_NAME);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::copy(eom_bin(), &bin).unwrap();
         let config = root.join("config");
@@ -52,18 +51,29 @@ impl Install {
             .unwrap()
     }
 
-    /// A release tarball holding `binary` as `eom`, with its checksum file.
+    /// A release tarball holding `binary` as `eom` (a zip holding `eom.exe`
+    /// on Windows), with its checksum file.
     fn tarball(&self, binary: &Path) -> PathBuf {
         let target = update::target().unwrap_or("x86_64-unknown-linux-musl");
         let rel = self.root.join("release");
         let dir = rel.join(format!("eom-{target}"));
         fs::create_dir_all(&dir).unwrap();
-        fs::copy(binary, dir.join("eom")).unwrap();
-        fs::set_permissions(dir.join("eom"), fs::Permissions::from_mode(0o755)).unwrap();
-        let name = format!("eom-{target}.tar.gz");
+        fs::copy(binary, dir.join(update::BINARY_NAME)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.join("eom"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let name = update::asset_name(target);
         let tarball = rel.join(&name);
-        let ok = Command::new("tar")
-            .arg("-czf")
+        // Windows' own tar (bsdtar) writes a zip for a .zip name with -a.
+        let tar = if cfg!(windows) {
+            Path::new(&std::env::var("SystemRoot").unwrap()).join("System32\\tar.exe")
+        } else {
+            PathBuf::from("tar")
+        };
+        let ok = Command::new(tar)
+            .arg(if cfg!(windows) { "-acf" } else { "-czf" })
             .arg(&tarball)
             .arg("-C")
             .arg(&rel)
@@ -206,6 +216,11 @@ fn self_update_refuses_a_bad_checksum_and_a_release_that_drops_a_script_in_use()
     assert!(text(&out).contains("checksum"), "{}", text(&out));
     assert_eq!(update::sha256_file(&install.bin).unwrap(), before);
 
+    // The stand-in release below is a shell script, which Windows doesn't
+    // run as a program.
+    if cfg!(windows) {
+        return;
+    }
     // An item on the hold pipeline still has eom:worktree@1 to run; a
     // release without it is refused.
     let repo = Repo::new(&[]);
@@ -224,7 +239,11 @@ fn self_update_refuses_a_bad_checksum_and_a_release_that_drops_a_script_in_use()
         "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'eom 9.9.9 (contract 1, schema 2)' ;;\n  shipped-scripts) echo cleanup@1; echo verify@1 ;;\nesac\n",
     )
     .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let tarball = install.tarball(&fake);
     let out = install.run(&["self-update", "--from", tarball.to_str().unwrap()]);
     assert!(!out.status.success());

@@ -41,6 +41,8 @@ jobs:
             os: macos-latest
           - target: x86_64-apple-darwin
             os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -61,16 +63,25 @@ jobs:
           set -euo pipefail
           dir="eom-${{ matrix.target }}"
           mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/eom" "$dir/"
-          cp LICENSE README.md INSTALL.md "$dir/"
-          tar -czf "$dir.tar.gz" "$dir"
-          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/eom.exe" "$dir/"
+            cp LICENSE README.md INSTALL.md "$dir/"
+            # Windows' own tar (bsdtar) writes the zip that eom self-update unpacks with it.
+            /c/Windows/System32/tar.exe -a -cf "$dir.zip" "$dir"
+            sha256sum "$dir.zip" > "$dir.zip.sha256"
+          else
+            cp "target/${{ matrix.target }}/release/eom" "$dir/"
+            cp LICENSE README.md INSTALL.md "$dir/"
+            tar -czf "$dir.tar.gz" "$dir"
+            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eom-${{ matrix.target }}
           path: |
             eom-${{ matrix.target }}.tar.gz
-            eom-${{ matrix.target }}.tar.gz.sha256
+            eom-${{ matrix.target }}.zip
+            eom-${{ matrix.target }}.*.sha256
 
   publish:
     needs: build
@@ -93,5 +104,5 @@ jobs:
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "EO Mini $GITHUB_REF_NAME" \
-            --notes "Install or update with INSTALL.md: \`gh release download $GITHUB_REF_NAME --repo $GITHUB_REPOSITORY --pattern 'eom-<target>.tar.gz*'\`, check it with \`shasum -a 256 -c\`, then run \`eom install\`. Already installed: \`eom self-update\`." \
-            *.tar.gz *.sha256 SHA256SUMS
+            --notes "Install or update with INSTALL.md: \`gh release download $GITHUB_REF_NAME --repo $GITHUB_REPOSITORY --pattern 'eom-<target>.*'\` (a .zip on Windows, a .tar.gz elsewhere), check it with \`shasum -a 256 -c\` or \`sha256sum -c\`, then run \`eom install\`. Already installed: \`eom self-update\`." \
+            *.tar.gz *.zip *.sha256 SHA256SUMS

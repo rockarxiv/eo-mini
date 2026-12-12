@@ -11,7 +11,6 @@
 //! `eom mcp`, which has to start quickly.
 
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -473,13 +472,20 @@ impl Store {
         if let Some(dir) = path.parent() {
             paths::ensure_private_dir(dir)?;
         }
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
             .open(path)
             .with_context(|| format!("can't create the store at {}", path.display()))?;
+        // On Unix the mode above did this; on Windows the store gets this account alone.
+        #[cfg(windows)]
+        paths::make_private(path, 0o600)
+            .with_context(|| format!("can't set permissions on {}", path.display()))?;
         let mut store = Store::open(path)?;
         store.migrate()?;
         Ok(store)

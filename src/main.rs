@@ -303,14 +303,18 @@ enum JobCommand {
     },
 }
 
-/// Reads a secret's value from stdin, without echo when it's a terminal.
-fn read_secret(name: &str) -> anyhow::Result<String> {
-    use std::io::{BufRead, IsTerminal};
-    let stdin = std::io::stdin();
-    let tty = stdin.is_terminal();
-    let mut saved: Option<libc::termios> = None;
-    if tty {
-        eprint!("Value for {name} (not shown): ");
+/// The terminal's echo, turned off while a secret is typed.
+struct Echo {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+    #[cfg(windows)]
+    saved: Option<u32>,
+}
+
+impl Echo {
+    #[cfg(unix)]
+    fn off() -> anyhow::Result<Echo> {
+        let mut saved = None;
         // SAFETY: tcgetattr and tcsetattr on stdin with a termios we own.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
@@ -320,14 +324,55 @@ fn read_secret(name: &str) -> anyhow::Result<String> {
                 libc::tcsetattr(0, libc::TCSANOW, &t);
             }
         }
+        Ok(Echo { saved })
     }
+
+    #[cfg(windows)]
+    fn off() -> anyhow::Result<Echo> {
+        match eom::win::echo_off() {
+            Some(mode) => Ok(Echo { saved: Some(mode) }),
+            // Git Bash's mintty isn't a Windows console, and it would show the value.
+            None => {
+                eprintln!();
+                anyhow::bail!(
+                    "this terminal can't hide what you type. Run the command in PowerShell or Command Prompt, or pipe the value in"
+                )
+            }
+        }
+    }
+
+    /// Puts the echo back. Returns whether it had been turned off.
+    fn restore(self) -> bool {
+        let Some(saved) = self.saved else {
+            return false;
+        };
+        #[cfg(unix)]
+        // SAFETY: restores the settings read in `off`.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &saved);
+        }
+        #[cfg(windows)]
+        eom::win::restore_console(saved);
+        true
+    }
+}
+
+/// Reads a secret's value from stdin, without echo when it's a terminal.
+fn read_secret(name: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let echo = if tty {
+        eprint!("Value for {name} (not shown): ");
+        Some(Echo::off()?)
+    } else {
+        None
+    };
     let mut line = String::new();
     let read = stdin.lock().read_line(&mut line);
-    if let Some(t) = saved {
-        // SAFETY: restores the settings read above.
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &t);
-        }
+    if let Some(e) = echo
+        && e.restore()
+    {
         eprintln!();
     }
     read?;
@@ -864,7 +909,7 @@ fn main() -> ExitCode {
             let (res, json) = match command {
                 TimerCommand::Install { no_start, json } => (
                     current_exe()
-                        .map(|b| std::fs::canonicalize(&b).unwrap_or(b))
+                        .map(|b| eom::paths::canonical(&b).unwrap_or(b))
                         .and_then(|bin| {
                             let data_dir = project
                                 .store_path()?

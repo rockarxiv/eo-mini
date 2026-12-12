@@ -268,9 +268,7 @@ fn the_secret_store_keeps_names_and_a_private_file() {
 
     let engine = repo.engine();
     let file = engine.data_dir.join("secrets.json");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert!(only_this_account(&file), "{} isn't private", file.display());
     // The store has the name, never the value.
     let db = std::fs::read(engine.data_dir.join("store.db")).unwrap();
     assert!(

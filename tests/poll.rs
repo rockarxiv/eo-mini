@@ -6,9 +6,11 @@
 //! while no `eom wait` is listening. `eom timer` writes the OS timer that
 //! runs it every 10 minutes, and `eom doctor` checks it.
 
+// Some tests here are Unix-only (see each), and leave these unused on Windows.
+#![cfg_attr(windows, allow(unused_imports))]
+
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ use eom::listen::REANNOUNCE_FIRST_MS;
 use eom::proc;
 
 /// A notifier that writes each notification to a file, one line each.
+#[cfg_attr(windows, allow(dead_code))]
 fn notifier(dir: &Path) -> (PathBuf, PathBuf) {
     let log = dir.join("notified.txt");
     let script = dir.join("notify.sh");
@@ -34,10 +37,15 @@ fn notifier(dir: &Path) -> (PathBuf, PathBuf) {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     (script, log)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn poll(dir: &Path, notify_cmd: &Path) -> Output {
     Command::new(eom_bin())
         .args(["poll", "--once", "--notify", "--json"])
@@ -47,6 +55,7 @@ fn poll(dir: &Path, notify_cmd: &Path) -> Output {
         .unwrap()
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn notified(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -55,6 +64,8 @@ fn notified(log: &Path) -> Vec<String> {
         .collect()
 }
 
+// The notifier here is a shell script, which Windows doesn't run by name.
+#[cfg(unix)]
 #[test]
 fn a_review_comment_with_every_session_closed_becomes_a_notification() {
     let (repo, gh) = project();
@@ -204,6 +215,8 @@ fn a_notifier_that_fails_is_a_problem_and_the_line_is_still_printed() {
     assert!(t.contains("couldn't notify"), "{t}");
 }
 
+// Windows has no OS timer yet.
+#[cfg(unix)]
 #[test]
 fn the_timer_is_written_reported_by_doctor_and_removed() {
     let repo = Repo::new(&[]);

@@ -2,7 +2,12 @@
 //!
 //! A process id can be reused, so EO Mini records a process's start time with
 //! its id and only counts it alive while both match (plan §7). On Linux this
-//! reads `/proc`; elsewhere it asks `ps`.
+//! reads `/proc`, on Windows it asks the system (`crate::win`); elsewhere it
+//! asks `ps`.
+//!
+//! A job runs in a group that stops together: on Unix its own process group,
+//! stopped with a signal; on Windows a job object that the runner puts itself
+//! in (`enter_job_group`), so its children and theirs join it too.
 
 use std::process::Command;
 
@@ -29,7 +34,11 @@ pub fn info(pid: u32) -> Option<Info> {
     {
         linux_info(pid)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::win::process_info(pid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         ps_info(pid)
     }
@@ -56,6 +65,7 @@ fn linux_info(pid: u32) -> Option<Info> {
     })
 }
 
+#[cfg(unix)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn ps_info(pid: u32) -> Option<Info> {
     let out = Command::new("ps")
@@ -88,6 +98,7 @@ fn ps_info(pid: u32) -> Option<Info> {
 }
 
 /// A hash that stays the same across runs and machines (FNV-1a), kept positive.
+#[cfg_attr(windows, allow(dead_code))]
 fn stable_hash(s: &str) -> i64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -117,19 +128,107 @@ pub fn me() -> u32 {
 }
 
 /// Sends `signal` to a whole process group. Returns whether it was delivered.
+///
+/// On Windows there are no signals: the job object of the runner `pgid`
+/// names is ended, which stops every process in it at once, and a runner
+/// that never made one is ended on its own.
 pub fn kill_group(pgid: u32, signal: i32) -> bool {
     if pgid <= 1 {
         return false;
     }
-    // SAFETY: kill(2) with a negative pid signals a process group; it takes plain integers.
-    unsafe { libc::kill(-(pgid as i32), signal) == 0 }
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) with a negative pid signals a process group; it takes plain integers.
+        unsafe { libc::kill(-(pgid as i32), signal) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        let _ = signal;
+        crate::win::end_job_group(pgid)
+    }
 }
 
+#[cfg(unix)]
 pub const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
 pub const SIGKILL: i32 = libc::SIGKILL;
+// Windows has no signals; `kill_group` ignores these there.
+#[cfg(windows)]
+pub const SIGTERM: i32 = 15;
+#[cfg(windows)]
+pub const SIGKILL: i32 = 9;
+
+/// Puts this process at the head of its own group, which every process it
+/// starts joins. On Unix the engine already starts the runner in its own
+/// process group, so this does nothing there. On Windows it makes a named job
+/// object, kept open until this process ends: ending this process ends the
+/// group, and `kill_group` from any process ends it early.
+pub fn enter_job_group() {
+    #[cfg(windows)]
+    crate::win::enter_job_group();
+}
+
+/// Sets how `cmd` starts a job's runner so it leads a group of its own: its
+/// own process group on Unix, so a signal reaches its whole tree; on Windows
+/// a new console process group without a window, out of the caller's job
+/// where the caller's job allows that, so it outlives the session like it
+/// does on Unix.
+pub fn detach_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::win::DETACHED_GROUP_FLAGS);
+    }
+}
+
+/// Starts `cmd` with `detach_group`'s settings. On Windows a caller in a job
+/// that doesn't allow breaking away refuses the breakaway flag, so the start
+/// is tried again without it.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    detach_group(cmd);
+    match cmd.spawn() {
+        Ok(c) => Ok(c),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(5) => {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::win::DETACHED_GROUP_FLAGS & !crate::win::BREAKAWAY_FROM_JOB);
+            cmd.spawn()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Every running process whose program is `eom`, other than this one, by id.
+pub fn other_eom_processes() -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        crate::win::processes_named("eom")
+            .into_iter()
+            .filter(|p| *p != me())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 /// The names of the agent hosts EO Mini knows, as their processes call themselves.
 pub const HOST_NAMES: &[&str] = &["claude", "codex"];
+
+/// Shells that sit between a host and eom on Windows (see `host_session`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "dash" | "cmd" | "powershell" | "pwsh"
+    )
+}
 
 /// The host session process an `eom mcp` runs under: the nearest ancestor that
 /// is a known agent host (plan §7). The plugin's shim `exec`s the binary and a
@@ -145,7 +244,23 @@ pub fn host_session() -> Option<Info> {
         return info(pid);
     }
     let me = info(me())?;
-    let parent = info(me.ppid);
+    let mut parent = info(me.ppid);
+    // On Windows the plugin's shim runs in Git Bash, which starts eom as a
+    // child instead of replacing itself, so each launch has a shell of its own
+    // between eom and the session. The first ancestor past those shells stands
+    // in for the session when no known host is found.
+    if cfg!(windows) {
+        let mut p = parent.clone();
+        for _ in 0..8 {
+            match p {
+                Some(i) if is_shell(&i.name) && i.ppid > 0 && i.ppid != i.pid => p = info(i.ppid),
+                _ => break,
+            }
+        }
+        if p.is_some() {
+            parent = p;
+        }
+    }
     let mut pid = me.ppid;
     for _ in 0..32 {
         let Some(i) = info(pid) else { break };
@@ -179,12 +294,17 @@ mod tests {
 
     #[test]
     fn a_finished_process_is_gone() {
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/c", "exit"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
         let pid = child.id();
         child.wait().unwrap();
         assert!(!alive(pid, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn ps_agrees_on_the_parent() {
         let i = ps_info(me()).expect("ps sees this process");

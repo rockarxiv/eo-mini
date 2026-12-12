@@ -297,7 +297,7 @@ pub fn runnable(name: &str, version: u32) -> bool {
 /// worktree's own `.git` file, which a worker could rewrite.
 pub fn find_admin_dir(common_dir: &Path, path: &Path) -> Option<PathBuf> {
     let want = path.join(".git");
-    let want_real = std::fs::canonicalize(path).ok().map(|p| p.join(".git"));
+    let want_real = crate::paths::canonical(path).ok().map(|p| p.join(".git"));
     let rd = std::fs::read_dir(common_dir.join("worktrees")).ok()?;
     for e in rd.filter_map(|e| e.ok()) {
         let admin = e.path();
@@ -305,7 +305,7 @@ pub fn find_admin_dir(common_dir: &Path, path: &Path) -> Option<PathBuf> {
             continue;
         };
         let gitdir = PathBuf::from(gitdir.trim());
-        let real = std::fs::canonicalize(&gitdir).ok();
+        let real = crate::paths::canonical(&gitdir).ok();
         if gitdir == want || (real.is_some() && real == want_real) {
             return Some(admin);
         }
@@ -325,8 +325,8 @@ pub fn check_pointer(path: &Path, admin: &Path) -> Result<()> {
         );
     };
     let target = PathBuf::from(target.trim());
-    let same =
-        target == admin || std::fs::canonicalize(&target).ok() == std::fs::canonicalize(admin).ok();
+    let same = target == admin
+        || crate::paths::canonical(&target).ok() == crate::paths::canonical(admin).ok();
     if !same {
         bail!(
             "{} points at {} instead of {}; EO Mini won't use a worktree whose .git file was changed. Restore it, then retry",

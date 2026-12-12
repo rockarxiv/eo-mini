@@ -10,6 +10,9 @@
 //! folder, the toolchains on `PATH`, and what `verify.read` lists. The
 //! environment is cut down to an allowlist, and the network is off unless the
 //! step asks for it (setup when it runs, tests when `verify.network` is set).
+//!
+//! Windows has no sandbox yet: there the commands run as they are, with
+//! everything the person's account can reach, and `eom doctor` warns about it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -263,6 +266,12 @@ pub fn spec(
     }
 }
 
+/// What `eom doctor` says on Windows, where setup and tests run unsandboxed.
+pub const NONE_ON_WINDOWS: &str = "Windows has no verify sandbox yet, so the setup and tests run without one: on code an agent wrote, they can read and change anything your account can, and reach the network";
+
+/// What to do about it.
+pub const NONE_ON_WINDOWS_FIX: &str = "Look over what an item's tests run before you trust a verify, or run EO Mini and Claude Code inside WSL, where the Linux sandbox (bwrap) works.";
+
 /// The program that makes the sandbox on this machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tool {
@@ -301,7 +310,7 @@ pub fn tool() -> Result<Tool> {
 /// The real path, so the sandbox's rules match what the kernel sees (on macOS,
 /// `/tmp` and `/var` are links into `/private`).
 fn real(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    crate::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -500,7 +509,7 @@ mod tests {
         let get = |k: &str| s.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(
             get("CARGO_HOME").unwrap(),
-            data.join("caches/cargo").to_string_lossy()
+            data.join("caches").join("cargo").to_string_lossy()
         );
         assert!(
             get("MAVEN_OPTS")

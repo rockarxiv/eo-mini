@@ -225,8 +225,18 @@ fn eom_wait_prints_a_line_for_its_session_and_stops_cleanly() {
     let doctor = text(&eom(&repo.dir, &["doctor"]));
     assert!(doctor.contains("1 eom wait monitor(s) running"), "{doctor}");
 
+    // Windows has no SIGTERM to send another process; Ctrl-C reaches `eom
+    // wait` only from its own console, so the clean ending isn't tested there.
+    if cfg!(windows) {
+        let _ = wait.kill();
+        let _ = wait.wait();
+        return;
+    }
     // SIGTERM ends it, and it says so in the store.
-    unsafe { libc::kill(wait.id() as i32, libc::SIGTERM) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(wait.id() as i32, libc::SIGTERM)
+    };
     let status = wait.wait().unwrap();
     assert!(status.success(), "{status:?}");
     let (v, _) = c.call("project_status", json!({}));

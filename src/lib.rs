@@ -31,6 +31,7 @@ pub mod sandbox;
 pub mod scan;
 pub mod scripts;
 pub mod secrets;
+pub mod shell;
 pub mod shipped;
 pub mod snapshot;
 pub mod store;
@@ -40,6 +41,8 @@ pub mod update;
 pub mod validate;
 pub mod wait;
 pub mod watcher;
+#[cfg(windows)]
+pub mod win;
 
 /// The binary's version, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

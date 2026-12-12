@@ -182,7 +182,7 @@ impl Server {
         let wrong_folder = match &found {
             Found::Project(p) => {
                 let top = &p.repo.toplevel;
-                let real = |d: &std::path::Path| std::fs::canonicalize(d).ok();
+                let real = |d: &std::path::Path| crate::paths::canonical(d).ok();
                 (real(&cwd) != real(top)).then(|| top.clone())
             }
             _ => None,

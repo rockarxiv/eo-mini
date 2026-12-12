@@ -131,11 +131,12 @@ fn doctor_checks_the_codex_setup() {
     );
     assert!(t.contains("Codex doesn't trust"), "{t}");
 
-    let top = fs::canonicalize(&repo.dir).unwrap();
+    let top = eom::paths::canonical(&repo.dir).unwrap();
     fs::write(
         home.path().join("config.toml"),
+        // A literal (single-quoted) key, so a Windows path's backslashes stay.
         format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            "[projects.'{}']\ntrust_level = \"trusted\"\n",
             top.display()
         ),
     )
