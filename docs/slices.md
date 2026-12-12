@@ -1,6 +1,6 @@
 # EO Mini: implementation slices
 
-The build order in [plan.md §16](plan.md#16-build-order) has six phases. Phase 1 alone is still too big to build and check in one go, so this page cuts phases 1 to 3 into **slices**. Phases 4 to 6 are small enough to stay one slice each.
+The build order in [plan.md §16](plan.md#16-build-order) has phases 1 to 6, with phase 4 (sealed runs) moved to an optional backlog. Phase 1 alone is still too big to build and check in one go, so this page cuts phases 1 to 3 into **slices**. Phases 5 and 6 are small enough to stay one slice each.
 
 Each slice:
 
@@ -52,7 +52,7 @@ Phase 1 ends when `minimal.yaml` (worktree → implement → review → done) ru
 
 ### Slice 3. Orders and the driver loop
 
-**Built.** The temporary `try` pipeline is now worktree → review → done, with `needs-attention`; it goes in slice 4. Sealed runs come in a later slice, so `next` has no sealed-run answer yet. Claude Code spawns a general-purpose subagent until the plugin ships EO Mini's own agents in slice 5. The fake driver is `tests/driver.rs`.
+**Built.** The temporary `try` pipeline is now worktree → review → done, with `needs-attention`; it goes in slice 4. Sealed runs are an optional backlog item, so `next` has no sealed-run answer. Claude Code spawns a general-purpose subagent until the plugin ships EO Mini's own agents in slice 5. The fake driver is `tests/driver.rs`.
 
 **Try it.** In the same plain MCP setup, ask Claude to "call `next` and do what it says" on an item whose pipeline is worktree → review → done. Claude spawns a reviewer subagent with the prompt EO Mini gave, the reviewer reads the branch and submits, and the item reaches `done`. Answer a `needs-attention` question with `eom decide` from a terminal.
 
@@ -175,6 +175,10 @@ Settle the open points listed in §16 before slice 2.3. Six slices:
 
    **Built.** `poll` runs the due checks and jobs and says whether the tick has work: a worker to spawn or a question not yet reported, on an item whose chat is gone or that was parked for it. `next(driver: "watcher")` drives those items as the watcher, a driver of its own per `eom mcp` process, so its leases end with the tick's chat. It holds the project's `watcher` claim (20 minutes, renewed by each call), so a second tick answers `watcher_busy` and stops. It adopts nothing; an open chat doesn't adopt an item while a tick's lease on it is live, and gets `watcher_working` with "Stop here" for its own items the tick is working on. It never relays a question: the first tick that sees one gets it as `needs_person` with the `eom decide` command to put at the end of its reply, and later ticks don't repeat it (schema 8: `items.watcher_parked_at`, `decisions.watcher_reported_at`). `item_park` takes the person's words; the chat then gets `parked` for that item until it calls `next` with the item, which takes it back once no tick holds it. That differs from the plan's "the owner's next `next` call takes it back", which would undo a park at the chat's next call. The Codex `eom-setup` skill explains the tick and its cost, and creates the 10-minute standalone task with the plan's prompt on the person's yes, or gives them the settings. `eom doctor` shows when the last tick ran and how often, and warns when a Codex repository has none or the last is over 30 minutes old. The proofs are in `tests/watcher.rs`. Not yet tried in the Codex app; whether a standalone task can run every 10 minutes, and whether the app gives each tick its own `eom mcp`, are still the experiment's.
 
-## Phases 4 to 6
+## Phases 5 and 6
 
-One slice each, as in §16: sealed reviewer runs, custom scripts and the pipeline-editing skills, and the optional minimal UI.
+One slice each, as in §16: custom scripts and the pipeline-editing skills, and the optional minimal UI.
+
+## Backlog
+
+**Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.
