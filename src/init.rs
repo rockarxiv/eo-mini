@@ -587,7 +587,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
                 dry_run = Some(r);
             }
             None => notes.push(format!(
-                "Didn't try the setup and tests under the verify sandbox: {} has no commit yet. Run `eom doctor` once it has one.",
+                "Didn't try the setup and tests {DRY_RUN_WHERE}: {} has no commit yet. Run `eom doctor` once it has one.",
                 config.base_branch
             )),
         }
@@ -670,9 +670,16 @@ fn delivery_pipeline(repo: &Repo) -> (String, Vec<String>) {
     }
 }
 
+/// Where the dry run ran: Windows has no verify sandbox yet.
+const DRY_RUN_WHERE: &str = if cfg!(windows) {
+    "without a sandbox (Windows has none yet)"
+} else {
+    "under the verify sandbox"
+};
+
 fn dry_run_note(r: &crate::shipped::verify::DryRun) -> String {
     if let Some(e) = &r.error {
-        return format!("The setup and tests couldn't run under the verify sandbox: {e}");
+        return format!("The setup and tests couldn't run {DRY_RUN_WHERE}: {e}");
     }
     let mut parts = Vec::new();
     let mut ok = true;
@@ -685,17 +692,25 @@ fn dry_run_note(r: &crate::shipped::verify::DryRun) -> String {
         parts.push(format!("tests: {note}"));
     }
     if parts.is_empty() {
-        return "The verify sandbox starts; there's no setup or test command to try in it."
-            .to_string();
+        return if cfg!(windows) {
+            "There's no setup or test command to try.".to_string()
+        } else {
+            "The verify sandbox starts; there's no setup or test command to try in it.".to_string()
+        };
     }
     if ok {
         format!(
-            "The setup and tests pass under the verify sandbox ({}).",
+            "The setup and tests pass {DRY_RUN_WHERE} ({}).",
             parts.join("; ")
         )
     } else {
         format!(
-            "Under the verify sandbox, on the base branch: {}. Fix this before starting items (eom/project.yaml's verify settings), or every verify will fail the same way.",
+            "{} on the base branch: {}. Fix this before starting items (eom/project.yaml's verify settings), or every verify will fail the same way.",
+            if cfg!(windows) {
+                "Without a sandbox,"
+            } else {
+                "Under the verify sandbox,"
+            },
             parts.join("; ")
         )
     }
