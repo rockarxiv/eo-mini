@@ -1,0 +1,19 @@
+# Dependabot opens weekly PRs that update the pinned GitHub Actions and the Cargo dependencies.
+# Security updates for known advisories come on their own, as soon as one is published.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
