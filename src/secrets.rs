@@ -13,7 +13,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -258,7 +257,7 @@ fn write_file(path: &Path, all: &BTreeMap<String, String>) -> Result<()> {
     }
     let tmp = path.with_extension("tmp-eom");
     fs::write(&tmp, serde_json::to_string_pretty(all)?)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    crate::paths::make_private(&tmp, 0o600)?;
     fs::rename(&tmp, path).with_context(|| format!("can't write {}", path.display()))?;
     Ok(())
 }

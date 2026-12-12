@@ -132,6 +132,8 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     if state != "running" {
         bail!("job {id} is {state}, not running; nothing to do");
     }
+    // Everything this job starts stops with it (on Windows, a job object).
+    proc::enter_job_group();
     let me = proc::me();
     let start = proc::start_time(me);
     paths::ensure_private_dir(&dir(&data_dir))?;

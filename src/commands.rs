@@ -49,7 +49,11 @@ pub struct InstallReport {
 /// Records this binary's absolute path for the plugin's shim, then migrates every store.
 pub fn install() -> Result<InstallReport> {
     let exe = std::env::current_exe().context("can't tell where this eom binary is")?;
-    let binary = fs::canonicalize(&exe).unwrap_or(exe);
+    let binary = crate::paths::canonical(&exe).unwrap_or(exe);
+    #[cfg(windows)]
+    if let Some(dir) = binary.parent() {
+        crate::update::remove_old_binaries(dir);
+    }
     let dir = paths::config_dir()?;
     fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
     let file = dir.join(paths::BINARY_PATH_FILE);

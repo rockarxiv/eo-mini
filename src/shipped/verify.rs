@@ -822,7 +822,9 @@ impl Runner<'_> {
         key: &str,
         sb: &'a SandboxInput,
     ) -> Result<Runner<'a>> {
-        let sandbox = if sb.enabled {
+        // Windows has no verify sandbox yet: the commands run as they are
+        // there, and `eom doctor` says so (`sandbox::NONE_ON_WINDOWS`).
+        let sandbox = if sb.enabled && !cfg!(windows) {
             Some((sandbox::tool()?, sb))
         } else {
             None
@@ -860,8 +862,8 @@ impl Runner<'_> {
                 sandbox::command(tool, &spec, cmd)?
             }
             None => {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(cmd).current_dir(&self.checkout);
+                let mut c = crate::shell::command(cmd)?;
+                c.current_dir(&self.checkout);
                 for (k, v) in &extra {
                     c.env(k, v);
                 }

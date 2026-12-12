@@ -22,10 +22,12 @@ use crate::project::{Found, Project};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 fn catch_signals() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
@@ -34,6 +36,12 @@ fn catch_signals() {
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGHUP, handler);
     }
+}
+
+/// Ctrl-C, Ctrl-Break and the console closing stop the loop, as the signals do on Unix.
+#[cfg(windows)]
+fn catch_signals() {
+    crate::win::catch_ctrl_c(|| STOP.store(true, Ordering::SeqCst));
 }
 
 struct Log(Option<PathBuf>);
