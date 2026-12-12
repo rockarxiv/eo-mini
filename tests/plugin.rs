@@ -59,9 +59,18 @@ fn shim(shim: &Path, dir: &Path, config: Option<&Path>, args: &[&str]) -> std::p
     let home = tempfile::tempdir().unwrap();
     let mut cmd = script(shim);
     cmd.args(args).current_dir(dir).env("HOME", home.path());
-    // Git for Windows' sh puts its own tools on the path it's given.
+    // Git for Windows' sh puts its own tools on the path it's given; there
+    // only the build's own folders (which `cargo test` adds, with `eom.exe`)
+    // come off, so the shim can't find this build on its path.
     if cfg!(unix) {
         cmd.env("PATH", "/usr/bin:/bin");
+    } else {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let kept: Vec<_> = std::env::split_paths(&path)
+            .filter(|d| !d.starts_with(&target))
+            .collect();
+        cmd.env("PATH", std::env::join_paths(kept).unwrap());
     }
     cmd.env_remove("XDG_CONFIG_HOME")
         .env_remove("EOM_PLUGIN_ROOT");

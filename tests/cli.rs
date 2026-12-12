@@ -96,7 +96,7 @@ fn install_records_the_binary() {
     let out = env.eom(env.tmp.path(), &["install"]);
     assert_eq!(code(&out), 0, "{}", text(&out));
     let recorded = std::fs::read_to_string(env.tmp.path().join("config/binary-path")).unwrap();
-    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_eom")).unwrap();
+    let exe = eom::paths::canonical(env!("CARGO_BIN_EXE_eom")).unwrap();
     assert_eq!(PathBuf::from(recorded.trim()), exe);
 }
 

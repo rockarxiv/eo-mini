@@ -380,9 +380,11 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
         }
     };
     if !status.installed {
-        checks.push(ok(
-            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (`eom timer install` adds one)",
-        ));
+        checks.push(ok(if cfg!(windows) {
+            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (Windows has no `eom timer` yet; Task Scheduler can run `eom poll --once --notify`)"
+        } else {
+            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (`eom timer install` adds one)"
+        }));
         return;
     }
     let text = fs::read_to_string(&status.files[0]).unwrap_or_default();
