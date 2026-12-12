@@ -44,7 +44,7 @@ pub fn shared() -> &'static Path {
             }
             // A fake `gh` first on the path: it answers only in repositories
             // a test set up as fake GitHub ones (see `github.rs`).
-            let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_gh");
+            let fake = fake_gh_dir(&dir);
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut dirs = vec![fake];
             dirs.extend(std::env::split_paths(&path));
@@ -52,6 +52,64 @@ pub fn shared() -> &'static Path {
         }
         dir
     })
+}
+
+/// The folder with the fake `gh`. On Unix that's `tests/fake_gh`, whose `gh`
+/// is a Python script. Windows runs only `.exe` files by a bare name, so
+/// there it's a folder holding the `fake_gh` example (built by `cargo test`)
+/// as `gh.exe`, which runs that script with Python.
+fn fake_gh_dir(shared: &Path) -> PathBuf {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_gh");
+    if !cfg!(windows) {
+        return scripts;
+    }
+    let exe = eom_bin()
+        .parent()
+        .expect("target folder")
+        .join("examples")
+        .join("fake_gh.exe");
+    assert!(
+        exe.is_file(),
+        "{} is missing; run the tests with `cargo test`, which builds it",
+        exe.display()
+    );
+    let dir = shared.join("fake-gh-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&exe, dir.join("gh.exe")).unwrap();
+    dir
+}
+
+/// Whether only this account can reach `path`: mode `0600` or `0700` on
+/// Unix, and on Windows an access list with one entry, for this account.
+pub fn only_this_account(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        mode == if path.is_dir() { 0o700 } else { 0o600 }
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("icacls").arg(path).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let user = std::env::var("USERNAME").unwrap().to_ascii_lowercase();
+        let entries: Vec<&str> = text.lines().filter(|l| l.contains(":(")).collect();
+        entries.len() == 1
+            && entries[0]
+                .to_ascii_lowercase()
+                .contains(&format!("\\{user}:"))
+    }
+}
+
+/// A command that always succeeds, for a process that ends at once.
+pub fn quick_process() -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "exit"]);
+        c
+    } else {
+        Command::new("true")
+    }
 }
 
 pub fn eom_bin() -> PathBuf {
@@ -228,7 +286,11 @@ impl Repo {
 
 /// Whether the verify sandbox starts on this machine. Projects in tests use
 /// it when it does; with `EOM_REQUIRE_SANDBOX` set (as in CI), it must.
+/// Windows has no verify sandbox yet, so there it's never available.
 pub fn sandbox_available() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         let tmp = tempfile::tempdir().unwrap();

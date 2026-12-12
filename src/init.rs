@@ -559,6 +559,9 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             notes.push("This repository signs commits (commit.gpgsign), but EO Mini's commits are unsigned. Set `commits.sign: true` in eom/project.yaml if signing works without a prompt.".to_string());
         }
     }
+    if cfg!(windows) && config.verify.sandbox {
+        notes.push(format!("{}.", crate::sandbox::NONE_ON_WINDOWS));
+    }
     if !config.verify.sandbox {
         notes.push("The verify sandbox is off (`verify.sandbox: false`), so the setup and the tests run in your normal environment, on code an agent wrote. Turn it back on once this machine has bwrap or sandbox-exec.".to_string());
     }

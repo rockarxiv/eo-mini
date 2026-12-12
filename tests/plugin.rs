@@ -41,16 +41,29 @@ fn config_with_binary() -> tempfile::TempDir {
     dir
 }
 
+/// A command that runs the shell script `script`: itself on Unix, and on
+/// Windows through Git for Windows' `sh`, as Claude Code's Git Bash would.
+fn script(script: &Path) -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new(eom::shell::sh().unwrap());
+        c.arg(script);
+        c
+    } else {
+        Command::new(script)
+    }
+}
+
 /// Runs the shim at `shim` with `args`, in `dir`, with a bare environment.
 fn shim(shim: &Path, dir: &Path, config: Option<&Path>, args: &[&str]) -> std::process::Output {
     shared();
     let home = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(shim);
-    cmd.args(args)
-        .current_dir(dir)
-        .env("HOME", home.path())
-        .env("PATH", "/usr/bin:/bin")
-        .env_remove("XDG_CONFIG_HOME")
+    let mut cmd = script(shim);
+    cmd.args(args).current_dir(dir).env("HOME", home.path());
+    // Git for Windows' sh puts its own tools on the path it's given.
+    if cfg!(unix) {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    cmd.env_remove("XDG_CONFIG_HOME")
         .env_remove("EOM_PLUGIN_ROOT");
     match config {
         Some(c) => cmd.env("EOM_CONFIG_DIR", c),
@@ -223,8 +236,11 @@ fn the_shim_runs_the_recorded_binary_with_its_contracts() {
     assert_ne!(src, changed, "the shim has a contracts=1 line");
     let path = other.path().join("bin/eom");
     fs::write(&path, changed).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let out = shim(&path, dir.path(), Some(config.path()), &["doctor"]);
     assert!(!out.status.success());
     assert!(
@@ -239,7 +255,7 @@ fn through_the_plugin_next_names_the_plugins_agents() {
     let repo = Repo::new(&[]);
     let config = config_with_binary();
     let start = |client: &str| {
-        let mut cmd = Command::new(plugin_dir().join("bin/eom"));
+        let mut cmd = script(&plugin_dir().join("bin/eom"));
         cmd.arg("mcp").env("EOM_CONFIG_DIR", config.path());
         Client::spawn(cmd, &repo.dir, client)
     };

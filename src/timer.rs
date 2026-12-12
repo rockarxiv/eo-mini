@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::project::Project;
@@ -223,6 +223,11 @@ fn uid() -> String {
 /// Writes the timer for `project`, running `bin`, and starts it unless
 /// `start` is false.
 pub fn install(project: &Project, bin: &Path, data_dir: &Path, start: bool) -> Result<TimerReport> {
+    if cfg!(windows) {
+        bail!(
+            "EO Mini has no OS timer on Windows yet. The session's monitor (`eom wait`) still picks up work while Claude Code is open; to poll without it, run `eom poll --once --notify` from Task Scheduler every 10 minutes"
+        );
+    }
     let id = &project.config.project_id;
     let n = name(id);
     let top = &project.repo.toplevel;

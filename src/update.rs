@@ -1,12 +1,12 @@
 //! `eom self-update` and `eom uninstall` (plan §14).
 //!
-//! A release is a tarball per target, `eom-<target>.tar.gz`, with a
-//! `.sha256` file beside it, attached to a GitHub release. `gh release
-//! download` fetches them, which works while the repository is private.
+//! A release is a tarball per target, `eom-<target>.tar.gz` (a zip,
+//! `eom-<target>.zip`, for Windows), with a `.sha256` file beside it, attached
+//! to a GitHub release. `gh release download` fetches them, which works while
+//! the repository is private.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,10 +37,24 @@ pub fn target() -> Option<&'static str> {
         Some("x86_64-apple-darwin")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("x86_64-unknown-linux-musl")
+    } else if cfg!(all(windows, target_arch = "x86_64")) {
+        Some("x86_64-pc-windows-msvc")
     } else {
         None
     }
 }
+
+/// The release file for a target: a zip for Windows, a tarball elsewhere.
+pub fn asset_name(target: &str) -> String {
+    if target.contains("windows") {
+        format!("eom-{target}.zip")
+    } else {
+        format!("eom-{target}.tar.gz")
+    }
+}
+
+/// The binary's file name in a release: `eom`, or `eom.exe` on Windows.
+pub const BINARY_NAME: &str = if cfg!(windows) { "eom.exe" } else { "eom" };
 
 /// The installed binary: the one `eom install` recorded, else this one.
 pub fn installed_binary() -> Result<PathBuf> {
@@ -50,7 +64,7 @@ pub fn installed_binary() -> Result<PathBuf> {
         return Ok(p);
     }
     let exe = std::env::current_exe().context("can't tell where this eom binary is")?;
-    Ok(fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(crate::paths::canonical(&exe).unwrap_or(exe))
 }
 
 /// The SHA-256 of a file, as lowercase hex.
@@ -225,6 +239,13 @@ fn script_refs(text: &str) -> BTreeSet<String> {
 /// `eom mcp` and `eom wait` processes other than this one: they keep running
 /// the old binary until their session restarts.
 fn running_eom_processes() -> Vec<String> {
+    // Windows doesn't show another process's arguments, so every other eom counts.
+    if cfg!(windows) {
+        return proc::other_eom_processes()
+            .into_iter()
+            .map(|pid| format!("eom ({pid})"))
+            .collect();
+    }
     let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,args="]).output() else {
         return Vec::new();
     };
@@ -324,7 +345,7 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
             report.message = format!("eom {current} is already the newest release.");
             return Ok(report);
         }
-        let name = format!("eom-{target}.tar.gz");
+        let name = asset_name(target);
         gh(&[
             "release",
             "download",
@@ -344,7 +365,7 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
 
     let unpacked = work.join("unpacked");
     fs::create_dir_all(&unpacked)?;
-    let status = Command::new("tar")
+    let status = Command::new(tar())
         .arg("-xzf")
         .arg(&tarball)
         .arg("-C")
@@ -356,7 +377,7 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
     }
     let new = find_binary(&unpacked)
         .ok_or_else(|| anyhow!("{} has no eom binary in it", tarball.display()))?;
-    fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+    paths::make_private(&new, 0o755)?;
     let to = version_of(&new)?;
 
     // A release that drops a script version an item in flight uses would
@@ -393,11 +414,28 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         .ok_or_else(|| anyhow!("{} has no folder", binary.display()))?;
     let staged = dir.join(format!(".eom-new-{}", proc::me()));
     fs::copy(&new, &staged).with_context(|| format!("can't write {}", staged.display()))?;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+    paths::make_private(&staged, 0o755)?;
+    // Windows won't replace a program that is running, but it lets one be
+    // renamed: the old binary moves aside first, and is deleted by a later
+    // update or install once nothing runs it.
+    #[cfg(windows)]
+    let aside = {
+        remove_old_binaries(dir);
+        let aside = dir.join(format!(".eom-old-{}", proc::me()));
+        if binary.exists() {
+            fs::rename(&binary, &aside)
+                .with_context(|| format!("can't move {} aside to replace it", binary.display()))?;
+        }
+        aside
+    };
     if let Err(e) = fs::rename(&staged, &binary) {
         let _ = fs::remove_file(&staged);
+        #[cfg(windows)]
+        let _ = fs::rename(&aside, &binary);
         return Err(e).with_context(|| format!("can't replace {}", binary.display()));
     }
+    #[cfg(windows)]
+    let _ = fs::remove_file(&aside);
 
     // The new binary records itself and migrates every store.
     let out = Command::new(&binary)
@@ -421,6 +459,32 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
     Ok(report)
 }
 
+/// The `tar` that unpacks a release. On Windows that's the one Windows ships
+/// (bsdtar, which also reads zips), not Git Bash's GNU tar, which reads
+/// `C:\...` as a remote host.
+fn tar() -> PathBuf {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let p = PathBuf::from(root).join("System32").join("tar.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("tar")
+}
+
+/// Deletes binaries earlier Windows updates moved aside, where nothing runs them now.
+pub fn remove_old_binaries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with(".eom-old-") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 fn tempfile_dir() -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!(
         "eom-update-{}-{}",
@@ -438,7 +502,7 @@ fn find_binary(dir: &Path) -> Option<PathBuf> {
             if let Some(b) = find_binary(&p) {
                 return Some(b);
             }
-        } else if p.file_name().is_some_and(|n| n == "eom") {
+        } else if p.file_name().is_some_and(|n| n == BINARY_NAME) {
             return Some(p);
         }
     }
@@ -519,8 +583,26 @@ pub fn uninstall(yes: bool, keep_binary: bool) -> Result<UninstallReport> {
     if let Some(b) = &binary
         && !keep_binary
     {
-        fs::remove_file(b).with_context(|| format!("can't remove {}", b.display()))?;
-        r.binary_removed = true;
+        match fs::remove_file(b) {
+            Ok(()) => r.binary_removed = true,
+            // Windows won't delete a program that is running; it can be moved aside.
+            #[cfg(windows)]
+            Err(_) if b.parent().is_some() => {
+                let aside = b
+                    .parent()
+                    .expect("checked above")
+                    .join(format!(".eom-old-{}", proc::me()));
+                fs::rename(b, &aside).with_context(|| format!("can't remove {}", b.display()))?;
+                r.binary_removed = true;
+                r.next_steps.push(format!(
+                    "Delete {} once no eom is running; Windows doesn't delete a program while it runs.",
+                    aside.display()
+                ));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("can't remove {}", b.display()));
+            }
+        }
     }
     Ok(r)
 }

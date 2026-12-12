@@ -605,8 +605,11 @@ fn a_pre_commit_hook_runs_as_a_check() {
         "#!/bin/sh\nif git diff --cached --name-only | grep -q BAD; then echo 'BAD is staged'; exit 1; fi\n",
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (step, kind, payload) = judge(&repo, "BAD");
     assert_eq!(step, "implement", "{kind} {payload}");
     assert_eq!(kind, "verify_failed", "{payload}");

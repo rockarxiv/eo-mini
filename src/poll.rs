@@ -98,6 +98,9 @@ pub fn notifier() -> Option<String> {
 }
 
 fn which(prog: &str) -> bool {
+    if cfg!(windows) {
+        return crate::shell::which(prog).is_some();
+    }
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|d| {
             let p = d.join(prog);

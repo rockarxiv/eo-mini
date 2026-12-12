@@ -2903,19 +2903,17 @@ impl Engine {
     }
 
     fn spawn_runner(&self, id: &str) -> Result<(u32, Option<i64>)> {
-        use std::os::unix::process::CommandExt;
         let log = fs::File::create(jobs::log_path(&self.data_dir, id))
             .context("can't create the job's log file")?;
-        let mut child = Command::new(&self.eom_bin)
-            .args(["job", "run", "--store"])
+        let mut cmd = Command::new(&self.eom_bin);
+        cmd.args(["job", "run", "--store"])
             .arg(self.store.path())
             .arg(id)
             .current_dir(self.main_toplevel())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::from(log));
+        let mut child = proc::spawn_detached(&mut cmd)
             .with_context(|| format!("can't start {}", self.eom_bin.display()))?;
         let pid = child.id();
         let start = proc::start_time(pid);

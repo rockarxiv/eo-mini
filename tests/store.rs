@@ -1,7 +1,5 @@
 //! The project store: migrations from empty, compatibility with other binaries, the data model.
 
-use std::os::unix::fs::PermissionsExt;
-
 use eom::contract::CONTRACT;
 use eom::store::{Compat, SCHEMA_VERSION, Store};
 use rusqlite::{Connection, params};
@@ -74,14 +72,36 @@ fn migrating_twice_changes_nothing() {
 fn the_store_is_private() {
     let (_tmp, path) = fresh();
     Store::create(&path).unwrap();
-    let file = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    let dir = std::fs::metadata(path.parent().unwrap())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(file, 0o600);
-    assert_eq!(dir, 0o700);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file, 0o600);
+        assert_eq!(dir, 0o700);
+    }
+    // On Windows, an access list with one entry: this account.
+    #[cfg(windows)]
+    for p in [path.as_path(), path.parent().unwrap()] {
+        let out = std::process::Command::new("icacls")
+            .arg(p)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let user = std::env::var("USERNAME").unwrap().to_ascii_lowercase();
+        let entries: Vec<&str> = text.lines().filter(|l| l.contains(":(")).collect();
+        assert_eq!(entries.len(), 1, "{text}");
+        assert!(
+            entries[0]
+                .to_ascii_lowercase()
+                .contains(&format!("\\{user}:")),
+            "{text}"
+        );
+    }
 }
 
 #[test]

@@ -63,8 +63,8 @@ pub fn run(dir: &Path) -> Vec<Check> {
         Ok(Some(p)) if p.is_file() => {
             let me = std::env::current_exe()
                 .ok()
-                .and_then(|e| fs::canonicalize(e).ok());
-            let recorded = fs::canonicalize(&p).ok();
+                .and_then(|e| crate::paths::canonical(e).ok());
+            let recorded = crate::paths::canonical(&p).ok();
             if me.is_some() && me == recorded {
                 checks.push(ok(format!(
                     "eom install recorded this binary ({})",
@@ -129,6 +129,13 @@ pub fn run(dir: &Path) -> Vec<Check> {
 
 /// Whether the verify sandbox can start on this machine (plan §4).
 fn sandbox_checks(checks: &mut Vec<Check>) {
+    if cfg!(windows) {
+        checks.push(warn(
+            crate::sandbox::NONE_ON_WINDOWS,
+            crate::sandbox::NONE_ON_WINDOWS_FIX,
+        ));
+        return;
+    }
     match crate::sandbox::tool() {
         Err(e) => checks.push(fail(
             format!("the verify sandbox can't run: {e:#}"),

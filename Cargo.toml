@@ -38,6 +38,20 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "io-std", "time"] }
 toml_edit = "0.25"
 
+# Windows: job objects (a job's whole process tree stops together), process
+# information, the console (Ctrl-C, hiding a typed secret) and owner-only ACLs.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 

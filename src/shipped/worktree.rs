@@ -117,9 +117,7 @@ fn create(input: &Input) -> Result<Output> {
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
+        let out = crate::shell::command(cmd)?
             .current_dir(path)
             .env("EOM_ITEM", &input.item.key)
             .env("EOM_WORKTREE", path)
