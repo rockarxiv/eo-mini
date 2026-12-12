@@ -41,7 +41,7 @@ toml_edit = "0.25"
 # Windows: job objects (a job's whole process tree stops together), process
 # information, the console (Ctrl-C, hiding a typed secret) and owner-only ACLs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
