@@ -228,7 +228,7 @@ pub fn trusted(user_config: &Path, top: &Path) -> bool {
     else {
         return false;
     };
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| crate::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
     let top = real(top);
     doc.get("projects")
         .and_then(Item::as_table_like)
@@ -242,6 +242,9 @@ pub fn trusted(user_config: &Path, top: &Path) -> bool {
 
 /// Whether a file called `name` is in a folder on `PATH`.
 pub fn on_path(name: &str) -> bool {
+    if cfg!(windows) {
+        return crate::shell::which(name).is_some();
+    }
     std::env::var_os("PATH").is_some_and(|p| {
         std::env::split_paths(&p).any(|d| {
             let f = d.join(name);

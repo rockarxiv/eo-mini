@@ -71,7 +71,7 @@ impl Repo {
         if common_dir.is_relative() {
             common_dir = toplevel.join(common_dir);
         }
-        let common_dir = std::fs::canonicalize(&common_dir).unwrap_or(common_dir);
+        let common_dir = crate::paths::canonical(&common_dir).unwrap_or(common_dir);
         let main_toplevel =
             try_run(&toplevel, &["worktree", "list", "--porcelain"]).and_then(|s| {
                 s.lines()

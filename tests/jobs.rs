@@ -269,7 +269,7 @@ fn job_wait_waits_for_the_result_file() {
     }
 
     // A job whose process is gone with no result is reported as stopped.
-    let mut child = Command::new("true").spawn().unwrap();
+    let mut child = quick_process().spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
     fs::write(jobs::pid_path(data, "j_gone"), format!("{pid} 0\n")).unwrap();
