@@ -110,11 +110,23 @@ pub fn canonical(p: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(real)
 }
 
-/// Writes a file, replacing it atomically.
+/// Writes a file, replacing it atomically. Each writer has its own temporary
+/// file, so two processes (or threads) writing the same file at once don't
+/// rename each other's: the last rename wins and neither fails.
 pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp-eom");
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, path)
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp-eom",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = fs::write(&tmp, contents).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The binary path `eom install` recorded, if any.
@@ -133,5 +145,32 @@ pub fn expand_home(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), dirs::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(p),
+    }
+}
+
+#[cfg(test)]
+mod write_atomic_tests {
+    use super::*;
+
+    #[test]
+    fn writers_at_once_dont_trip_over_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("binary-path");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        write_atomic(&file, &format!("{i}\n")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "temporary files left behind");
+        assert!(fs::read_to_string(&file).unwrap().ends_with('\n'));
     }
 }
