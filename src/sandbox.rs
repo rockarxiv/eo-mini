@@ -509,7 +509,7 @@ mod tests {
         let get = |k: &str| s.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(
             get("CARGO_HOME").unwrap(),
-            data.join("caches/cargo").to_string_lossy()
+            data.join("caches").join("cargo").to_string_lossy()
         );
         assert!(
             get("MAVEN_OPTS")
