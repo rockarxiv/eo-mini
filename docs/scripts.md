@@ -78,7 +78,7 @@ One JSON object on stdin:
 
 ### What it answers
 
-One JSON object on stdout, and nothing else there (write logs to stderr):
+One JSON object on stdout, and nothing else there (write logs to stderr), then exit with status 0:
 
 ```json
 { "result": "dirty", "comment": "3 files need formatting", "entry": { "files": ["a.rs"] }, "state": {} }
@@ -88,8 +88,8 @@ One JSON object on stdout, and nothing else there (write logs to stderr):
 - `comment` and `entry` go to the next step: an agent step's brief shows them. A result in `outside_text_results` is shown to the agent as text from outside, to treat as data.
 - `state` is for a watch script: EO Mini keeps it and hands it back as `state` next time. A watch's `give_up_after` counts from the step's start, or from `state.last_activity` (milliseconds since 1970) when the script sets it.
 
-Anything else is `failed`, with the reason: a result the manifest doesn't declare, no JSON on stdout (the end of stderr is kept), or running past the time limit. The secrets' values are removed from everything the script answers before EO Mini stores it. A watch script that fails three times in a row sends the item on with `failed`.
+Anything else is `failed`, with the reason: a result the manifest doesn't declare, no JSON on stdout (the last 64 KiB of stderr is kept, and its end shown), more than 1 MiB on stdout, an exit status other than 0 or a signal, even after a valid answer, or running past the time limit. A script that runs past its limit is stopped together with every process it started (on Unix its whole process tree; on Windows the job's job object) before the item moves on, so nothing it left running races the item's cleanup. The secrets' values are removed from everything the script answers before EO Mini stores it. A watch script that fails three times in a row sends the item on with `failed`.
 
 ### Trying it
 
-`eom script test <name>` runs the working tree's copy once, as a job would, on a sample input for no item (with `state` null and the declared secrets that are set). `--input FILE` uses your own JSON instead. It exits 1 when the script doesn't answer a declared result. `eom log <item>` shows the first 12 characters of the hash of the copy each job ran.
+`eom script test <name>` runs the working tree's copy once, as a job would, on a sample input for no item (with `state` null and the declared secrets that are set). `--input FILE` uses your own JSON instead. It exits 1 when the script doesn't answer a declared result, and says how the script ended when its answer doesn't count (its exit status, the signal that stopped it, or its time limit); `--json` gives `exit_status`, `signal` and `cause` too. `eom log <item>` shows the first 12 characters of the hash of the copy each job ran.

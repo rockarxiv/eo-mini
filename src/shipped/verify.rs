@@ -40,6 +40,24 @@ const SCAN_FILES: usize = 5000;
 
 /// How much of a failing command's output goes into the entry.
 const OUTPUT_TAIL: usize = 4000;
+/// How much of the end of a command's log EO Mini reads back: enough to see
+/// why it failed, without holding a runaway log in memory.
+const LOG_READ: u64 = 256 << 10;
+
+/// The last `max` bytes of the file at `path`, or nothing when it can't be read.
+fn log_tail(path: &Path, max: u64) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max {
+        let _ = f.seek(SeekFrom::Start(len - max));
+    }
+    let mut bytes = Vec::new();
+    let _ = f.take(max).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
 /// Lockfiles: setup inputs when `verify.setup_inputs` names none, and exempt
 /// from the size limit.
@@ -918,12 +936,7 @@ impl Runner<'_> {
             .stderr(Stdio::from(file))
             .status()
             .with_context(|| format!("can't run `{cmd}`"))?;
-        let mut text = String::new();
-        if let Ok(mut f) = fs::File::open(log) {
-            let mut bytes = Vec::new();
-            let _ = f.read_to_end(&mut bytes);
-            text = String::from_utf8_lossy(&bytes).to_string();
-        }
+        let text = log_tail(log, LOG_READ);
         let code = status
             .code()
             .map(|c| format!("exit status {c}"))
@@ -1341,6 +1354,21 @@ pub fn dry_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_log_is_read_back_from_its_end_only() {
+        let dir = std::env::temp_dir().join(format!("eom-log-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("test.log");
+        let mut body = "x".repeat(3 * LOG_READ as usize);
+        body.push_str("the reason it failed");
+        fs::write(&log, &body).unwrap();
+        let t = log_tail(&log, LOG_READ);
+        assert_eq!(t.len() as u64, LOG_READ);
+        assert!(t.ends_with("the reason it failed"));
+        assert_eq!(log_tail(&dir.join("missing.log"), LOG_READ), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn agent_config_paths() {

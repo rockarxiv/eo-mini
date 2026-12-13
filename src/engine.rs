@@ -2900,7 +2900,14 @@ impl Engine {
             Some(_) => format!("{CUSTOM_PREFIX}{script}"),
             None => script,
         };
-        let (result, comment, entry) = match &res.output {
+        // An answer counts only from a clean exit (plan §8). The runner
+        // already drops any other, and this keeps a result file an older
+        // runner wrote to the same rule.
+        let output = res
+            .output
+            .as_ref()
+            .filter(|_| res.exit_status.is_none_or(|c| c == 0));
+        let (result, comment, entry) = match output {
             Some(o) => {
                 let known = match custom {
                     Some(c) => c["answers"]
@@ -2928,19 +2935,16 @@ impl Engine {
             }
             None => (
                 pipeline::FAILED.to_string(),
-                Some(
-                    res.error
-                        .clone()
-                        .unwrap_or_else(|| "the script gave no result".to_string()),
-                ),
+                Some(res.error.clone().unwrap_or_else(|| match res.exit_status {
+                    Some(c) if c != 0 => {
+                        format!("the script exited with status {c}, so its answer doesn't count")
+                    }
+                    _ => "the script gave no result".to_string(),
+                })),
                 Value::Null,
             ),
         };
-        let state = if res.output.is_some() {
-            "done"
-        } else {
-            "failed"
-        };
+        let state = if output.is_some() { "done" } else { "failed" };
         let cause = (result == pipeline::FAILED).then(|| failure_cause(res));
         self.tx(|| {
             let changed = self.conn().execute(
@@ -3804,6 +3808,9 @@ pub fn archives(common_dir: &Path, toplevel: &Path) -> Vec<(String, i64)> {
 pub(crate) fn failure_cause(res: &JobResult) -> String {
     if let Some(c) = &res.cause {
         return c.clone();
+    }
+    if res.exit_status.is_some_and(|c| c != 0) {
+        return "exit".to_string();
     }
     match &res.output {
         Some(o) if o.result == pipeline::FAILED => {
