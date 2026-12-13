@@ -846,20 +846,28 @@ impl Engine {
             return self.nothing_owned(driver, now);
         }
         // An open chat leaves the items it parked for the scheduled tick alone.
+        // A paused item gets no worker and no driver's judgment until the
+        // person resumes it (src/pause.rs); its questions still go to them.
+        let paused = self.paused_items()?;
         let mut active = Vec::new();
+        let mut working = Vec::new();
         for id in scope {
             if opts.watcher || self.parked_at(*id)?.is_none() {
                 active.push(id.to_string());
+                if !paused.contains(id) {
+                    working.push(id.to_string());
+                }
             }
         }
         let ids = active.join(",");
+        let working_ids = working.join(",");
         // 1. A worker to spawn, oldest order first.
         let open: Option<Order> = self
             .conn()
             .query_row(
                 &format!(
                     "SELECT {ORDER_COLUMNS} FROM orders
-                     WHERE state = 'open' AND item_id IN ({ids}) ORDER BY created_at, id LIMIT 1"
+                     WHERE state = 'open' AND item_id IN ({working_ids}) ORDER BY created_at, id LIMIT 1"
                 ),
                 [],
                 order_from_row,
@@ -884,7 +892,11 @@ impl Engine {
         };
         let mut first = None;
         for (id, item_id, question, results, worker_question) in pending {
-            let agent = self.agent_may_decide(&id)?;
+            let agent = if paused.contains(&item_id) {
+                None
+            } else {
+                self.agent_may_decide(&id)?
+            };
             if let Some(agent) = agent {
                 let item = self.item_by_id(item_id)?;
                 return Ok(json!({
@@ -965,6 +977,16 @@ impl Engine {
         let host = opts.host;
         let item = self.item_by_id(item_id)?;
         let key = item.key.clone();
+        if let Some(quote) = self.paused_quote(item_id)? {
+            return Ok(Passive {
+                key: key.clone(),
+                state: "paused",
+                fields: json!({ "paused_by": quote }),
+                rule: format!(
+                    "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
+                ),
+            });
+        }
         let ticking = !opts.watcher && self.watcher_lease(item_id)?.is_some();
         if ticking || (!opts.watcher && self.parked_at(item_id)?.is_some()) {
             return Ok(if ticking {

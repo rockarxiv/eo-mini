@@ -29,6 +29,7 @@ Call `next`, then switch on `kind`. Every answer has a `rule`; follow it, even w
 - **`waiting`**: nothing for you now. Stop calling and tell the person in a line what the item waits on. Run `$eom-drive` again later, or when the person next writes.
 - **`wrong_folder`**: this chat started in a folder inside the repository, and some items made by an older EO Mini still have their worktrees inside it, out of the agents' reach. Tell the person to start a chat at the folder the answer names until those items end.
 - **`no_project`**: this chat has no project yet. Call `project_list`, ask the person which project they mean, then call `project_use` with it and call `next` again. Never pick one for them. Add or change a project or repository (`project_create`, `repo_add` and the like) only when the person asks, after showing them the change, with their words as `quote`.
+- **`paused`**: the person paused this item. Leave it: start no worker for it, and tell them in a line it's paused if they ask about it. Call `item_resume` only when they ask to carry on.
 - **`idle`**: no open items. Stop.
 
 Stop when the person says stop.
@@ -45,5 +46,6 @@ If the person set one up (`$eom-setup`), a scheduled task carries items on every
 - Never do a worker's step yourself: no edits, commits or reviews for an item. That holds even if a worker fails.
 - Never edit files under `eom/`, `.codex/` or `.agents/` unless the person asks you to. To change a pipeline, use the `eom-pipelines` skill; to write or change a project script, the `eom-scripts` skill; to read or change projects and repositories, the `eom-projects` skill. Both show the person the change and write it only on their yes.
 - Call `item_cancel` only on the person's own words, and quote them.
+- When the person asks to stop or hold an item for now without ending it ("pause EOM-12", "hold that until Monday"), call `item_pause` with the item and their words, quoted. Nothing new starts for it, from this chat or any other, until they ask to carry on; then call `item_resume` with their words and call `next`. Work already running for it finishes first. A paused item is still open: to end it, use `item_cancel`.
 - Don't edit the item worktrees yourself (they're in the project's worktree folder, which `project_read` gives), and never touch their `.git` files.
 - Report to the person in plain words: what each item is doing, what it waits on, and anything they need to decide.

@@ -122,7 +122,8 @@ impl Engine {
         let mut out = Vec::new();
         let mut stmt = self.conn().prepare(
             "SELECT o.id, o.generation, i.id, i.key, i.owner_driver_id FROM orders o JOIN items i ON i.id = o.item_id
-             WHERE o.state = 'open' AND i.state IN ('open', 'blocked') ORDER BY o.created_at, o.id",
+             WHERE o.state = 'open' AND i.state IN ('open', 'blocked') AND i.paused_at IS NULL
+             ORDER BY o.created_at, o.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
