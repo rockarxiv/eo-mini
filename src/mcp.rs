@@ -29,6 +29,7 @@ use crate::hosts;
 use crate::orders::{Host, NextOpts};
 use crate::proc;
 use crate::project::{Found, Project};
+use crate::registry::Via;
 
 /// How often a running `eom mcp` starts jobs that came due.
 pub const TICK_EVERY: Duration = Duration::from_secs(5);
@@ -175,6 +176,10 @@ pub struct Server {
     codex_agents: bool,
     /// The repository's top, when the session started in a folder below it.
     wrong_folder: Option<PathBuf>,
+    /// How the session found its project, when it found one (plan §3).
+    via: Option<Via>,
+    /// Why the project EOM_PROJECT or --project names can't be used.
+    named_problem: Option<String>,
     tool_router: ToolRouter<Server>,
 }
 
@@ -187,10 +192,31 @@ fn result(r: Result<Value>) -> Result<CallToolResult, McpError> {
 
 #[tool_router(router = tool_router)]
 impl Server {
-    pub fn new(cwd: PathBuf, eom_bin: PathBuf) -> Server {
-        let found = Project::find(&cwd);
+    /// A server for a session started in `cwd`; `project` is `--project`.
+    pub fn new(cwd: PathBuf, eom_bin: PathBuf, project: Option<&str>) -> Server {
+        let (found, via) = Project::find_for_session(&cwd, project);
         let set_up = matches!(found, Found::Project(_));
+        // A project named by EOM_PROJECT, --project or a home folder is
+        // worked in through its repository, wherever the session started.
+        let named = matches!(via, Some(Via::Env | Via::Flag | Via::HomeFolder));
+        let named_problem = match (&found, via) {
+            (Found::Project(_), _) => None,
+            (Found::NotARepo(e), Some(v @ (Via::Env | Via::Flag))) => Some(format!(
+                "The project {} can't be used: {e}. `eom project list` shows the projects; fix the name, then restart the agent session.",
+                v.describe()
+            )),
+            (_, Some(v @ (Via::Env | Via::Flag))) => Some(format!(
+                "The project {} isn't usable yet. Run `eom doctor` in its repository, then restart the agent session.",
+                v.describe()
+            )),
+            _ => None,
+        };
+        let cwd = match (&found, named) {
+            (Found::Project(p), true) => p.repo.toplevel.clone(),
+            _ => cwd,
+        };
         let wrong_folder = match &found {
+            Found::Project(_) if named => None,
             Found::Project(p) => {
                 let top = &p.repo.toplevel;
                 let real = |d: &std::path::Path| crate::paths::canonical(d).ok();
@@ -234,15 +260,18 @@ impl Server {
             plugin: crate::claude::from_plugin(),
             codex_agents,
             wrong_folder,
+            via: if set_up { via } else { None },
+            named_problem,
             tool_router,
         }
     }
 
     fn engine(&self) -> Result<Engine> {
-        Engine::open(
-            crate::commands::require_project(&self.cwd)?,
-            self.eom_bin.clone(),
-        )
+        let mut project = crate::commands::require_project(&self.cwd)?;
+        if let Some(via) = self.via {
+            project.set_via(via);
+        }
+        Engine::open(project, self.eom_bin.clone())
     }
 
     /// Runs `f` on a fresh engine, off the async thread, after a tick, and
@@ -394,6 +423,9 @@ impl Server {
     )]
     async fn project_status(&self, meta: RequestMetaObject) -> Result<CallToolResult, McpError> {
         if !self.set_up {
+            if let Some(msg) = &self.named_problem {
+                return result(Ok(json!({ "set_up": false, "message": msg })));
+            }
             let msg = match Project::find(&self.cwd) {
                 Found::NotARepo(_) => "This folder isn't in a git repository. EO Mini works in a git repository: open the agent session in one.".to_string(),
                 Found::Broken(_, file, e) => format!("{} can't be read ({e}). Fix it, then restart the agent session.", file.display()),
@@ -698,12 +730,12 @@ impl ServerHandler for Server {
 }
 
 /// Serves MCP on stdin and stdout until the client goes away.
-pub fn serve(cwd: PathBuf, eom_bin: PathBuf) -> Result<()> {
+pub fn serve(cwd: PathBuf, eom_bin: PathBuf, project: Option<String>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let server = Server::new(cwd, eom_bin);
+        let server = Server::new(cwd, eom_bin, project.as_deref());
         if server.set_up {
             let ticker = server.clone();
             tokio::spawn(async move {

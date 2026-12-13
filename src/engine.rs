@@ -221,6 +221,9 @@ pub struct Detail {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectStatus {
+    /// The project in the registry and how this session found it; null
+    /// where the registry can't be read.
+    pub project: Option<crate::project::ProjectInfo>,
     pub project_id: String,
     pub key_prefix: String,
     pub base_branch: String,
@@ -2536,6 +2539,7 @@ impl Engine {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         Ok(ProjectStatus {
+            project: self.project.info(),
             project_id: self.project.config.project_id.clone(),
             key_prefix: self.project.config.key_prefix.clone(),
             base_branch: self.project.config.base_branch.clone(),

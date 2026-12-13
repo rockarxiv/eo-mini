@@ -109,6 +109,7 @@ pub fn run(dir: &Path) -> Vec<Check> {
         )),
     }
     sandbox_checks(&mut checks);
+    registry_checks(&mut checks);
 
     match Project::find(dir) {
         Found::NotARepo(_) => {
@@ -125,6 +126,100 @@ pub fn run(dir: &Path) -> Vec<Check> {
         Found::Project(p) => project_checks(&p, &mut checks),
     }
     checks
+}
+
+/// Whether every registered repository is still where the registry says,
+/// the same repository, with the GitHub remote it had (phase 6).
+fn registry_checks(checks: &mut Vec<Check>) {
+    let reg = match crate::registry::Registry::open_read_only() {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            checks.push(fail(
+                format!("can't read EO Mini's project registry: {e:#}"),
+                "Check the data folder, then run `eom migrate`.",
+            ));
+            return;
+        }
+    };
+    let projects = match reg.projects() {
+        Ok(p) => p,
+        Err(e) => {
+            checks.push(fail(
+                format!("can't read EO Mini's project registry: {e:#}"),
+                "Check the data folder, then run `eom migrate`.",
+            ));
+            return;
+        }
+    };
+    let mut repos = 0;
+    let mut problems = 0;
+    for p in &projects {
+        for r in reg.repos(&p.id).unwrap_or_default() {
+            repos += 1;
+            let name = format!("{} in the project {}", r.name, p.name);
+            if let Some(c) = repo_problem(&r, &name) {
+                problems += 1;
+                checks.push(c);
+            }
+        }
+    }
+    if problems == 0 {
+        checks.push(ok(format!(
+            "{} registered {} with {} {}, each where the registry says",
+            projects.len(),
+            if projects.len() == 1 {
+                "project"
+            } else {
+                "projects"
+            },
+            repos,
+            if repos == 1 {
+                "repository"
+            } else {
+                "repositories"
+            },
+        )));
+    }
+}
+
+fn repo_problem(r: &crate::registry::RepoRow, name: &str) -> Option<Check> {
+    if !r.path.exists() {
+        return Some(warn(
+            format!("the repository {name} is gone from {}", r.path.display()),
+            "Put the checkout back at that path; its items can't run until then.",
+        ));
+    }
+    let repo = match crate::git::Repo::discover(&r.path) {
+        Ok(repo) => repo,
+        Err(_) => {
+            return Some(warn(
+                format!(
+                    "{} (the repository {name}) is no git repository now",
+                    r.path.display()
+                ),
+                "Put the checkout back at that path; its items can't run until then.",
+            ));
+        }
+    };
+    if crate::registry::key(&repo.common_dir) != r.common_dir.to_string_lossy() {
+        return Some(warn(
+            format!(
+                "{} (the repository {name}) is another clone now",
+                r.path.display()
+            ),
+            "Put the original checkout back at that path; the project's store belongs to it.",
+        ));
+    }
+    if let (Some(want), Some(have)) = (&r.github_repo, crate::github::origin_slug(&repo))
+        && !want.eq_ignore_ascii_case(&have)
+    {
+        return Some(warn(
+            format!("origin of the repository {name} points at {have}, but the project has {want}"),
+            "Point origin back at the project's GitHub repository, or change github_repo in its settings.",
+        ));
+    }
+    None
 }
 
 /// Whether the verify sandbox can start on this machine (plan §4).

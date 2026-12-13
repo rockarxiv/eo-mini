@@ -168,8 +168,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The projects EO Mini knows and their repositories.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Serve the MCP tools on stdin and stdout (the plugin starts this).
-    Mcp,
+    Mcp {
+        /// The project to work in, by name or id (default: EOM_PROJECT, else
+        /// the registered repository or home folder the session starts in).
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+    },
     /// Print a line when an item needs this session (the plugin's monitor runs this).
     Wait {
         /// How often to look, in milliseconds.
@@ -264,6 +274,22 @@ enum ScriptCommand {
         /// A JSON file to use as its input instead of the sample.
         #[arg(long)]
         input: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// List every project and its repositories.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a project: this folder's, or the one named.
+    Show {
+        /// The project's name or id (default: the project this folder is in).
+        name: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -586,7 +612,12 @@ fn main() -> ExitCode {
                 } else {
                     for l in &lines {
                         let id = l.project_id.as_deref().unwrap_or("?");
-                        println!("{id} ({}): {}", l.store.display(), l.status);
+                        let name = l
+                            .project
+                            .as_deref()
+                            .map(|n| format!(", project {n}"))
+                            .unwrap_or_default();
+                        println!("{id} ({}{name}): {}", l.store.display(), l.status);
                     }
                 }
                 if failed {
@@ -821,10 +852,43 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Mcp => match current_exe().and_then(|bin| mcp::serve(cwd, bin)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(e),
+        Command::Project { command } => match command {
+            ProjectCommand::List { json } => match commands::project_list() {
+                Ok(all) => {
+                    if json {
+                        print_json(&all);
+                    } else if all.is_empty() {
+                        println!("No projects yet. Run `eom init` in a repository to set one up.");
+                    } else {
+                        for v in &all {
+                            commands::print_project(v, false);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            },
+            ProjectCommand::Show { name, json } => {
+                match commands::project_show(&cwd, name.as_deref()) {
+                    Ok(v) => {
+                        if json {
+                            print_json(&v);
+                        } else {
+                            commands::print_project(&v, true);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
         },
+
+        Command::Mcp { project } => {
+            match current_exe().and_then(|bin| mcp::serve(cwd, bin, project)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            }
+        }
 
         Command::Wait { round_ms } => match current_exe().and_then(|bin| {
             eom::wait::run(

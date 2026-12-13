@@ -72,7 +72,8 @@ pub fn run(cwd: &Path, bin: PathBuf, round: Duration) -> Result<()> {
     while !STOP.load(Ordering::SeqCst) {
         let round_result = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
             if engine.is_none() {
-                match Project::find(cwd) {
+                // A session's project, EOM_PROJECT included (plan §3).
+                match Project::find_for_session(cwd, None).0 {
                     Found::Project(p) => {
                         let e = Engine::open(*p, bin.clone())?;
                         log = Log(Some(e.data_dir.join("wait.log")));

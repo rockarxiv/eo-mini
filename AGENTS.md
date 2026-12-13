@@ -21,6 +21,7 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/main.rs`: the command line.
 - `src/validate.rs`: every `eom validate` rule. Each finding has a code; `docs/pipelines.md` lists them, and `tests/validate.rs` has a test for each.
 - `src/pipeline.rs`, `src/actions.rs`, `src/scripts.rs`: the pipeline format, actions and the shipped script manifests.
+- `src/registry.rs`: `registry.db`, the projects and their repositories (phase 6), with its own migrations; `src/project.rs` finds a command's or session's project through it (`find`, `find_for_session`). `tests/registry.rs`.
 - `src/store.rs`: the SQLite store and its migrations. Migrations only add; never edit one that has shipped, add the next one.
 - `src/contract.rs`: the contract number and `--contract-range`. Bump the contract only for a change the plugin must know about.
 - `src/init.rs`, `src/doctor.rs`, `src/commands.rs`: `eom init`, `eom doctor`, and install, migrate, status and log.

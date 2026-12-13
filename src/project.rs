@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
 use crate::paths;
+use crate::registry::{ProjectRow, Registry, RepoRow, Via};
 
 /// The folder, at the top of the working tree, that holds the committed settings.
 pub const EOM_DIR: &str = "eom";
@@ -19,8 +20,12 @@ pub const WORKTREES_DIR: &str = ".eom";
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     /// A stable id; with the git common dir it names the project's store.
+    /// Only in `eom/project.yaml`: from phase 6 the registry holds the
+    /// project, and `eom/repo.yaml` has no id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_id: String,
-    /// Item keys look like `EOM-12`.
+    /// Item keys look like `EOM-12`. Only in `eom/project.yaml`, as above.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_prefix: String,
     /// Items branch from here.
     pub base_branch: String,
@@ -144,7 +149,36 @@ pub struct Project {
     /// The `eom/` folder the settings were read from.
     pub eom_dir: PathBuf,
     pub config: ProjectConfig,
+    /// The project as the registry has it, and how this command found it
+    /// (phase 6). `None` only where the registry can't be read or written,
+    /// as inside a host's command sandbox before the first registration.
+    pub registered: Option<Registered>,
 }
+
+/// A project's registry rows and how it was found.
+#[derive(Debug, Clone)]
+pub struct Registered {
+    pub project: ProjectRow,
+    pub repo: RepoRow,
+    pub via: Via,
+}
+
+/// Which project a command or session works in, and how it was found, as
+/// `eom status` and `project_status` report it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    /// The repository this command runs in, by its name in the project.
+    pub repo: String,
+    pub found_by: Via,
+    /// `found_by` as a sentence.
+    pub how: String,
+}
+
+/// The settings files, newest first: `eom/repo.yaml` from phase 6, and
+/// `eom/project.yaml` before it.
+pub const SETTINGS_FILES: [&str; 2] = ["repo.yaml", "project.yaml"];
 
 /// What a command finds where it runs.
 pub enum Found {
@@ -170,25 +204,174 @@ impl Project {
             candidates.push(main.join(EOM_DIR));
         }
         for eom_dir in candidates {
-            let file = eom_dir.join("project.yaml");
-            let Ok(src) = fs::read_to_string(&file) else {
-                continue;
-            };
-            return match ProjectConfig::parse(&src) {
-                Ok(config) => Found::Project(Box::new(Project {
-                    repo,
-                    eom_dir,
-                    config,
-                })),
-                Err(e) => Found::Broken(repo, file, e.to_string()),
-            };
+            for name in SETTINGS_FILES {
+                let file = eom_dir.join(name);
+                let Ok(src) = fs::read_to_string(&file) else {
+                    continue;
+                };
+                let config = match ProjectConfig::parse(&src) {
+                    Ok(c) => c,
+                    Err(e) => return Found::Broken(repo, file, e.to_string()),
+                };
+                return match register(&repo, config) {
+                    Ok(Some((config, registered))) => Found::Project(Box::new(Project {
+                        repo,
+                        eom_dir,
+                        config,
+                        registered,
+                    })),
+                    // `eom/repo.yaml` in a repository no project holds yet.
+                    Ok(None) => Found::NotSetUp(repo),
+                    Err(e) => Found::Broken(repo, file, format!("{e:#}")),
+                };
+            }
         }
         Found::NotSetUp(repo)
     }
 
+    /// Finds the project a session works in (plan §3): the project
+    /// `EOM_PROJECT` or `--project` names, else the registered repository
+    /// the folder is in, else a project whose home folder holds it. A named
+    /// or home-folder project is used through its repository while it has
+    /// just one; with several, the session has no project yet.
+    pub fn find_for_session(dir: &Path, flag: Option<&str>) -> (Found, Option<Via>) {
+        let named = match flag.filter(|f| !f.trim().is_empty()) {
+            Some(f) => Some((f.trim().to_string(), Via::Flag)),
+            None => std::env::var("EOM_PROJECT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| (v.trim().to_string(), Via::Env)),
+        };
+        if let Some((name, via)) = named {
+            return match single_repo_of(&name) {
+                Ok(path) => (with_via(Project::find(&path), via), Some(via)),
+                Err(e) => (Found::NotARepo(format!("{e:#}")), Some(via)),
+            };
+        }
+        let found = Project::find(dir);
+        if matches!(found, Found::Project(_)) {
+            return (found, Some(Via::Repository));
+        }
+        let home = Registry::open_read_only()
+            .ok()
+            .flatten()
+            .and_then(|r| r.project_by_home_folder(dir).ok().flatten());
+        if let Some(p) = home
+            && let Ok(path) = single_repo_of(&p.id)
+        {
+            return (
+                with_via(Project::find(&path), Via::HomeFolder),
+                Some(Via::HomeFolder),
+            );
+        }
+        (found, None)
+    }
+
+    /// The registry's id for the project, or the file's where it isn't
+    /// registered.
+    pub fn id(&self) -> &str {
+        match &self.registered {
+            Some(r) => &r.project.id,
+            None => &self.config.project_id,
+        }
+    }
+
+    /// Which project this is and how it was found, once it's registered.
+    pub fn info(&self) -> Option<ProjectInfo> {
+        self.registered.as_ref().map(|r| ProjectInfo {
+            id: r.project.id.clone(),
+            name: r.project.name.clone(),
+            repo: r.repo.name.clone(),
+            found_by: r.via,
+            how: r.via.describe().to_string(),
+        })
+    }
+
+    /// Records how a session found the project.
+    pub fn set_via(&mut self, via: Via) {
+        if let Some(r) = &mut self.registered {
+            r.via = via;
+        }
+    }
+
     pub fn store_path(&self) -> Result<PathBuf> {
+        if let Some(r) = &self.registered {
+            return Ok(r.project.store_dir.join("store.db"));
+        }
         paths::store_path(&self.config.project_id, &self.repo.common_dir)
             .context("can't work out where the store lives")
+    }
+}
+
+/// Looks the repository up in the registry, registering a phase 5
+/// repository on first sight, and fills the config's project id and key
+/// prefix from the project. `None` for an `eom/repo.yaml` that no project
+/// holds. Where the registry can't be written (a host's command sandbox),
+/// it reads it; where it can't be read either, a `project.yaml` repository
+/// carries on as before phase 6.
+fn register(
+    repo: &Repo,
+    mut config: ProjectConfig,
+) -> Result<Option<(ProjectConfig, Option<Registered>)>> {
+    let found = match Registry::open() {
+        Ok(reg) => match reg.repo_by_common_dir(&repo.common_dir)? {
+            Some((project, mut row)) => {
+                // Best effort: a stale copy only affects `eom doctor`.
+                let _ = reg.sync_repo_settings(&mut row, &config);
+                Some((project, row))
+            }
+            None if !config.project_id.is_empty() => Some(reg.register_single(repo, &config)?),
+            None => None,
+        },
+        Err(_) => Registry::open_read_only()
+            .ok()
+            .flatten()
+            .and_then(|reg| reg.repo_by_common_dir(&repo.common_dir).ok().flatten()),
+    };
+    match found {
+        Some((project, row)) => {
+            config.project_id = project.store_project_id.clone();
+            config.key_prefix = project.key_prefix.clone();
+            Ok(Some((
+                config,
+                Some(Registered {
+                    project,
+                    repo: row,
+                    via: Via::Repository,
+                }),
+            )))
+        }
+        None if config.project_id.is_empty() => Ok(None),
+        None => Ok(Some((config, None))),
+    }
+}
+
+/// The path of a project's one repository.
+fn single_repo_of(name: &str) -> Result<PathBuf> {
+    let reg = Registry::open_read_only()?
+        .ok_or_else(|| anyhow::anyhow!("no EO Mini project is registered yet"))?;
+    let p = reg
+        .project(name)?
+        .ok_or_else(|| anyhow::anyhow!("there's no EO Mini project named {name}"))?;
+    let repos = reg.repos(&p.id)?;
+    match repos.as_slice() {
+        [one] => Ok(one.path.clone()),
+        [] => anyhow::bail!("the project {} has no repositories yet", p.name),
+        _ => anyhow::bail!(
+            "the project {} has {} repositories; start the session in one of them",
+            p.name,
+            repos.len()
+        ),
+    }
+}
+
+fn with_via(found: Found, via: Via) -> Found {
+    match found {
+        Found::Project(mut p) => {
+            p.set_via(via);
+            Found::Project(p)
+        }
+        other => other,
     }
 }
 
