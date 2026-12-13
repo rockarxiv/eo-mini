@@ -173,6 +173,11 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Add a repository to a project.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
     /// Serve the MCP tools on stdin and stdout (the plugin starts this).
     Mcp {
         /// The project to work in, by name or id (default: EOM_PROJECT, else
@@ -290,6 +295,52 @@ enum ProjectCommand {
     Show {
         /// The project's name or id (default: the project this folder is in).
         name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCommand {
+    /// Add a repository (its main checkout) to a project. It needs no
+    /// `eom/` folder: without one its items run the shipped pipelines on
+    /// the settings given here.
+    Add {
+        /// The repository's folder.
+        path: PathBuf,
+        /// Its name in the project, like `api` or `web`.
+        #[arg(long)]
+        name: String,
+        /// What's in it, so an agent can tell which repository a piece of
+        /// work belongs in: "the Go payments service and its migrations".
+        #[arg(long)]
+        description: String,
+        /// The project, by name or id (default: this folder's).
+        #[arg(long)]
+        project: Option<String>,
+        /// The branch items start from (default: the repository's default).
+        #[arg(long)]
+        base_branch: Option<String>,
+        /// owner/name on GitHub (default: taken from origin).
+        #[arg(long)]
+        github_repo: Option<String>,
+        /// The test command, for a repository without eom/.
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// The setup command a fresh worktree runs, for a repository without eom/.
+        #[arg(long)]
+        setup_cmd: Option<String>,
+        /// The pipeline items use by default, for a repository without eom/.
+        #[arg(long)]
+        default_pipeline: Option<String>,
+        /// The repository is private: the shipped `delivery` pushes without
+        /// asking first. Without it, each push waits for your yes.
+        #[arg(long)]
+        push_without_asking: bool,
+        /// Run its setup and tests outside the OS sandbox, for a machine
+        /// that has none.
+        #[arg(long)]
+        no_sandbox: bool,
         #[arg(long)]
         json: bool,
     },
@@ -882,6 +933,56 @@ fn main() -> ExitCode {
                 }
             }
         },
+
+        Command::Repo {
+            command:
+                RepoCommand::Add {
+                    path,
+                    name,
+                    description,
+                    project,
+                    base_branch,
+                    github_repo,
+                    test_cmd,
+                    setup_cmd,
+                    default_pipeline,
+                    push_without_asking,
+                    no_sandbox,
+                    json,
+                },
+        } => {
+            let new = eom::registry::NewRepo {
+                name,
+                path: cwd.join(path),
+                description,
+                github_repo,
+                base_branch,
+                settings: eom::registry::RepoSettings {
+                    default_pipeline,
+                    test_cmd,
+                    setup_cmd,
+                    push_without_asking,
+                    no_sandbox,
+                },
+            };
+            match commands::repo_add(&cwd, project.as_deref(), &new) {
+                Ok((p, r)) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        println!(
+                            "Added {} ({}) to the project {} as `{}`.",
+                            r.path.display(),
+                            r.base_branch,
+                            p.name,
+                            r.name
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
 
         Command::Mcp { project } => {
             match current_exe().and_then(|bin| mcp::serve(cwd, bin, project)) {

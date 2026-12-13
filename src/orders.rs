@@ -1370,8 +1370,9 @@ impl Engine {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let workdir = item.worktree.clone().unwrap_or_default();
-        let base_branch = self.project.config.base_branch.clone();
-        let repo = git::Safe::worktree(&self.project.repo.common_dir, &self.main_toplevel());
+        let ctx = self.item_repo(&item)?;
+        let base_branch = ctx.config.base_branch.clone();
+        let repo = git::Safe::worktree(&ctx.repo.common_dir, &ctx.top());
         let branch = item.branch.clone().unwrap_or_default();
         let tip = repo.try_run(&[
             "rev-parse",
@@ -1468,8 +1469,7 @@ impl Engine {
         if !path.is_dir() {
             return Ok(None);
         }
-        let Some(admin) = crate::shipped::find_admin_dir(&self.project.repo.common_dir, path)
-        else {
+        let Some(admin) = crate::shipped::find_admin_dir(&self.item_common_dir(item), path) else {
             return Ok(None);
         };
         let wt = git::Safe::worktree(&admin, path);
@@ -1543,6 +1543,14 @@ impl Engine {
         Ok(None)
     }
 
+    /// The git folder of the item's repository; the command's own where the
+    /// item's can't be found.
+    fn item_common_dir(&self, item: &Item) -> std::path::PathBuf {
+        self.item_repo(item)
+            .map(|c| c.repo.common_dir)
+            .unwrap_or_else(|_| self.project.repo.common_dir.clone())
+    }
+
     /// Before a `no_change` answer is taken: unverified commits and edits that
     /// add up to no change (a worker put the files back by hand, since workers
     /// don't run `git reset`) are dropped, so the worktree sits at the last
@@ -1557,8 +1565,7 @@ impl Engine {
         let Some(path) = item.worktree.as_deref().map(Path::new) else {
             return Ok(());
         };
-        let Some(admin) = crate::shipped::find_admin_dir(&self.project.repo.common_dir, path)
-        else {
+        let Some(admin) = crate::shipped::find_admin_dir(&self.item_common_dir(item), path) else {
             return Ok(());
         };
         git::Safe::worktree(&admin, path)

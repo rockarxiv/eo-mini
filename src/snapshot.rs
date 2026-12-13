@@ -31,6 +31,9 @@ pub enum Source {
     Commit,
     /// The working tree, because `eom/` wasn't committed at the base commit yet.
     WorkingTree,
+    /// The shipped pipelines and actions, with the settings the registry
+    /// holds, for a repository with no `eom/` (phase 6).
+    Shipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,8 +142,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         .unwrap_or_else(|_| crate::project::EOM_DIR.to_string());
 
     if let Some(c) = commit
-        && let Some(project_yaml) =
-            crate::git::try_run(&top, &["show", &format!("{c}:{rel}/project.yaml")])
+        && let Some(project_yaml) = committed_settings(&top, &rel, c)
     {
         let mut rules = Rules {
             source: Source::Commit,
@@ -181,8 +183,13 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         return Ok(rules);
     }
 
-    let project_yaml = fs::read_to_string(eom_dir.join("project.yaml"))
-        .with_context(|| format!("can't read {}", eom_dir.join("project.yaml").display()))?;
+    let settings = crate::project::SETTINGS_FILES
+        .iter()
+        .map(|f| eom_dir.join(f))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| eom_dir.join("project.yaml"));
+    let project_yaml = fs::read_to_string(&settings)
+        .with_context(|| format!("can't read {}", settings.display()))?;
     let mut rules = Rules {
         source: Source::WorkingTree,
         base_commit: commit.map(str::to_string),
@@ -212,6 +219,50 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         }
     }
     Ok(rules)
+}
+
+/// The settings file committed under `rel` at commit `c`: `repo.yaml`, or
+/// `project.yaml` before phase 6.
+fn committed_settings(top: &Path, rel: &str, c: &str) -> Option<String> {
+    crate::project::SETTINGS_FILES
+        .iter()
+        .find_map(|f| crate::git::try_run(top, &["show", &format!("{c}:{rel}/{f}")]))
+}
+
+/// Reads an item's rules from its repository (plan §3): its committed
+/// `eom/` at `commit`, else its working tree, else, for a repository with no
+/// `eom/` at all, the shipped pipelines and actions with the settings the
+/// registry holds.
+pub fn take_for(ctx: &crate::repos::RepoCtx, commit: Option<&str>) -> Result<Rules> {
+    let top = ctx.top();
+    let committed =
+        commit.is_some_and(|c| committed_settings(&top, crate::project::EOM_DIR, c).is_some());
+    if committed || ctx.has_eom {
+        return take(&ctx.repo, &ctx.eom_dir, commit);
+    }
+    let delivery = if ctx.approve_push() {
+        crate::templates::delivery_with_approve_push()
+    } else {
+        crate::templates::DELIVERY.to_string()
+    };
+    let mut pipelines = BTreeMap::new();
+    pipelines.insert("minimal".to_string(), crate::templates::MINIMAL.to_string());
+    pipelines.insert("delivery".to_string(), delivery);
+    let actions = crate::templates::INIT_ACTIONS
+        .iter()
+        .map(|(n, src)| (n.trim_end_matches(".yaml").to_string(), src.to_string()))
+        .collect();
+    Ok(Rules {
+        source: Source::Shipped,
+        base_commit: commit.map(str::to_string),
+        project_yaml: serde_yaml_ng::to_string(&ctx.config)
+            .context("can't write the repository's settings")?,
+        pipelines,
+        actions,
+        scripts: BTreeMap::new(),
+        custom_scripts: BTreeMap::new(),
+        allowed_findings: None,
+    })
 }
 
 /// Stores a snapshot, once per distinct content, and returns its id.

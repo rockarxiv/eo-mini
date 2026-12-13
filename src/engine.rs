@@ -99,12 +99,17 @@ pub struct Item {
     /// The branch on the remote, when it isn't `eom/<KEY>` (after `new_pr`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_branch: Option<String>,
+    /// The repository the item is worked in, by its name in the project;
+    /// none for an item made before phase 6, which is in the project's
+    /// first repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch";
+    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -136,6 +141,7 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         pushed_commit: r.get(25)?,
         pr_state: r.get(26)?,
         pr_branch: r.get(27)?,
+        repo: r.get(28)?,
     })
 }
 
@@ -148,11 +154,17 @@ pub struct NewItem {
     pub request_id: Option<String>,
     pub blocked_by: Vec<String>,
     pub driver_id: Option<String>,
+    /// The repository, by its name in the project; needed when the project
+    /// has more than one (plan §3).
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Created {
     pub key: String,
+    /// The repository the item is worked in, when the project is registered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// False when `request_id` matched an item made earlier.
     pub created: bool,
     pub pipeline: String,
@@ -337,7 +349,39 @@ impl Engine {
         self.store.conn()
     }
 
-    /// The repository's main checkout, where worktrees live.
+    /// The repository an item is worked in (plan §3).
+    pub fn item_repo(&self, item: &Item) -> Result<crate::repos::RepoCtx> {
+        self.project.repo_ctx(item.repo.as_deref())
+    }
+
+    /// The repository a new item goes in: the one named, or the project's
+    /// only one. A project with several needs the name.
+    fn repo_for_new_item(&self, name: Option<&str>) -> Result<crate::repos::RepoCtx> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let rows = self.project.repo_rows()?;
+        if name.is_none() && rows.len() > 1 {
+            let list = rows
+                .iter()
+                .map(|r| {
+                    let d = if r.description.trim().is_empty() {
+                        "no description yet".to_string()
+                    } else {
+                        r.description.trim().to_string()
+                    };
+                    format!("{} ({d})", r.name)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!(
+                "this project has {} repositories, so name the one the item is worked in with `repo`: {list}",
+                rows.len()
+            );
+        }
+        self.project.repo_ctx(name)
+    }
+
+    /// The command's own repository's main checkout. An item's is
+    /// `item_repo(item)?.top()`.
     pub fn main_toplevel(&self) -> PathBuf {
         self.project
             .repo
@@ -469,6 +513,7 @@ impl Engine {
                 let item = self.item(&key)?;
                 return Ok(Created {
                     waiting_on: self.waiting_on(&item)?,
+                    repo: item.repo.clone(),
                     key,
                     created: false,
                     pipeline: item.pipeline,
@@ -482,8 +527,24 @@ impl Engine {
             }
         }
 
-        let base = self.project.config.base_branch.clone();
-        let top = self.main_toplevel();
+        let ctx = self.repo_for_new_item(new.repo.as_deref())?;
+        let base = ctx.config.base_branch.clone();
+        let top = ctx.top();
+        // A repository added to the project without `eom init` hasn't
+        // excluded the worktrees folder yet.
+        if !crate::init::exclude_present(&ctx.repo) {
+            crate::init::add_exclude(&ctx.repo)?;
+        }
+        let in_repo = if ctx.name.is_empty() {
+            String::new()
+        } else {
+            format!(" in the repository {}", ctx.name)
+        };
+        let settings_file = if ctx.has_eom {
+            "eom/repo.yaml"
+        } else {
+            "the repository's settings (repo_update)"
+        };
         let base_commit = git::try_run(
             &top,
             &[
@@ -495,14 +556,10 @@ impl Engine {
         )
         .ok_or_else(|| {
             anyhow!(
-                "the base branch {base} doesn't exist in this repository; create it, or change base_branch in eom/project.yaml"
+                "the base branch {base} doesn't exist{in_repo}; create it, or change base_branch in {settings_file}"
             )
         })?;
-        let mut rules = snapshot::take(
-            &self.project.repo,
-            &self.project.eom_dir,
-            Some(&base_commit),
-        )?;
+        let mut rules = snapshot::take_for(&ctx, Some(&base_commit))?;
         let config = rules.config()?;
         let name = new
             .pipeline
@@ -510,8 +567,7 @@ impl Engine {
             .filter(|p| !p.trim().is_empty())
             .unwrap_or(config.default_pipeline.clone());
         let Some(src) = rules.pipelines.get(&name).cloned() else {
-            let in_tree = self
-                .project
+            let in_tree = ctx
                 .eom_dir
                 .join("pipelines")
                 .join(format!("{name}.yaml"))
@@ -533,17 +589,17 @@ impl Engine {
         };
         let actions = rules.actions();
         let custom = rules.custom_manifests();
-        let ctx = validate::Context {
+        let vctx = validate::Context {
             actions: &actions,
             project: Some(&config),
             scripts: &custom,
         };
         let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
-        let findings = validate::validate_pipeline(&file, &src, &ctx);
+        let findings = validate::validate_pipeline(&file, &src, &vctx);
         // A script that's only in the working tree gets the clearer message
         // from check_runnable, so it goes first when the pipeline parses.
         if let Ok(pipeline) = Pipeline::parse(&src) {
-            check_runnable(&name, &pipeline, &rules, &self.project.eom_dir)?;
+            check_runnable(&name, &pipeline, &rules, &ctx.eom_dir)?;
         }
         if let Some(f) = findings
             .into_iter()
@@ -568,8 +624,10 @@ impl Engine {
         let rules_from = match rules.source {
             snapshot::Source::Commit => "commit",
             snapshot::Source::WorkingTree => "working_tree",
+            snapshot::Source::Shipped => "shipped",
         };
 
+        let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
         let key = self.tx(|| {
             let snapshot_id = snapshot::save(self.conn(), &rules)?;
             let prefix = &self.project.config.key_prefix;
@@ -590,8 +648,8 @@ impl Engine {
             let now = self.now();
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
-                    request_id, branch, worktree_path, base_commit, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                    request_id, branch, worktree_path, base_commit, created_at, updated_at, repo)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
                 params![
                     key,
                     title,
@@ -603,7 +661,8 @@ impl Engine {
                     branch,
                     worktree.to_string_lossy(),
                     base_commit,
-                    now
+                    now,
+                    item_repo
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
@@ -623,6 +682,7 @@ impl Engine {
                 json!({
                     "title": title,
                     "pipeline": name,
+                    "repo": item_repo,
                     "base_commit": base_commit,
                     "rules_from": rules_from,
                     "driver": new.driver_id,
@@ -650,6 +710,7 @@ impl Engine {
         let item = self.item(&key)?;
         Ok(Created {
             waiting_on: self.waiting_on(&item)?,
+            repo: item.repo.clone(),
             key,
             created: true,
             pipeline: name,
@@ -1269,14 +1330,15 @@ impl Engine {
         reason: Option<&str>,
     ) -> Result<Input> {
         let config = rules.config()?;
+        let ctx = self.item_repo(item)?;
         Ok(Input {
             item: ItemRef {
                 key: item.key.clone(),
                 title: item.title.clone(),
             },
             repo: RepoRef {
-                toplevel: self.main_toplevel(),
-                common_dir: self.project.repo.common_dir.clone(),
+                toplevel: ctx.top(),
+                common_dir: ctx.repo.common_dir.clone(),
             },
             worktree: item.worktree.clone().map(PathBuf::from).unwrap_or_default(),
             branch: item.branch.clone().unwrap_or_default(),
@@ -1297,11 +1359,12 @@ impl Engine {
     /// that sync and publish (plan §5).
     fn remote_input(&self, item: &Item, rules: &Rules) -> Result<RemoteInput> {
         let config = rules.config()?;
-        let has_origin = self.project.repo.config("remote.origin.url").is_some();
+        let ctx = self.item_repo(item)?;
+        let has_origin = ctx.repo.config("remote.origin.url").is_some();
         let github_repo = config
             .github_repo
             .clone()
-            .or_else(|| crate::github::origin_slug(&self.project.repo));
+            .or_else(|| crate::github::origin_slug(&ctx.repo));
         let agent_config: Vec<String> = {
             let mut stmt = self.conn().prepare(
                 "SELECT payload FROM entries WHERE item_id = ?1 AND payload LIKE '%agent_config%' ORDER BY id",
@@ -1342,7 +1405,9 @@ impl Engine {
             pushed: item.pushed_commit.clone(),
             pr_number: item.pr_number,
             body: item.body.clone(),
-            project_id: config.project_id.clone(),
+            // The project's id, which the registry keeps, whatever a
+            // repository's settings file says.
+            project_id: self.project.config.project_id.clone(),
             nonce: None,
             allowed_findings: allowed,
             size_limit_mb: Some(config.verify.size_limit_mb),
@@ -1412,10 +1477,11 @@ impl Engine {
             .snapshot_id
             .ok_or_else(|| anyhow!("{} has no rules recorded", item.key))?;
         let config = rules.config()?;
+        let ctx = self.item_repo(item)?;
         let github_repo = config
             .github_repo
             .clone()
-            .or_else(|| crate::github::origin_slug(&self.project.repo));
+            .or_else(|| crate::github::origin_slug(&ctx.repo));
         let input = crate::custom::Input {
             script: name.to_string(),
             step: step.to_string(),
@@ -1424,7 +1490,7 @@ impl Engine {
                 title: item.title.clone(),
                 body: item.body.clone(),
             },
-            repo: self.main_toplevel(),
+            repo: ctx.top(),
             worktree: item.worktree.clone().map(PathBuf::from),
             branch: item.branch.clone(),
             base_branch: config.base_branch.clone(),
@@ -2485,11 +2551,17 @@ impl Engine {
             .filter(|d| d.item == item.key)
             .collect();
         let jobs = self.job_views(Some(item.id), false)?;
-        let repo = git::Safe::worktree(&self.project.repo.common_dir, &self.main_toplevel());
-        let archives = crate::shipped::cleanup::archive_refs(&repo, &item.key)
-            .into_iter()
-            .map(|(r, _)| r)
-            .collect();
+        // An item whose repository can't be found lists no archives.
+        let archives = match self.item_repo(&item) {
+            Ok(ctx) => {
+                let repo = git::Safe::worktree(&ctx.repo.common_dir, &ctx.top());
+                crate::shipped::cleanup::archive_refs(&repo, &item.key)
+                    .into_iter()
+                    .map(|(r, _)| r)
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
         Ok(Detail {
             waiting_on: self.waiting_on(&item)?,
             item,
@@ -2660,16 +2732,26 @@ impl Engine {
                     rows.collect::<rusqlite::Result<_>>()?
                 };
                 // The rules come from the base branch as it is now.
-                let base = &self.project.config.base_branch;
-                let note = match git::try_run(
-                    &self.main_toplevel(),
-                    &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{base}^{{commit}}")],
-                ) {
-                    Some(commit) => match self.retake_rules(&item, &commit) {
-                        Ok(()) => None,
-                        Err(e) => Some(format!("{e:#}")),
-                    },
-                    None => Some(format!("the base branch {base} is gone")),
+                let note = match self.item_repo(&item) {
+                    Err(e) => Some(format!("{e:#}")),
+                    Ok(ctx) => {
+                        let base = ctx.config.base_branch.clone();
+                        match git::try_run(
+                            &ctx.top(),
+                            &[
+                                "rev-parse",
+                                "--verify",
+                                "--quiet",
+                                &format!("refs/heads/{base}^{{commit}}"),
+                            ],
+                        ) {
+                            Some(commit) => match self.retake_rules(&item, &ctx, &commit) {
+                                Ok(()) => None,
+                                Err(e) => Some(format!("{e:#}")),
+                            },
+                            None => Some(format!("the base branch {base} is gone")),
+                        }
+                    }
                 };
                 self.conn().execute(
                     "UPDATE items SET state = 'open', updated_at = ?1 WHERE id = ?2",
@@ -2721,8 +2803,8 @@ impl Engine {
 
     /// Takes a blocked item's rules again from `commit`, the base branch as
     /// it is when the item starts (plan §4). Runs inside a transaction.
-    fn retake_rules(&self, item: &Item, commit: &str) -> Result<()> {
-        let mut rules = snapshot::take(&self.project.repo, &self.project.eom_dir, Some(commit))?;
+    fn retake_rules(&self, item: &Item, ctx: &crate::repos::RepoCtx, commit: &str) -> Result<()> {
+        let mut rules = snapshot::take_for(ctx, Some(commit))?;
         let Some(src) = rules.pipelines.get(&item.pipeline).cloned() else {
             bail!(
                 "the base branch no longer has the pipeline {}, so the item keeps the rules it was made with",
@@ -2730,7 +2812,7 @@ impl Engine {
             );
         };
         let pipeline = Pipeline::parse(&src)?;
-        check_runnable(&item.pipeline, &pipeline, &rules, &self.project.eom_dir)?;
+        check_runnable(&item.pipeline, &pipeline, &rules, &ctx.eom_dir)?;
         rules.record_scripts(&pipeline);
         let snapshot_id = snapshot::save(self.conn(), &rules)?;
         self.conn().execute(
@@ -3465,7 +3547,7 @@ impl Engine {
                 continue;
             }
             jobs::clear_files(&self.data_dir, &job.id);
-            match self.spawn_runner(&job.id) {
+            match self.spawn_runner(&job.id, job.item_id) {
                 Ok((pid, start)) => {
                     self.conn().execute(
                         "UPDATE jobs SET pid = ?1, pid_start_time = ?2 WHERE id = ?3 AND pid IS NULL",
@@ -3490,14 +3572,20 @@ impl Engine {
         Ok(started)
     }
 
-    fn spawn_runner(&self, id: &str) -> Result<(u32, Option<i64>)> {
+    fn spawn_runner(&self, id: &str, item_id: Option<i64>) -> Result<(u32, Option<i64>)> {
         let log = fs::File::create(jobs::log_path(&self.data_dir, id))
             .context("can't create the job's log file")?;
+        // A job runs in its item's repository, so git and gh see that one.
+        let cwd = item_id
+            .and_then(|i| self.item_by_id(i).ok())
+            .and_then(|item| self.item_repo(&item).ok())
+            .map(|ctx| ctx.top())
+            .unwrap_or_else(|| self.main_toplevel());
         let mut cmd = Command::new(&self.eom_bin);
         cmd.args(["job", "run", "--store"])
             .arg(self.store.path())
             .arg(id)
-            .current_dir(self.main_toplevel())
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));

@@ -231,6 +231,33 @@ pub fn project_show(dir: &Path, name: Option<&str>) -> Result<ProjectView> {
     Ok(ProjectView { project: p, repos })
 }
 
+/// `eom repo add`: adds a repository to the project named, or to this
+/// folder's.
+pub fn repo_add(
+    dir: &Path,
+    project: Option<&str>,
+    new: &crate::registry::NewRepo,
+) -> Result<(crate::registry::ProjectRow, crate::registry::RepoRow)> {
+    let id = match project {
+        Some(n) => n.to_string(),
+        None => match Project::find_for_session(dir, None).0 {
+            Found::Project(p) => match &p.registered {
+                Some(r) => r.project.id.clone(),
+                None => bail!("EO Mini's registry can't be written here"),
+            },
+            _ => bail!(
+                "this folder is in no EO Mini project. Name one with --project, or see `eom project list`."
+            ),
+        },
+    };
+    let reg = crate::registry::Registry::open()?;
+    let p = reg
+        .project(&id)?
+        .ok_or_else(|| anyhow!("there's no EO Mini project named {id}. See `eom project list`."))?;
+    let row = reg.add_repo(&p.id, new)?;
+    Ok((p, row))
+}
+
 pub fn print_project(v: &ProjectView, full: bool) {
     let p = &v.project;
     println!(

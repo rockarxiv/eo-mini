@@ -94,6 +94,7 @@ fn start(engine: &Engine, d: &Driver) -> String {
             request_id: None,
             blocked_by: vec![],
             driver_id: Some(d.id.clone()),
+            ..NewItem::default()
         })
         .unwrap()
         .key

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
 use crate::project::ProjectConfig;
@@ -79,9 +79,35 @@ pub struct ProjectRow {
     pub created_at: i64,
 }
 
+/// The settings a repository without `eom/` runs on (plan §3): the rest
+/// come from the shipped defaults. A committed `eom/repo.yaml` wins.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RepoSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pipeline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_cmd: Option<String>,
+    /// The shipped `delivery` pushes without asking first. Off unless
+    /// someone said the repository is private: `eom init` adds the
+    /// `approve-push` step for a public repository or one GitHub won't say
+    /// about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub push_without_asking: bool,
+    /// Setup and tests run outside the OS sandbox (`verify.sandbox:
+    /// false`), for a machine that has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_sandbox: bool,
+}
+
 /// A repository as the registry has it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoRow {
+    /// The order repositories joined their project in; the first one holds
+    /// the items made before phase 6.
+    #[serde(skip)]
+    pub id: i64,
     pub project_id: String,
     pub name: String,
     pub path: PathBuf,
@@ -89,6 +115,7 @@ pub struct RepoRow {
     pub github_repo: Option<String>,
     pub base_branch: String,
     pub description: String,
+    pub settings: RepoSettings,
     pub created_at: i64,
 }
 
@@ -136,8 +163,7 @@ pub fn key(common_dir: &Path) -> String {
 }
 
 const PROJECT_COLUMNS: &str = "id, name, description, key_prefix, store_dir, store_project_id, worktree_folder, home_folders, created_at";
-const REPO_COLUMNS: &str =
-    "project_id, name, path, common_dir, github_repo, base_branch, description, created_at";
+const REPO_COLUMNS: &str = "project_id, name, path, common_dir, github_repo, base_branch, description, created_at, id, settings";
 
 fn project_row(r: &rusqlite::Row) -> rusqlite::Result<ProjectRow> {
     let homes: String = r.get(7)?;
@@ -168,6 +194,8 @@ fn repo_row(r: &rusqlite::Row) -> rusqlite::Result<RepoRow> {
         base_branch: r.get(5)?,
         description: r.get(6)?,
         created_at: r.get(7)?,
+        id: r.get(8)?,
+        settings: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
     })
 }
 
@@ -271,7 +299,7 @@ impl Registry {
 
     pub fn repos(&self, project_id: &str) -> Result<Vec<RepoRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {REPO_COLUMNS} FROM repos WHERE project_id = ?1 ORDER BY name"
+            "SELECT {REPO_COLUMNS} FROM repos WHERE project_id = ?1 ORDER BY id"
         ))?;
         let rows = stmt.query_map([project_id], repo_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -338,8 +366,7 @@ impl Registry {
         let store_dir = paths::project_data_dir(&config.project_id, &repo.common_dir)?;
         let folder = top
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
+            .map(|n| repo_name_from(&n.to_string_lossy()))
             .unwrap_or_else(|| "project".to_string());
         let now = ids::now_ms();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -423,6 +450,78 @@ impl Registry {
         Ok(())
     }
 
+    /// Adds a repository to a project. Slice 6.3 offers it as `repo_add` and
+    /// `eom repo add`; until then it's for tests and the library.
+    pub fn add_repo(&self, project_id: &str, new: &NewRepo) -> Result<RepoRow> {
+        let repo = Repo::discover(&new.path)
+            .with_context(|| format!("{} isn't a git repository", new.path.display()))?;
+        let common = key(&repo.common_dir);
+        let top = repo
+            .main_toplevel
+            .clone()
+            .unwrap_or_else(|| repo.toplevel.clone());
+        if !crate::project::valid_repo_name(&new.name) {
+            bail!(
+                "`{}` can't name a repository: use letters, digits, - and _, starting with a letter",
+                new.name
+            );
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            if self.project(project_id)?.is_none() {
+                bail!("there's no project {project_id}");
+            }
+            if let Some((p, r)) = self.repo_by_common_dir(&repo.common_dir)? {
+                bail!(
+                    "{} is the repository {} of the project {} already",
+                    top.display(),
+                    r.name,
+                    p.name
+                );
+            }
+            let taken: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM repos WHERE project_id = ?1 AND name = ?2)",
+                params![project_id, new.name],
+                |r| r.get(0),
+            )?;
+            if taken {
+                bail!("the project has a repository named {} already", new.name);
+            }
+            let base = new
+                .base_branch
+                .clone()
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| repo.default_branch());
+            self.conn.execute(
+                "INSERT INTO repos (project_id, name, path, common_dir, github_repo, base_branch,
+                    description, settings, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    project_id,
+                    new.name,
+                    top.to_string_lossy(),
+                    common,
+                    new.github_repo,
+                    base,
+                    new.description,
+                    serde_json::to_string(&new.settings)?,
+                    ids::now_ms()
+                ],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.repo_by_common_dir(&repo.common_dir)?
+            .map(|(_, r)| r)
+            .ok_or_else(|| anyhow!("the repository wasn't added"))
+    }
+
     /// `base`, or `base-2`, `base-3`, … whichever no project has.
     fn free_name(&self, base: &str) -> Result<String> {
         let mut name = base.to_string();
@@ -440,6 +539,39 @@ impl Registry {
             name = format!("{base}-{n}");
         }
     }
+}
+
+/// A repository name made from a folder's name: other characters become
+/// `-`, and a name that doesn't start with a letter gets `repo-` in front.
+pub fn repo_name_from(folder: &str) -> String {
+    let mut name: String = folder
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        name = format!("repo-{name}");
+        name.truncate(40);
+    }
+    name
+}
+
+/// A repository to add to a project.
+#[derive(Debug, Clone, Default)]
+pub struct NewRepo {
+    pub name: String,
+    pub path: PathBuf,
+    pub description: String,
+    pub github_repo: Option<String>,
+    /// Default: the repository's default branch.
+    pub base_branch: Option<String>,
+    pub settings: RepoSettings,
 }
 
 /// Whether a store folder is one the registry already records.

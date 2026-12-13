@@ -272,6 +272,25 @@ impl Repo {
         Repo { _tmp: tmp, dir }
     }
 
+    /// A repository whose first commit holds `files`, with no EO Mini set
+    /// up: one a project gains with `eom repo add` (phase 6).
+    pub fn plain(name: &str, files: &[(&str, &str)]) -> Repo {
+        shared();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), format!("{name}\n")).unwrap();
+        for (path, body) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "first"]);
+        Repo { _tmp: tmp, dir }
+    }
+
     pub fn engine(&self) -> Engine {
         let Found::Project(p) = Project::find(&self.dir) else {
             panic!("not a project");

@@ -49,15 +49,18 @@ pub struct ItemCreateParams {
     /// More detail, if any.
     #[serde(default)]
     pub body: Option<String>,
-    /// The pipeline's file name without .yaml. Defaults to project.yaml's default_pipeline.
+    /// The pipeline's file name without .yaml. Defaults to the repository's default_pipeline.
     #[serde(default)]
     pub pipeline: Option<String>,
     /// Any string unique to this request; repeating a call with the same one returns the item made the first time.
     #[serde(default)]
     pub request_id: Option<String>,
-    /// Keys of items this one waits on.
+    /// Keys of items this one waits on, in any repository of the project.
     #[serde(default)]
     pub blocked_by: Vec<String>,
+    /// The repository the item is worked in, by its name in the project. Needed when the project has more than one; project_status lists them.
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -375,6 +378,7 @@ impl Server {
                 request_id: p.request_id,
                 blocked_by: p.blocked_by,
                 driver_id: driver,
+                repo: p.repo,
             })?;
             Ok(serde_json::to_value(created)?)
         })
