@@ -63,6 +63,10 @@ fn to_watch(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, file: &str
     wait_for_step(engine, key, "mark-ready");
     decide(engine, key, "ready");
     wait_for_step(engine, key, "watch-pr");
+    // The first watch may still be running. Every fake `gh` call writes the
+    // fake GitHub's state back, so a test that changes it now can be undone
+    // by that watch's last call (seen on Windows, where it's slower).
+    run_now(engine, key, "watch");
 }
 
 #[test]
@@ -103,36 +107,12 @@ fn each_item_is_worked_in_its_own_repository() {
     gh_api.merge(1);
     run_now(&engine, &a.key, "watch");
     wait_for_jobs(&engine, &a.key);
-    if engine.item(&a.key).unwrap().state != "done" {
-        let detail = engine.detail(&a.key).unwrap();
-        let logs: Vec<String> = detail
-            .jobs
-            .iter()
-            .filter(|j| j.kind == "watch")
-            .map(|j| {
-                let log = eom::jobs::log_path(&engine.data_dir, &j.id);
-                format!(
-                    "{} {}: {}",
-                    j.id,
-                    log.display(),
-                    std::fs::read_to_string(&log).unwrap_or_default()
-                )
-            })
-            .collect();
-        let gh = std::process::Command::new("gh")
-            .args(["api", "repos/acme/app/pulls/1"])
-            .current_dir(&api.dir)
-            .output()
-            .unwrap();
-        panic!(
-            "{} isn't done.\nfake PR: {}\ngh in the API repo: {} {}\nwatch logs: {logs:#?}\n{}",
-            a.key,
-            gh_api.pr(1),
-            String::from_utf8_lossy(&gh.stdout),
-            String::from_utf8_lossy(&gh.stderr),
-            serde_json::to_string_pretty(&detail).unwrap()
-        );
-    }
+    assert_eq!(
+        engine.item(&a.key).unwrap().state,
+        "done",
+        "{}",
+        serde_json::to_string_pretty(&engine.detail(&a.key).unwrap()).unwrap()
+    );
 
     // The second starts once the first is merged, in the web repository,
     // on the shipped `delivery` with the registry's test command.
