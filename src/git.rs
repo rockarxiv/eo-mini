@@ -32,7 +32,10 @@ pub fn try_run(dir: &Path, args: &[&str]) -> Option<String> {
 
 fn command(dir: &Path) -> Command {
     let mut c = Command::new("git");
-    c.current_dir(dir)
+    // git never reads this process's stdin: under `eom mcp` it is the
+    // client's pipe (see `is_ignored`).
+    c.stdin(std::process::Stdio::null())
+        .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -110,9 +113,15 @@ impl Repo {
 
     /// Whether git ignores `path` (relative to the top of the working tree).
     pub fn is_ignored(&self, path: &str) -> bool {
+        // Not `status()`, which would hand git this process's stdin and
+        // stdout: under `eom mcp` those are the client's pipe, and on
+        // Windows starting a child with a pipe another thread is reading
+        // blocks until that read ends, which it never does.
         command(&self.toplevel)
             .args(["check-ignore", "-q", "--", path])
-            .status()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status)
             .map(|s| s.success())
             .unwrap_or(false)
     }
