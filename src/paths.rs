@@ -196,11 +196,10 @@ mod write_atomic_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_missing_path_is_made_canonical_through_its_existing_part() {
         let dir = tempfile::tempdir().unwrap();
