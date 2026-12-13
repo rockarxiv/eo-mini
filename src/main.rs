@@ -257,6 +257,16 @@ enum ScriptCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Run the working tree's copy of a project script once on a sample input, as a job would.
+    Test {
+        /// The script's name, as a step's `run:` names it.
+        name: String,
+        /// A JSON file to use as its input instead of the sample.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1177,6 +1187,44 @@ fn main() -> ExitCode {
                         }
                     }
                     ExitCode::SUCCESS
+                }
+                ScriptCommand::Test { name, input, json } => {
+                    let input = match input
+                        .map(|p| {
+                            std::fs::read_to_string(&p)
+                                .map_err(anyhow::Error::from)
+                                .map_err(|e| e.context(format!("can't read {}", p.display())))
+                                .and_then(|t| {
+                                    serde_json::from_str::<serde_json::Value>(&t).map_err(|e| {
+                                        anyhow::Error::from(e)
+                                            .context(format!("{} isn't valid JSON", p.display()))
+                                    })
+                                })
+                        })
+                        .transpose()
+                    {
+                        Ok(i) => i,
+                        Err(e) => return fail(e),
+                    };
+                    let engine = match current_exe().and_then(|bin| Engine::open(project, bin)) {
+                        Ok(e) => e,
+                        Err(e) => return fail(e),
+                    };
+                    match jobs::test_script(&engine, &name, input) {
+                        Ok(t) => {
+                            if json {
+                                print_json(&t);
+                            } else {
+                                println!("{}", t.message());
+                            }
+                            if t.declared {
+                                ExitCode::SUCCESS
+                            } else {
+                                ExitCode::from(1)
+                            }
+                        }
+                        Err(e) => fail(e),
+                    }
                 }
             }
         }

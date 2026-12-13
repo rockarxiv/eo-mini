@@ -48,6 +48,7 @@ pub const ENTRY_KINDS: &[&str] = &[
     "secret_finding",    // a scan found something that looks like a secret
     "pr_comments",       // new pull request comments
     "publish_blocked",   // publish found a secret or a large file before pushing
+    "script_text",       // a project script reported text from outside the project
 ];
 
 /// The placeholders a brief template may use.

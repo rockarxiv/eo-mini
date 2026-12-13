@@ -581,6 +581,52 @@ fn show_raw(top: &Path, spec: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// What a project script reads on stdin (docs/scripts.md). Only these
+/// fields are promised; EO Mini's own scripts read a larger input.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Input {
+    /// The script's name.
+    pub script: String,
+    /// The pipeline step that runs it.
+    pub step: String,
+    pub item: InputItem,
+    /// The repository's main checkout.
+    pub repo: PathBuf,
+    /// The item's worktree, once the `worktree` step made it.
+    pub worktree: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub base_branch: String,
+    /// The base branch commit the item's branch started from.
+    pub base_commit: Option<String>,
+    /// The newest commit EO Mini's checks passed on.
+    pub last_verified_commit: Option<String>,
+    /// The newest commit EO Mini pushed.
+    pub pushed_commit: Option<String>,
+    pub github_repo: Option<String>,
+    pub pr: Option<InputPr>,
+    /// For a watch script: the `state` it answered last time, else null.
+    #[serde(default)]
+    pub state: serde_json::Value,
+    /// The secrets the manifest declares, added as the job starts; never
+    /// stored with the job.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputItem {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputPr {
+    pub number: i64,
+    pub url: Option<String>,
+    pub state: Option<String>,
+}
+
 /// Writes the kept program to `<data>/scripts/<hash>/<program>`, readable and
 /// runnable only by this account, and returns its path. An existing copy is
 /// reused only when its content matches.

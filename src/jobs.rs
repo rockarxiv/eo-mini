@@ -150,11 +150,35 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         serde_json::from_str(&spec).context("the job's spec can't be read")?;
     let script = spec["script"].as_str().unwrap_or_default().to_string();
     let version = spec["version"].as_u64().unwrap_or(0);
+    // A project script runs from the copy the item's rules keep, checked
+    // against the hash recorded when the job was queued (docs/scripts.md).
+    let custom = match spec.get("custom").filter(|c| c.is_object()) {
+        Some(c) => match prepare_custom(&store, &data_dir, &script, c, &spec["input"]) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let res = JobResult::failure(id, format!("{e:#}"));
+                paths::write_atomic(
+                    &result_path(&data_dir, id),
+                    &serde_json::to_string(&res).expect("serializing a job result"),
+                )?;
+                return Ok(res);
+            }
+        },
+        None => None,
+    };
+    let label = match &custom {
+        Some(_) => format!("the project script {script}"),
+        None => format!("eom:{script}@{version}"),
+    };
     // The secrets the script declares go in with its input, never into the
     // job's stored spec, and its output is redacted with their values.
-    let declared: &[&str] = crate::scripts::shipped(&script, version as u32)
-        .map(|m| m.secrets)
-        .unwrap_or(&[]);
+    let declared: Vec<String> = match &custom {
+        Some(c) => c.secrets.clone(),
+        None => crate::scripts::shipped(&script, version as u32)
+            .map(|m| m.secrets.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default(),
+    };
+    let declared: Vec<&str> = declared.iter().map(String::as_str).collect();
     let mut input_value = spec["input"].clone();
     let mut secret_values: Vec<String> = Vec::new();
     if !declared.is_empty() {
@@ -163,7 +187,7 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
             project_id: store.meta("project_id")?.unwrap_or_default(),
             data_dir: data_dir.clone(),
         }
-        .values(declared)?;
+        .values(&declared)?;
         secret_values = secrets.values().cloned().collect();
         input_value["secrets"] = serde_json::json!(secrets);
     }
@@ -171,7 +195,19 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     let input = input_value.to_string();
     let limit = Duration::from_secs(limit.unwrap_or(3600).max(1) as u64);
 
-    let res = match run_script(eom_bin, &format!("{script}@{version}"), &input, limit) {
+    let cmd = match &custom {
+        Some(c) => {
+            let mut cmd = crate::custom::command(&c.program)?;
+            cmd.current_dir(&c.cwd);
+            cmd
+        }
+        None => {
+            let mut cmd = Command::new(eom_bin);
+            cmd.args(["script-run", &format!("{script}@{version}")]);
+            cmd
+        }
+    };
+    let res = match run_script(cmd, &label, &input, limit) {
         Ok((status, stdout, stderr)) => match serde_json::from_str::<Output>(stdout.trim()) {
             Ok(out) => JobResult {
                 job: id.to_string(),
@@ -191,7 +227,7 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
                 exit_status: status,
                 output: None,
                 error: Some(format!(
-                    "eom:{script}@{version} gave no result{}",
+                    "{label} gave no result{}",
                     if stderr.trim().is_empty() {
                         String::new()
                     } else {
@@ -213,20 +249,62 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     Ok(res)
 }
 
-/// Runs `eom script-run <script>` with `input` on stdin, within `limit`.
-fn run_script(
-    eom_bin: &Path,
+/// A project script, ready to run.
+struct Prepared {
+    program: PathBuf,
+    cwd: PathBuf,
+    secrets: Vec<String>,
+}
+
+/// Finds the item's kept copy of a project script, checks its hash, and
+/// writes it out to run.
+fn prepare_custom(
+    store: &Store,
+    data_dir: &Path,
     script: &str,
+    custom: &serde_json::Value,
+    input: &serde_json::Value,
+) -> Result<Prepared> {
+    let snapshot = custom["snapshot"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("the job doesn't name the item's rules"))?;
+    let rules = crate::snapshot::load(store.conn(), snapshot)?;
+    let kept = rules
+        .custom_scripts
+        .get(script)
+        .ok_or_else(|| anyhow!("the item's rules don't hold the project script {script}"))?;
+    if custom["hash"].as_str() != Some(kept.hash.as_str()) {
+        bail!("the project script {script} in the item's rules doesn't match the job's hash");
+    }
+    let manifest = kept.parsed()?;
+    let program = crate::custom::materialize(data_dir, kept)?;
+    let worktree = input["worktree"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let cwd = worktree
+        .or_else(|| input["repo"].as_str().map(PathBuf::from))
+        .ok_or_else(|| anyhow!("the job's input names no folder to run in"))?;
+    Ok(Prepared {
+        program,
+        cwd,
+        secrets: manifest.secrets,
+    })
+}
+
+/// Runs `cmd` with `input` on stdin, within `limit`.
+fn run_script(
+    mut cmd: Command,
+    label: &str,
     input: &str,
     limit: Duration,
 ) -> Result<(Option<i32>, String, String)> {
-    let mut child = Command::new(eom_bin)
-        .args(["script-run", script])
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("can't start {}", eom_bin.display()))?;
+        .with_context(|| format!("can't start {label}"))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let input = input.to_string();
     let writer = std::thread::spawn(move || {
@@ -253,15 +331,30 @@ fn run_script(
             let _ = child.kill();
             let _ = child.wait();
             bail!(
-                "eom:{script} ran past its {}-second limit and was stopped",
+                "{label} ran past its {}-second limit and was stopped",
                 limit.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let _ = writer.join();
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    // A process the script left running in the background can hold its
+    // output open; don't wait on it past a moment.
+    let grace = Instant::now() + Duration::from_secs(2);
+    while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let take = |h: std::thread::JoinHandle<String>| {
+        if h.is_finished() {
+            h.join().unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let stdout = take(out_reader);
+    let stderr = take(err_reader);
+    if writer.is_finished() {
+        let _ = writer.join();
+    }
     Ok((status.code(), stdout, stderr))
 }
 
@@ -370,4 +463,136 @@ pub fn wait(data_dir: &Path, id: &str, timeout: Duration) -> Result<Waited> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// What `eom script test` saw.
+#[derive(Debug, Clone, Serialize)]
+pub struct Tested {
+    pub script: String,
+    pub hash: String,
+    pub exit_status: Option<i32>,
+    pub output: Option<Output>,
+    pub error: Option<String>,
+    /// Whether the result is one the manifest declares.
+    pub declared: bool,
+}
+
+impl Tested {
+    pub fn message(&self) -> String {
+        match (&self.output, &self.error) {
+            (Some(o), _) if self.declared => {
+                let mut s = format!("{} answered `{}`.", self.script, o.result);
+                if let Some(c) = &o.comment {
+                    s.push(' ');
+                    s.push_str(c);
+                }
+                s
+            }
+            (Some(o), _) => format!(
+                "{} answered `{}`, which its manifest doesn't declare, so an item would take it as `failed`.",
+                self.script, o.result
+            ),
+            (None, Some(e)) => format!("{} didn't give a result: {e}", self.script),
+            (None, None) => format!("{} didn't give a result.", self.script),
+        }
+    }
+}
+
+/// `eom script test`: runs the working tree's copy of a project script once,
+/// with a sample input (or `input`), its declared secrets and its time limit,
+/// as a job would, but for no item.
+pub fn test_script(
+    engine: &crate::engine::Engine,
+    name: &str,
+    input: Option<serde_json::Value>,
+) -> Result<Tested> {
+    let eom_dir = &engine.project.eom_dir;
+    let kept = crate::custom::in_tree(eom_dir).remove(name).ok_or_else(|| {
+        anyhow!("there's no eom/scripts/{name}.yaml with a program that reads; `eom script list` shows the project's scripts")
+    })?;
+    let manifest = kept
+        .parsed()
+        .with_context(|| format!("eom/scripts/{name}.yaml"))?;
+    if let Some(p) = crate::custom::check(name, &manifest, Some(kept.content.as_bytes()))
+        .into_iter()
+        .find(|p| !p.warning)
+    {
+        bail!(
+            "eom/scripts/{name}.yaml has problems; run `eom validate`. First: {} [{}]",
+            p.message,
+            p.code
+        );
+    }
+    let program = crate::custom::materialize(&engine.data_dir, &kept)?;
+    let config = &engine.project.config;
+    let mut input = match input {
+        Some(v) => v,
+        None => serde_json::to_value(crate::custom::Input {
+            script: name.to_string(),
+            step: "test".to_string(),
+            item: crate::custom::InputItem {
+                key: format!("{}-0", config.key_prefix),
+                title: "A sample item for eom script test".to_string(),
+                body: String::new(),
+            },
+            repo: engine.main_toplevel(),
+            base_branch: config.base_branch.clone(),
+            github_repo: config.github_repo.clone(),
+            ..Default::default()
+        })?,
+    };
+    let declared: Vec<&str> = manifest.secrets.iter().map(String::as_str).collect();
+    let secrets = engine.secrets().values(&declared)?;
+    let secret_values: Vec<String> = secrets.values().cloned().collect();
+    if !secrets.is_empty() {
+        input["secrets"] = serde_json::json!(secrets);
+    }
+    let cwd = input["worktree"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| engine.main_toplevel());
+    let mut cmd = crate::custom::command(&program)?;
+    cmd.current_dir(&cwd);
+    let label = format!("the project script {name}");
+    let limit = Duration::from_secs(manifest.time_limit_secs().max(1));
+    let mut tested = Tested {
+        script: name.to_string(),
+        hash: kept.hash.clone(),
+        exit_status: None,
+        output: None,
+        error: None,
+        declared: false,
+    };
+    match run_script(cmd, &label, &input.to_string(), limit) {
+        Ok((status, stdout, stderr)) => {
+            tested.exit_status = status;
+            match serde_json::from_str::<Output>(stdout.trim()) {
+                Ok(out) => {
+                    tested.declared = manifest.answers().contains(&out.result);
+                    tested.output = Some(Output {
+                        state: crate::scan::redact_json(&out.state, &secret_values),
+                        result: out.result,
+                        comment: out.comment.map(|c| crate::scan::redact(&c, &secret_values)),
+                        entry: crate::scan::redact_json(&out.entry, &secret_values),
+                    });
+                }
+                Err(_) => {
+                    tested.error = Some(format!(
+                        "it wrote no JSON result on stdout{}",
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; it said: {}",
+                                crate::scan::redact(&shipped::tail(&stderr, 1000), &secret_values)
+                            )
+                        }
+                    ))
+                }
+            }
+        }
+        Err(e) => tested.error = Some(format!("{e:#}")),
+    }
+    Ok(tested)
 }

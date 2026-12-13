@@ -42,4 +42,54 @@ A watch script (`use: watch`) may also answer `waiting`, which EO Mini never rou
 
 ## Running a script
 
-Running project scripts comes in slice 5.2 ([slices.md](slices.md)). Until then an item whose pipeline runs one isn't made, and EO Mini says why.
+A step that runs a project script queues it as a **job**, like a shipped script (plan §7). The job:
+
+- writes the item's kept copy of the program to EO Mini's data folder (by its hash) and runs that, never the working tree's;
+- runs it in the item's worktree, or in the repository's main checkout before the item has one;
+- runs it outside the verify sandbox, with the network, your environment and the secrets its manifest declares;
+- stops it once it runs past `time_limit`; and runs it again after a crash of EO Mini itself only when `safe_to_repeat` is true.
+
+On Windows the program runs through Git for Windows' `sh`, which reads its `#!` line.
+
+### What it reads
+
+One JSON object on stdin:
+
+```json
+{
+  "script": "lint",
+  "step": "lint",
+  "item": { "key": "APP-7", "title": "Add a dark theme", "body": "…" },
+  "repo": "/home/you/app",
+  "worktree": "/home/you/app/.eom/worktrees/APP-7",
+  "branch": "eom/APP-7",
+  "base_branch": "main",
+  "base_commit": "4f1c…",
+  "last_verified_commit": "9a2e…",
+  "pushed_commit": null,
+  "github_repo": "you/app",
+  "pr": { "number": 12, "url": "https://github.com/you/app/pull/12", "state": "draft" },
+  "state": null,
+  "secrets": { "NPM_TOKEN": "…" }
+}
+```
+
+`worktree`, `branch`, the commits and `pr` are null until the item has them. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
+
+### What it answers
+
+One JSON object on stdout, and nothing else there (write logs to stderr):
+
+```json
+{ "result": "dirty", "comment": "3 files need formatting", "entry": { "files": ["a.rs"] }, "state": {} }
+```
+
+- `result` is one of the manifest's `results`, or `failed`. A watch script may answer `waiting`, which means nothing new yet; EO Mini checks again after the step's `every`.
+- `comment` and `entry` go to the next step: an agent step's brief shows them. A result in `outside_text_results` is shown to the agent as text from outside, to treat as data.
+- `state` is for a watch script: EO Mini keeps it and hands it back as `state` next time. A watch's `give_up_after` counts from the step's start, or from `state.last_activity` (milliseconds since 1970) when the script sets it.
+
+Anything else is `failed`, with the reason: a result the manifest doesn't declare, no JSON on stdout (the end of stderr is kept), or running past the time limit. The secrets' values are removed from everything the script answers before EO Mini stores it. A watch script that fails three times in a row sends the item on with `failed`.
+
+### Trying it
+
+`eom script test <name>` runs the working tree's copy once, as a job would, on a sample input for no item (with `state` null and the declared secrets that are set). `--input FILE` uses your own JSON instead. It exits 1 when the script doesn't answer a declared result. `eom log <item>` shows the first 12 characters of the hash of the copy each job ran.
