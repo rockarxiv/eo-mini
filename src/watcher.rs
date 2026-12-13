@@ -28,6 +28,34 @@ pub const NO_WORK_RULE: &str = "No work for the scheduled tick. Stop here.";
 pub const WAITING_RULE: &str = "Nothing for the scheduled tick on this item now. Stop here.";
 pub const IDLE_RULE: &str = "Nothing for the scheduled tick. Stop here.";
 
+/// What `poll` found for the scheduled tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollState {
+    /// Nothing to do, and the round's checks ran.
+    Idle,
+    /// Another tick is working on the project.
+    Busy,
+    /// Workers to spawn or questions to offer.
+    Work,
+    /// The round's checks failed: the project isn't known to be idle.
+    Degraded,
+}
+
+/// The rule for a round whose checks failed: the person hears about it in
+/// the tick's reply, never a quiet "no work".
+pub fn degraded_rule(error: &str, work: bool) -> String {
+    let mut rule = format!(
+        "EO Mini couldn't run this round's checks: {error}. End your reply by telling the person this, and that `eom doctor` in the repository shows more."
+    );
+    if work {
+        rule.push_str(
+            " There is also work: call next with driver watcher and follow its answer first.",
+        );
+    }
+    rule
+}
+
 /// How long after a tick offered a decision a later tick offers it again,
 /// when it's still unanswered; doubled after each offer, up to `REOFFER_MAX_MS`.
 pub const REOFFER_FIRST_MS: i64 = 60 * 60 * 1000;
@@ -236,8 +264,9 @@ impl Engine {
         let ticked = self.tick();
         let now = self.now();
         let mut out = json!({ "contract": crate::contract::CONTRACT });
-        if let Err(e) = &ticked {
-            out["tick_error"] = json!(format!("{e:#}"));
+        let tick_error = ticked.as_ref().err().map(|e| format!("{e:#}"));
+        if let Some(e) = &tick_error {
+            out["tick_error"] = json!(e);
         }
         if self.watcher_claim_holder(None, now)?.is_some_and(|h| {
             // A tick in this same process holds it: that's us, not another.
@@ -245,6 +274,7 @@ impl Engine {
         }) {
             out["work"] = json!(false);
             out["busy"] = json!(true);
+            out["state"] = json!(PollState::Busy);
             out["rule"] = json!(BUSY_RULE);
             return Ok(out);
         }
@@ -272,11 +302,16 @@ impl Engine {
         out["work"] = json!(work);
         out["items"] = Value::Array(items);
         out["open_decisions"] = json!(self.watcher_open_decisions(now)?);
-        out["rule"] = json!(if work {
-            "Call next with driver watcher and follow its answer."
-        } else {
-            NO_WORK_RULE
-        });
+        let (state, rule) = match (&tick_error, work) {
+            (Some(e), _) => (PollState::Degraded, degraded_rule(e, work)),
+            (None, true) => (
+                PollState::Work,
+                "Call next with driver watcher and follow its answer.".to_string(),
+            ),
+            (None, false) => (PollState::Idle, NO_WORK_RULE.to_string()),
+        };
+        out["state"] = json!(state);
+        out["rule"] = json!(rule);
         Ok(out)
     }
 

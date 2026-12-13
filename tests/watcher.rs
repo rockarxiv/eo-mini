@@ -304,3 +304,32 @@ fn a_question_a_tick_never_delivered_is_offered_again() {
     assert_eq!(p["work"], false, "{p}");
     assert_eq!(p["open_decisions"], json!([]), "{p}");
 }
+
+#[test]
+fn a_round_whose_checks_fail_is_degraded_not_idle() {
+    let repo = Repo::new(&[]);
+    let mut t = tick(&repo.dir);
+    let p = call(&mut t, "poll", json!({}));
+    assert_eq!(p["state"], "idle", "{p}");
+    assert_eq!(p["work"], false, "{p}");
+
+    // An item whose rules can't be read: the round's checks fail on it.
+    let mut owner = Chat::open(&repo.dir);
+    let key = create(&mut owner, "hold");
+    owner.close();
+    repo.engine()
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET state = 'blocked', pipeline = 'gone' WHERE key = ?1",
+            [&key],
+        )
+        .unwrap();
+    let p = call(&mut t, "poll", json!({}));
+    assert_eq!(p["state"], "degraded", "{p}");
+    assert!(p["tick_error"].is_string(), "{p}");
+    let rule = p["rule"].as_str().unwrap();
+    assert_ne!(rule, eom::watcher::NO_WORK_RULE, "{p}");
+    assert!(rule.contains("couldn't run this round's checks"), "{p}");
+    assert!(rule.contains("eom doctor"), "{p}");
+}

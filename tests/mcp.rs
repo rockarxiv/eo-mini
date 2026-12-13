@@ -343,3 +343,66 @@ fn the_minimal_pipeline_runs_through_next_brief_and_submit() {
     let log = text(&eom(&repo.dir, &["log", "APP-1"]));
     assert!(log.contains("verified"), "{log}");
 }
+
+#[test]
+fn item_detail_and_project_status_only_read() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let new = |title: &str, blocked_by: Vec<String>| {
+        engine
+            .create_item(&eom::engine::NewItem {
+                title: title.into(),
+                blocked_by,
+                ..eom::engine::NewItem::default()
+            })
+            .unwrap()
+            .key
+    };
+    let first = new("Add a greeting", vec![]);
+    // The first item's worktree job ticks once when it exits; let it, so
+    // that nothing but the calls below can move the items on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while job_states(&engine, &first)
+        .iter()
+        .any(|(_, s)| s == "queued" || s == "running")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first job never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let key = new("Add a farewell", vec![first.clone()]);
+    // The blocker ends; the next tick would start the blocked item.
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET state = 'done', outcome = 'success', step = NULL WHERE key = ?1",
+            [&first],
+        )
+        .unwrap();
+    let state = || engine.item(&key).unwrap().state;
+    assert_eq!(state(), "blocked");
+
+    // Reads never start it.
+    let mut c = Client::start(&repo.dir);
+    assert_eq!(state(), "blocked", "after start");
+    for _ in 0..3 {
+        let (v, err) = c.call("item_detail", json!({ "key": key }));
+        assert!(!err, "{v}");
+        assert_eq!(v["key"], key.as_str(), "{v}");
+        assert_eq!(state(), "blocked", "after item_detail");
+        let (v, err) = c.call("project_status", json!({}));
+        assert!(!err, "{v}");
+    }
+    assert_eq!(state(), "blocked");
+    assert!(job_states(&engine, &key).is_empty());
+
+    // A driving call does.
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_eq!(state(), "open");
+    assert!(!job_states(&engine, &key).is_empty());
+}

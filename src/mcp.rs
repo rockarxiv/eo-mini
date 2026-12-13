@@ -535,7 +535,8 @@ impl Server {
     }
 
     /// Runs `f` on a fresh engine, off the async thread, after a tick, and
-    /// counts the call as `tool`'s in this run's `host_runs` row.
+    /// counts the call as `tool`'s in this run's `host_runs` row. For the
+    /// tools that move items on; a read uses `read_engine`.
     async fn with_engine<F>(
         &self,
         tool: &'static str,
@@ -545,11 +546,41 @@ impl Server {
     where
         F: FnOnce(&Server, &Engine) -> Result<Value> + Send + 'static,
     {
+        self.run_engine(tool, meta, true, f).await
+    }
+
+    /// As `with_engine`, without the tick: a read only looks, and never
+    /// finishes, starts or routes anything (a due job stays queued until a
+    /// driving call or the timer).
+    async fn read_engine<F>(
+        &self,
+        tool: &'static str,
+        meta: Option<RequestMetaObject>,
+        f: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(&Server, &Engine) -> Result<Value> + Send + 'static,
+    {
+        self.run_engine(tool, meta, false, f).await
+    }
+
+    async fn run_engine<F>(
+        &self,
+        tool: &'static str,
+        meta: Option<RequestMetaObject>,
+        drive: bool,
+        f: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(&Server, &Engine) -> Result<Value> + Send + 'static,
+    {
         let me = self.clone();
         let out = tokio::task::spawn_blocking(move || -> Result<Value> {
             let engine = me.engine()?;
             me.note_call(&engine, tool, meta.as_ref());
-            let _ = engine.tick();
+            if drive {
+                let _ = engine.tick();
+            }
             f(&me, &engine)
         })
         .await
@@ -664,14 +695,14 @@ impl Server {
 
     #[tool(
         name = "item_detail",
-        description = "One item: its step, what it waits on, how it got there, its jobs and its archives.",
+        description = "One item: its step, what it waits on, how it got there, its jobs and its archives. Only reads: it never starts, finishes or routes anything.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn item_detail(
         &self,
         Parameters(p): Parameters<ItemKeyParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine("item_detail", None, move |_, engine| {
+        self.read_engine("item_detail", None, move |_, engine| {
             Ok(serde_json::to_value(engine.detail(&p.key)?)?)
         })
         .await
@@ -679,7 +710,7 @@ impl Server {
 
     #[tool(
         name = "project_status",
-        description = "The project's open items, the decisions waiting for the person, recently ended items and running jobs.",
+        description = "The project's open items, the decisions waiting for the person, recently ended items and running jobs. Only reads: it never starts, finishes or routes anything.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn project_status(&self, meta: RequestMetaObject) -> Result<CallToolResult, McpError> {
@@ -687,7 +718,7 @@ impl Server {
         if !place.set_up {
             return result(Ok(self.without_project(&place)));
         }
-        self.with_engine("project_status", Some(meta), |_, engine| {
+        self.read_engine("project_status", Some(meta), |_, engine| {
             let mut v = serde_json::to_value(engine.status()?)?;
             v["set_up"] = json!(true);
             Ok(v)

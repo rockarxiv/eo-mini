@@ -48,7 +48,7 @@ Create one scheduled task with these settings, or as close as the app allows:
 - **Name:** `EO Mini tick`.
 - **Prompt**, word for word:
 
-  > Call eom.poll. If it reports no work, stop. Otherwise call eom.next with driver watcher and spawn the agent orders it gives, and wait for every worker you spawned before ending. Never ask questions here. If a decision is pending, end your reply with it and its `eom decide` command.
+  > Call eom.poll. If its state is idle or busy, stop. If it is degraded, end your reply with what its rule says to tell the person. If it has work, call eom.next with driver watcher and spawn the agent orders it gives, and wait for every worker you spawned before ending. Never ask questions here. If a decision is pending, end your reply with it and its `eom decide` command.
 
 If you can't create scheduled tasks from this chat, give the person the settings and the prompt above to create it themselves in the app.
 
