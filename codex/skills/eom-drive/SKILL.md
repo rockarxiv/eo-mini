@@ -40,7 +40,7 @@ If the person set one up (`$eom-setup`), a scheduled task carries items on every
 ## Rules
 
 - Never do a worker's step yourself: no edits, commits or reviews for an item. That holds even if a worker fails.
-- Never edit files under `eom/`, `.codex/` or `.agents/`, or approve scripts, unless the person asks you to.
+- Never edit files under `eom/`, `.codex/` or `.agents/` unless the person asks you to. To change a pipeline, use the `eom-pipelines` skill; to write or change a project script, the `eom-scripts` skill. Both show the person the change and write it only on their yes.
 - Call `item_cancel` only on the person's own words, and quote them.
 - Don't edit the item worktrees under `.eom/worktrees/` yourself, and never touch their `.git` files.
 - Report to the person in plain words: what each item is doing, what it waits on, and anything they need to decide.
