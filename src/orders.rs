@@ -586,8 +586,12 @@ impl Engine {
         self.tick_at(now)?;
         let mut answer = self.tx(|| self.next_in_tx(driver, opts, now))?;
         answer["contract"] = json!(CONTRACT);
+        if opts.watcher {
+            answer["open_decisions"] = json!(self.watcher_open_decisions(now)?);
+        }
         answer["pending_decisions"] = if opts.watcher {
-            // A tick reports each question once, in its reply.
+            // The questions this tick puts in its reply now; each is offered
+            // again later while it's unanswered (`open_decisions`).
             Value::Array(
                 answer["items"]
                     .as_array()
@@ -1073,7 +1077,7 @@ impl Engine {
                 let results = serde_json::from_str::<Value>(&results).unwrap_or(Value::Null);
                 let command =
                     crate::watcher::decide_command(&id, &results, worker_question.is_some());
-                if self.report_to_watcher(&id, now)? {
+                if self.offer_to_watcher(&id, now)? {
                     let mut fields = json!({
                         "decision_id": id,
                         "question": question,
@@ -1093,10 +1097,22 @@ impl Engine {
                         ),
                     });
                 }
+                let (last, offers): (Option<i64>, i64) = self.conn().query_row(
+                    "SELECT watcher_reported_at, watcher_offers FROM decisions WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let again = crate::watcher::next_offer_at(last, offers)
+                    .map(ids::format_ms)
+                    .unwrap_or_default();
                 return Ok(Passive {
                     key,
                     state: "waiting",
-                    fields: json!({ "on": format!("the person's answer to a question already reported; they can run {command}") }),
+                    fields: json!({
+                        "on": format!("the person's answer to a question an earlier tick offered; they can run {command}"),
+                        "decision_id": id,
+                        "offered_again_at": again,
+                    }),
                     rule: crate::watcher::WAITING_RULE.to_string(),
                 });
             }

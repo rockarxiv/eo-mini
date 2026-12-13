@@ -1,7 +1,8 @@
 //! The Codex scheduled tick as the watcher driver (slice 3.3, plan §7, §11):
 //! `poll` says whether there's work, `next(driver: "watcher")` carries on
 //! items whose chat is gone or that a chat parked, under one claim, without
-//! taking them over, and reports a pending decision once instead of asking.
+//! taking them over, and offers a pending decision in its reply instead of
+//! asking, again later while it's unanswered.
 
 mod common;
 
@@ -176,7 +177,7 @@ fn a_parked_item_goes_to_the_tick_and_back() {
 }
 
 #[test]
-fn a_tick_reports_a_question_once_and_never_asks() {
+fn a_tick_offers_a_question_and_never_asks() {
     let repo = Repo::new(&[]);
     let mut owner = Chat::open(&repo.dir);
     let key = create(&mut owner, "hold");
@@ -198,14 +199,18 @@ fn a_tick_reports_a_question_once_and_never_asks() {
     );
     assert_eq!(v["pending_decisions"].as_array().unwrap().len(), 1, "{v}");
 
-    // The next tick says nothing more about it.
+    // The next tick, within the hour, doesn't repeat it, but still lists it.
     drop(t);
     let mut t = tick(&repo.dir);
     let p = call(&mut t, "poll", json!({}));
     assert_eq!(p["work"], false, "{p}");
+    assert_eq!(p["open_decisions"].as_array().unwrap().len(), 1, "{p}");
+    assert_eq!(p["open_decisions"][0]["offers"], 1, "{p}");
+    assert_eq!(p["open_decisions"][0]["offer_now"], false, "{p}");
     let v = watcher_next(&mut t);
     assert_eq!(v["kind"], "waiting", "{v}");
     assert_eq!(v["pending_decisions"], json!([]), "{v}");
+    assert_eq!(v["open_decisions"].as_array().unwrap().len(), 1, "{v}");
     assert!(v["on"].as_str().unwrap().contains(&command), "{v}");
 
     // The person answers from the terminal, as the reply told them.
@@ -230,4 +235,72 @@ fn next_takes_only_the_watcher_as_a_driver() {
     let v = watcher_next(&mut c);
     assert_eq!(v["kind"], "idle", "{v}");
     assert_eq!(v["rule"], "Nothing for the scheduled tick. Stop here.");
+}
+
+/// Moves every offer of a decision back by `ms`, as if that much time passed.
+fn age_offers(repo: &Repo, ms: i64) {
+    repo.engine()
+        .store
+        .conn()
+        .execute(
+            "UPDATE decisions SET watcher_reported_at = watcher_reported_at - ?1
+             WHERE watcher_reported_at IS NOT NULL",
+            [ms],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_question_a_tick_never_delivered_is_offered_again() {
+    let repo = Repo::new(&[]);
+    let mut owner = Chat::open(&repo.dir);
+    let key = create(&mut owner, "hold");
+    owner.close();
+
+    // A tick takes the question, then stops before it writes its reply.
+    let mut t = tick(&repo.dir);
+    eventually("the question to reach the tick", || {
+        call(&mut t, "poll", json!({}))["work"] == true
+    });
+    let v = watcher_next(&mut t);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    let id = v["decision_id"].as_str().unwrap().to_string();
+    drop(t);
+
+    // The decision is still open, and listed with when it's offered again.
+    let mut t = tick(&repo.dir);
+    let p = call(&mut t, "poll", json!({}));
+    assert_eq!(p["work"], false, "{p}");
+    let open = &p["open_decisions"][0];
+    assert_eq!(open["decision_id"], id.as_str(), "{p}");
+    assert_eq!(open["item"], key.as_str(), "{p}");
+    assert!(open["next_offer_at"].is_string(), "{p}");
+    drop(t);
+
+    // An hour on, the next tick gets the same decision to put in its reply.
+    age_offers(&repo, 61 * 60 * 1000);
+    let mut t = tick(&repo.dir);
+    let p = call(&mut t, "poll", json!({}));
+    assert_eq!(p["work"], true, "{p}");
+    let v = watcher_next(&mut t);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    assert_eq!(v["decision_id"], id.as_str(), "{v}");
+    drop(t);
+
+    // After the second offer it waits twice as long: an hour isn't enough.
+    age_offers(&repo, 61 * 60 * 1000);
+    let mut t = tick(&repo.dir);
+    assert_eq!(call(&mut t, "poll", json!({}))["work"], false);
+    age_offers(&repo, 60 * 60 * 1000);
+    assert_eq!(call(&mut t, "poll", json!({}))["work"], true);
+    drop(t);
+
+    // Once the person answers, no tick offers it again.
+    let out = eom(&repo.dir, &["decide", &id, "keep"]);
+    assert!(out.status.success(), "{}", text(&out));
+    age_offers(&repo, 48 * 60 * 60 * 1000);
+    let mut t = tick(&repo.dir);
+    let p = call(&mut t, "poll", json!({}));
+    assert_eq!(p["work"], false, "{p}");
+    assert_eq!(p["open_decisions"], json!([]), "{p}");
 }

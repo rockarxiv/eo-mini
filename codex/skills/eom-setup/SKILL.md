@@ -25,7 +25,7 @@ Tell the person what the change lets workers do, and run it only on their yes. `
 
 ## The scheduled tick
 
-EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app checks this repository every 10 minutes: it calls EO Mini's `poll` tool, and only when there's work does it drive the items, as the "watcher". It carries on items whose chat has ended and items a chat parked for it, without taking them over, and it never asks the person anything: a question goes at the end of its reply, in the app's Scheduled inbox, once.
+EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app checks this repository every 10 minutes: it calls EO Mini's `poll` tool, and only when there's work does it drive the items, as the "watcher". It carries on items whose chat has ended and items a chat parked for it, without taking them over, and it never asks the person anything: a question goes at the end of its reply, in the app's Scheduled inbox. EO Mini can't see whether that reply reached the person, so while the question is unanswered a later run offers it again: an hour later, then less and less often, at most once a day.
 
 ### Before you create it
 
@@ -33,7 +33,7 @@ EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app chec
 2. Tell the person what the task does and what it costs, and ask for their go-ahead. Say it in your own words, with these facts:
    - It runs every 10 minutes while the Codex app is open and the computer is awake, in this local project (not a new worktree).
    - Each run is a short chat on a cheap model, even when there's nothing to do; when there is work, its workers run on their own models as usual.
-   - It never asks questions. A decision EO Mini needs shows up once, at the end of a run's reply, with the `eom decide` command to answer it.
+   - It never asks questions. A decision EO Mini needs shows up at the end of a run's reply, with the `eom decide` command to answer it. If it's still unanswered, a later run shows it again (an hour later, then less often, at most once a day).
    - They can pause or delete it in the app's Scheduled view at any time.
 3. Create it only on their yes.
 
