@@ -95,6 +95,9 @@ pub struct RemoteInput {
     /// The last verified commit, which is what gets pushed.
     #[serde(default)]
     pub last_verified: Option<String>,
+    /// The last verified commit when a reviewer approved, for `sync@2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
     /// The last verified commit EO Mini pushed.
     #[serde(default)]
     pub pushed: Option<String>,
@@ -264,6 +267,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("cleanup", 1) => cleanup::run(input),
         ("verify", 1) => verify::run(input),
         ("sync", 1) => sync::run(input),
+        ("sync", 2) => sync::run_v2(input),
         ("ready-pr", 1) => pr::ready(input),
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
@@ -285,6 +289,7 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("cleanup", 1),
     ("verify", 1),
     ("sync", 1),
+    ("sync", 2),
     ("publish", 1),
     ("ready-pr", 1),
     ("reopen-pr", 1),

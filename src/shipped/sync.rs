@@ -1,10 +1,18 @@
-//! `eom:sync@1`: brings the item's branch up to date before a push (plan §5).
+//! `eom:sync@1` and `eom:sync@2`: bring the item's branch up to date before
+//! a push (plan §5).
 //!
 //! It starts from the last verified commit (leftovers in the worktree are
 //! archived first, plan §7), fetches, then merges the PR branch's new commits
 //! (a collaborator's) and the base branch. It merges and never rebases, so a
 //! pushed branch is never rewritten. On a conflict it leaves the merge in
 //! progress, with the markers in the files, for the implementer.
+//!
+//! `sync@2` also binds the reviewer's approval to what goes out: when the
+//! item has an approved commit and the merges changed the item's effective
+//! diff (its changes against the base branch, compared by `git patch-id`),
+//! it answers `review_changed` so the pipeline can send the item back to
+//! review. A merge that only brings in the base branch's unrelated changes
+//! leaves the diff the same and answers `synced`, as before.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -13,13 +21,22 @@ use super::{Input, Output, check_pointer, cleanup, find_admin_dir};
 use crate::git::Safe;
 
 pub fn run(input: &Input) -> Output {
-    match sync(input) {
+    match sync(input, false) {
         Ok(out) => out,
         Err(e) => Output::failed(format!("{e:#}"), json!({})),
     }
 }
 
-fn sync(input: &Input) -> Result<Output> {
+/// `eom:sync@2`: as `sync@1`, and answers `review_changed` when the merges
+/// changed what the reviewer approved.
+pub fn run_v2(input: &Input) -> Output {
+    match sync(input, true) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+fn sync(input: &Input, bind_approval: bool) -> Result<Output> {
     let path = &input.worktree;
     let Some(admin) = find_admin_dir(&input.repo.common_dir, path) else {
         bail!(
@@ -69,13 +86,16 @@ fn sync(input: &Input) -> Result<Output> {
     let mut fetched: Vec<String> = Vec::new();
     let mut rebuilt = Value::Null;
     let mut merge_from: Vec<(String, &'static str)> = Vec::new();
+    let base_ref_for_diff;
     if remote.name.is_empty() {
         let base = format!("refs/heads/{}", remote.base_branch);
+        base_ref_for_diff = base.clone();
         merge_from.push((base, "base"));
     } else {
         let name = &remote.name;
         let base = &remote.base_branch;
         let base_ref = format!("refs/remotes/{name}/{base}");
+        base_ref_for_diff = base_ref.clone();
         let pr_branch = remote.branch(input).to_string();
         let branch_ref = format!("refs/remotes/{name}/{pr_branch}");
         fetch(&wt, name, base, &base_ref)?;
@@ -165,6 +185,26 @@ fn sync(input: &Input) -> Result<Output> {
         merged.push(json!({ "from": short, "what": what, "tip": tip }));
     }
     let commit = wt.run(&["rev-parse", "HEAD"])?;
+    if bind_approval
+        && let Some(approved) = remote.approved.as_deref()
+        && approved != commit
+        && effective_diff(&wt, approved, &base_ref_for_diff)?
+            != effective_diff(&wt, &commit, &base_ref_for_diff)?
+    {
+        return Ok(Output::ok(
+            "review_changed",
+            json!({
+                "commit": commit,
+                "approved": approved,
+                "previous": start,
+                "merged": merged,
+                "archived": archived,
+                "fetched": fetched,
+                "rebuilt": rebuilt,
+                "why": "Bringing the branch up to date changed the item's diff against its base branch since the reviewer approved it, so it needs reviewing again before it goes out.",
+            }),
+        ));
+    }
     Ok(Output::ok(
         "synced",
         json!({
@@ -272,6 +312,63 @@ fn rebuild(
                 .join(", ")
         ),
     })))
+}
+
+/// What `commit` changes against the base branch, as a stable patch id: the
+/// diff from where it meets `base_ref` to `commit`. Two commits with the same
+/// id make the same change, whatever the line numbers around it. A commit
+/// that changes nothing gives an empty id. When the base can't be found,
+/// the commit itself stands in, so any difference counts as a change.
+fn effective_diff(wt: &Safe, commit: &str, base_ref: &str) -> Result<String> {
+    let Some(base) = wt.try_run(&["merge-base", commit, base_ref]) else {
+        return Ok(format!("commit:{commit}"));
+    };
+    let diff = wt
+        .command(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--full-index",
+            "--binary",
+            &base,
+            commit,
+        ])
+        .output()
+        .context("can't run git diff")?;
+    if !diff.status.success() {
+        bail!(
+            "git couldn't diff {commit} against its base: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        );
+    }
+    if diff.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    let mut child = wt
+        .command(&["patch-id", "--stable"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("can't run git patch-id")?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().context("git patch-id has no stdin")?;
+        stdin.write_all(&diff.stdout)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "git patch-id failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // `<patch id> <commit id>`; only the first part describes the change.
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// Fetches one branch of the remote into a remote-tracking ref.

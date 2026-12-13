@@ -31,7 +31,9 @@ Any step that can move back may also route `cycles_exhausted`. A route's target 
 
 `verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
 
-Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
+Shipped scripts: `worktree@1`, `sync@1`, `sync@2`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
+
+`sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only unrelated base branch changes keeps the same diff (compared with `git patch-id`), so it answers `synced`. Items started on `sync@1` keep it and its two results.
 
 ## Failed jobs the driver judges
 

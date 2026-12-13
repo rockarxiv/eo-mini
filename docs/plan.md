@@ -233,10 +233,11 @@ steps:
 
   - id: sync
     kind: script
-    run: eom:sync@1                      # fetch; merge the PR branch's new commits, then the base branch
+    run: eom:sync@2                      # fetch; merge the PR branch's new commits, then the base branch
     verify: [tests]                      # a merge makes a new commit, so it's tested again
     routes:
       synced: publish
+      review_changed: review             # the merge changed what the reviewer approved
       conflict: implement                # merge left in progress; the worker resolves the markers
       verify_failed: implement
       failed: needs-attention

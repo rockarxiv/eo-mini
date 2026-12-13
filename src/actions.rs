@@ -43,6 +43,7 @@ pub const ENTRY_KINDS: &[&str] = &[
     "verify_failed",     // EO Mini's checks failed on the commit
     "changes_requested", // a reviewer asked for changes
     "conflict",          // a merge left conflict markers
+    "review_changed",    // sync changed the diff a reviewer approved
     "checks_failed",     // CI failed on the pull request
     "approved_plan",     // the person approved a planner's plan
     "secret_finding",    // a scan found something that looks like a secret

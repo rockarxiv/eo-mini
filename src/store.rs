@@ -71,6 +71,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V10,
     },
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V11,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -269,6 +273,14 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// The commit a reviewer approved, kept apart from the last one reviewed,
+/// so `sync` can tell when what goes out is no longer what was approved.
+const SCHEMA_V11: &str = r#"
+-- The last verified commit when a reviewer last answered `approved`. NULL
+-- until then, and for items made before this migration.
+ALTER TABLE items ADD COLUMN approved_commit TEXT;
 "#;
 
 /// Slice 6.2: an item belongs to one of its project's repositories (plan §3).
