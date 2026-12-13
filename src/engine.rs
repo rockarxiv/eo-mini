@@ -41,6 +41,8 @@ pub const DEFAULT_WATCH_EVERY_MS: i64 = 600_000;
 pub const DEFAULT_GIVE_UP_MS: i64 = 14 * 24 * 3_600_000;
 /// How many failed checks in a row route a watch step by `failed`.
 pub const WATCH_FAILURES: i64 = 3;
+/// How the job bookkeeping names a project script, apart from shipped ones.
+const CUSTOM_PREFIX: &str = "custom:";
 
 pub struct Engine {
     pub project: Project,
@@ -1017,8 +1019,21 @@ impl Engine {
                     self.recheck_allowed(&item, &step, payload["decision"].as_str())?;
                 }
                 let run = step.run.as_deref().unwrap_or_default();
-                let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
-                    bail!("{run} isn't a script this eom can run");
+                let (name, version) = match scripts::parse_run(run) {
+                    Ok(ScriptRef::Shipped { name, version }) => (name, version),
+                    Ok(ScriptRef::Custom(name)) => {
+                        self.queue_custom(
+                            &item,
+                            &ir.rules,
+                            "script",
+                            &name,
+                            &step.id,
+                            Value::Null,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    Err(_) => bail!("{run} isn't a script this eom can run"),
                 };
                 let item = if result == "new_pr" {
                     self.start_new_pr(&item)?
@@ -1288,12 +1303,7 @@ impl Engine {
     /// Runs the watch step's check script at `at`.
     fn queue_watch(&self, item: &Item, rules: &Rules, step: &Step, at: Option<i64>) -> Result<()> {
         let run = step.run.as_deref().unwrap_or_default();
-        let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(run) else {
-            bail!("{run} isn't a script this eom can run");
-        };
-        let mut input = self.script_input(item, rules, Vec::new(), None)?;
-        let mut remote = self.remote_input(item, rules)?;
-        remote.watch_state = self
+        let watch_state = self
             .conn()
             .query_row(
                 "SELECT state FROM watches WHERE item_id = ?1 AND step = ?2",
@@ -1303,10 +1313,117 @@ impl Engine {
             .optional()?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null);
+        let (name, version) = match scripts::parse_run(run) {
+            Ok(ScriptRef::Shipped { name, version }) => (name, version),
+            Ok(ScriptRef::Custom(name)) => {
+                self.cancel_queued(item.id, "watch")?;
+                self.queue_custom(item, rules, "watch", &name, &step.id, watch_state, at)?;
+                return Ok(());
+            }
+            Err(_) => bail!("{run} isn't a script this eom can run"),
+        };
+        let mut input = self.script_input(item, rules, Vec::new(), None)?;
+        let mut remote = self.remote_input(item, rules)?;
+        remote.watch_state = watch_state;
         input.remote = Some(remote);
         self.cancel_queued(item.id, "watch")?;
         self.queue_job(Some(item.id), "watch", &name, version, &step.id, &input, at)?;
         Ok(())
+    }
+
+    /// Queues a project script (docs/scripts.md): the copy the item's rules
+    /// keep, named by its hash, so an edit made since never reaches it.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_custom(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        kind: &str,
+        name: &str,
+        step: &str,
+        state: Value,
+        not_before: Option<i64>,
+    ) -> Result<String> {
+        let kept = rules.custom_scripts.get(name).ok_or_else(|| {
+            anyhow!(
+                "{}'s rules don't hold the project script `{name}`",
+                item.key
+            )
+        })?;
+        let manifest = kept
+            .parsed()
+            .with_context(|| format!("eom/scripts/{name}.yaml in {}'s rules", item.key))?;
+        let snapshot = item
+            .snapshot_id
+            .ok_or_else(|| anyhow!("{} has no rules recorded", item.key))?;
+        let config = rules.config()?;
+        let github_repo = config
+            .github_repo
+            .clone()
+            .or_else(|| crate::github::origin_slug(&self.project.repo));
+        let input = crate::custom::Input {
+            script: name.to_string(),
+            step: step.to_string(),
+            item: crate::custom::InputItem {
+                key: item.key.clone(),
+                title: item.title.clone(),
+                body: item.body.clone(),
+            },
+            repo: self.main_toplevel(),
+            worktree: item.worktree.clone().map(PathBuf::from),
+            branch: item.branch.clone(),
+            base_branch: config.base_branch.clone(),
+            base_commit: item.base_commit.clone(),
+            last_verified_commit: item.last_verified_commit.clone(),
+            pushed_commit: item.pushed_commit.clone(),
+            github_repo,
+            pr: item.pr_number.map(|number| crate::custom::InputPr {
+                number,
+                url: item.pr_url.clone(),
+                state: item.pr_state.clone(),
+            }),
+            // A watch that hasn't answered yet has an empty state.
+            state: match state {
+                Value::Object(m) if m.is_empty() => Value::Null,
+                s => s,
+            },
+            secrets: Default::default(),
+        };
+        let id = ids::random_id("j_", 12);
+        let spec = json!({
+            "script": name,
+            "step": step,
+            "custom": {
+                "hash": kept.hash,
+                "snapshot": snapshot,
+                "answers": manifest.answers(),
+                "outside_text": manifest.outside_text_results,
+            },
+            "input": input,
+        });
+        let now = self.now();
+        self.conn().execute(
+            "INSERT INTO jobs (id, item_id, kind, spec, state, not_before, safe_to_repeat,
+                time_limit_secs, result_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                item.id,
+                kind,
+                spec.to_string(),
+                not_before,
+                manifest.safe_to_repeat as i64,
+                manifest.time_limit_secs() as i64,
+                jobs::result_path(&self.data_dir, &id).to_string_lossy(),
+                now
+            ],
+        )?;
+        self.event(
+            Some(item.id),
+            "job_queued",
+            json!({ "job": id, "kind": kind, "script": name, "hash": kept.short_hash(), "step": step }),
+        )?;
+        Ok(id)
     }
 
     /// Reads the PR's state at `at` while the item waits at person step `step`.
@@ -2255,12 +2372,26 @@ impl Engine {
         let version = job.spec["version"].as_u64().unwrap_or(0) as u32;
         let step = job.spec["step"].as_str().unwrap_or_default().to_string();
         let manifest = scripts::shipped(&script, version);
+        let custom = job.spec.get("custom").filter(|c| c.is_object());
+        // Project scripts are named apart, so a project script called
+        // `publish` never gets the shipped script's bookkeeping.
+        let script = match custom {
+            Some(_) => format!("{CUSTOM_PREFIX}{script}"),
+            None => script,
+        };
         let (result, comment, entry) = match &res.output {
             Some(o) => {
-                let known = o.result == pipeline::FAILED
-                    || manifest.is_some_and(|m| m.results.contains(&o.result.as_str()))
-                    || (o.result == pipeline::WAITING
-                        && manifest.is_some_and(|m| m.used_as == scripts::Use::Watch));
+                let known = match custom {
+                    Some(c) => c["answers"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|r| r.as_str() == Some(o.result.as_str()))),
+                    None => {
+                        o.result == pipeline::FAILED
+                            || manifest.is_some_and(|m| m.results.contains(&o.result.as_str()))
+                            || (o.result == pipeline::WAITING
+                                && manifest.is_some_and(|m| m.used_as == scripts::Use::Watch))
+                    }
+                };
                 if known {
                     (o.result.clone(), o.comment.clone(), o.entry.clone())
                 } else {
@@ -2316,7 +2447,15 @@ impl Engine {
             if job.kind == "watch"
                 && let Some(item_id) = job.item_id
             {
-                self.finish_watch(item_id, &step, &result, comment.clone(), &entry, &watch_state)?;
+                self.finish_watch(
+                    item_id,
+                    &step,
+                    &result,
+                    comment.clone(),
+                    &entry,
+                    &watch_state,
+                    custom,
+                )?;
             }
             if job.kind == "check"
                 && let Some(item_id) = job.item_id
@@ -2339,6 +2478,7 @@ impl Engine {
     /// handed back, then either checks again later, gives up after
     /// `give_up_after` without activity, or routes the item by what the
     /// script reported. Runs inside a transaction.
+    #[allow(clippy::too_many_arguments)]
     fn finish_watch(
         &self,
         item_id: i64,
@@ -2347,6 +2487,7 @@ impl Engine {
         comment: Option<String>,
         entry: &Value,
         state: &Value,
+        custom: Option<&Value>,
     ) -> Result<()> {
         let item = self.item_by_id(item_id)?;
         if item.state != "open" || item.step.as_deref() != Some(step) || item.parked {
@@ -2382,6 +2523,7 @@ impl Engine {
         )?;
         if let Some(pr_state) = entry["pr_state"].as_str()
             && result != pipeline::FAILED
+            && custom.is_none()
         {
             self.conn().execute(
                 "UPDATE items SET pr_state = ?1 WHERE id = ?2",
@@ -2391,10 +2533,18 @@ impl Engine {
         if let Some(news) = entry["news"].as_array().filter(|n| !n.is_empty()) {
             self.event(
                 Some(item_id),
-                "pr_news",
+                if custom.is_some() {
+                    "watch_news"
+                } else {
+                    "pr_news"
+                },
                 json!({ "step": step, "news": news }),
             )?;
         }
+        let what = match custom {
+            Some(_) => format!("the watch at `{step}`"),
+            None => "the PR".to_string(),
+        };
         if result == pipeline::FAILED {
             let failures: i64 = self.conn().query_row(
                 "UPDATE watches SET failures = failures + 1 WHERE item_id = ?1 AND step = ?2
@@ -2412,7 +2562,7 @@ impl Engine {
                 pipeline::FAILED,
                 "handoff",
                 json!({
-                    "why": format!("checking the PR failed {failures} times in a row"),
+                    "why": format!("checking {what} failed {failures} times in a row"),
                     "comment": comment,
                 }),
             );
@@ -2434,16 +2584,39 @@ impl Engine {
                     pipeline::TIMED_OUT,
                     "handoff",
                     json!({
-                        "why": format!(
-                            "nothing happened on the PR for {}",
-                            s.give_up_after.as_deref().unwrap_or("14d")
-                        ),
+                        "why": match custom {
+                            Some(_) => format!(
+                                "{what} reported nothing new for {}",
+                                s.give_up_after.as_deref().unwrap_or("14d")
+                            ),
+                            None => format!(
+                                "nothing happened on the PR for {}",
+                                s.give_up_after.as_deref().unwrap_or("14d")
+                            ),
+                        },
                         "entry": entry,
                     }),
                 );
             }
             let item = self.item_by_id(item_id)?;
             return self.queue_watch(&item, &ir.rules, &s, Some(now + every));
+        }
+        if let Some(c) = custom {
+            let kind = if c["outside_text"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|r| r.as_str() == Some(result)))
+            {
+                "script_text"
+            } else {
+                "handoff"
+            };
+            return self.route(
+                item_id,
+                step,
+                result,
+                kind,
+                json!({ "comment": comment, "entry": entry }),
+            );
         }
         if matches!(result, "merged" | "merged_unpushed") {
             self.conn().execute(
@@ -2637,8 +2810,10 @@ impl Engine {
                 )?;
             }
         }
+        let custom = script.strip_prefix(CUSTOM_PREFIX);
         let findings: Vec<crate::scan::Finding> = entry
             .get("secret_findings")
+            .filter(|_| custom.is_none())
             .and_then(|f| serde_json::from_value(f.clone()).ok())
             .unwrap_or_default();
         if !findings.is_empty() {
@@ -2670,6 +2845,16 @@ impl Engine {
             return Ok(());
         }
         let kind = match result {
+            _ if custom.is_some() => {
+                if job.spec["custom"]["outside_text"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|r| r.as_str() == Some(result)))
+                {
+                    "script_text"
+                } else {
+                    "handoff"
+                }
+            }
             "conflict" => "conflict",
             "blocked" if script == "reply-pr" => "handoff",
             "blocked" => "publish_blocked",
@@ -2680,6 +2865,7 @@ impl Engine {
             .map(|n| format!("PR #{n}"))
             .unwrap_or_else(|| "The PR".into());
         let why = match result {
+            _ if custom.is_some() => None,
             "blocked" => entry["why"].as_str().map(str::to_string),
             "pr_closed" => Some(format!(
                 "{pr} was closed on GitHub. EO Mini never reopens or replaces it on its own"
@@ -2834,9 +3020,18 @@ impl Engine {
             })?;
             return Ok((changed > 0).then_some(true));
         }
+        // What the runner itself printed before it went says why, when it
+        // printed anything (a script's own output is captured, not logged).
+        let said = fs::read_to_string(jobs::log_path(&self.data_dir, &job.id))
+            .ok()
+            .map(|l| crate::shipped::tail(l.trim(), 500))
+            .filter(|l| !l.is_empty());
         let res = JobResult::failure(
             &job.id,
-            "the job's process is gone and it left no result".to_string(),
+            match said {
+                Some(l) => format!("the job's process is gone and it left no result: {l}"),
+                None => "the job's process is gone and it left no result".to_string(),
+            },
         );
         let finished = self.finish_job(job, &res)?;
         if finished {
@@ -2981,10 +3176,6 @@ fn check_runnable(name: &str, pipeline: &Pipeline, rules: &Rules, in_tree: &Path
                                     p.code
                                 );
                             }
-                            bail!(
-                                "pipeline `{name}` runs the project script `{script}` at `{}`; this eom checks project scripts but runs them only from slice 5.2",
-                                s.id
-                            );
                         }
                     },
                     Err(e) => bail!("pipeline `{name}` at `{}`: {e}", s.id),

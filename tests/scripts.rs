@@ -1,10 +1,16 @@
-//! Slice 5.1: custom script manifests. The proof from docs/slices.md: the
-//! validator checks a manifest with its program, an item's rules keep the
-//! committed copy of a script while the working tree changes, and an item
-//! refuses to start on a script that isn't committed.
+//! Project scripts. Slice 5.1: the validator checks a manifest with its
+//! program, an item's rules keep the committed copy of a script while the
+//! working tree changes, and an item refuses to start on a script that isn't
+//! committed. Slice 5.2: a job runs the item's copy of the script, outside
+//! the sandbox, with its declared secrets and time limit; an answer it
+//! doesn't declare, a crash and a timeout are `failed`; a watch script gets
+//! its state back.
 
 mod common;
 
+use std::io::Write;
+
+use common::work::*;
 use common::*;
 use eom::engine::NewItem;
 
@@ -121,8 +127,7 @@ fn an_item_refuses_a_script_that_isnt_committed() {
     assert!(t.contains("lint (script step)"), "{t}");
     assert!(t.contains("Not committed on main"), "{t}");
 
-    // Once committed, the script is known. Running it comes in slice 5.2,
-    // so for now the item is still refused, with that reason.
+    // Once committed, the script is known and the item is made.
     git(&repo.dir, &["add", "eom/scripts"]);
     git(&repo.dir, &["commit", "-q", "-m", "lint"]);
     let out = eom(&repo.dir, &["script", "list"]);
@@ -131,8 +136,7 @@ fn an_item_refuses_a_script_that_isnt_committed() {
         "{}",
         text(&out)
     );
-    let err = engine.create_item(&item("Lint")).unwrap_err();
-    assert!(format!("{err:#}").contains("slice 5.2"), "{err:#}");
+    engine.create_item(&item("Lint")).unwrap();
 }
 
 #[test]
@@ -180,4 +184,258 @@ fn doctor_reports_missing_tools_and_secrets() {
     assert!(t.contains("needs `eom-no-such-tool`"), "{t}");
     assert!(t.contains("DEPLOY_TOKEN"), "{t}");
     assert!(t.contains("isn't committed on main"), "{t}");
+}
+
+// ------------------------------------------------------------------ 5.2
+
+/// A repository with `linted.yaml` and the `lint` script committed.
+fn linted(manifest: &str, program: &str) -> Repo {
+    let repo = Repo::new(&[]);
+    write(&repo, "eom/pipelines/linted.yaml", LINTED);
+    write(&repo, "eom/scripts/lint.yaml", manifest);
+    write(&repo, "eom/scripts/lint", program);
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "lint"]);
+    repo
+}
+
+/// What the item's last job of `kind` answered, from its events.
+fn finished(engine: &eom::engine::Engine, key: &str) -> serde_json::Value {
+    events(engine, key)
+        .into_iter()
+        .rev()
+        .find(|(k, d)| k == "job_finished" && d["kind"] == "script")
+        .map(|(_, d)| d)
+        .expect("a finished script job")
+}
+
+const LINT_INPUT: &str =
+    "#!/bin/sh\ncat > .lint-input.json\necho '{\"result\": \"dirty\", \"comment\": \"v1 ran\"}'\n";
+
+#[test]
+fn a_script_step_runs_the_items_copy_in_its_worktree() {
+    let repo = linted(LINT_YAML, LINT_INPUT);
+    let engine = repo.engine();
+    let key = engine.create_item(&item("Lint it")).unwrap().key;
+
+    // A change committed after the item started doesn't reach it.
+    write(
+        &repo,
+        "eom/scripts/lint",
+        "#!/bin/sh\necho '{\"result\": \"clean\", \"comment\": \"v2 ran\"}'\n",
+    );
+    git(&repo.dir, &["commit", "-qam", "lint v2"]);
+
+    wait_for_step(&engine, &key, "look");
+    let f = finished(&engine, &key);
+    assert_eq!(f["result"], "dirty", "{f}");
+    assert_eq!(f["comment"], "v1 ran", "{f}");
+
+    // It ran in the worktree, with the documented input.
+    let input: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo.worktree(&key).join(".lint-input.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(input["script"], "lint");
+    assert_eq!(input["step"], "lint");
+    assert_eq!(input["item"]["key"], key.as_str());
+    assert_eq!(input["item"]["title"], "Lint it");
+    assert_eq!(input["base_branch"], "main");
+    assert_eq!(input["branch"], format!("eom/{key}"));
+    assert!(input["base_commit"].is_string(), "{input}");
+
+    // `eom log` shows which copy ran.
+    let hash = eom::custom::hash(LINT_YAML, "lint", LINT_INPUT);
+    let queued = events(&engine, &key)
+        .into_iter()
+        .find(|(k, d)| k == "job_queued" && d["script"] == "lint")
+        .unwrap()
+        .1;
+    assert_eq!(queued["hash"], &hash[..12], "{queued}");
+    let log = text(&eom(&repo.dir, &["log", &key]));
+    assert!(log.contains(&hash[..12]), "{log}");
+}
+
+#[test]
+fn undeclared_answers_crashes_and_timeouts_are_failed() {
+    for (program, manifest, want) in [
+        (
+            "#!/bin/sh\necho '{\"result\": \"maybe\"}'\n",
+            LINT_YAML,
+            "doesn't declare",
+        ),
+        (
+            "#!/bin/sh\necho 'lint broke' >&2\nexit 3\n",
+            LINT_YAML,
+            "lint broke",
+        ),
+        (
+            "#!/bin/sh\nsleep 30\n",
+            "results: [clean, dirty]\ntime_limit: 1s\n",
+            "limit",
+        ),
+    ] {
+        let repo = linted(manifest, program);
+        let engine = repo.engine();
+        let key = engine.create_item(&item("Lint it")).unwrap().key;
+        wait_for_step(&engine, &key, "needs-attention");
+        let f = finished(&engine, &key);
+        assert_eq!(f["result"], "failed", "{f}");
+        assert!(
+            f["comment"].as_str().unwrap_or_default().contains(want),
+            "{want}: {f}"
+        );
+    }
+}
+
+/// Reads the token from the input and answers with it in its comment.
+const ECHO_TOKEN: &str = r#"#!/bin/sh
+input=$(cat)
+tok=$(printf '%s' "$input" | sed 's/.*"LINT_TOKEN":"\([^"]*\)".*/\1/')
+printf '{"result": "clean", "comment": "token %s"}\n' "$tok"
+"#;
+
+#[test]
+fn a_declared_secret_reaches_the_script_and_is_redacted() {
+    let repo = linted(
+        "results: [clean, dirty]\nsecrets: [LINT_TOKEN]\n",
+        ECHO_TOKEN,
+    );
+    let mut child = std::process::Command::new(eom_bin())
+        .args(["secret", "set", "LINT_TOKEN"])
+        .current_dir(&repo.dir)
+        .env("EOM_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"tok-7f3a9c2e\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    let engine = repo.engine();
+    let key = engine.create_item(&item("Lint it")).unwrap().key;
+    wait_for_step(&engine, &key, "look");
+    let f = finished(&engine, &key);
+    assert_eq!(f["result"], "clean", "{f}");
+    let comment = f["comment"].as_str().unwrap();
+    assert!(!comment.contains("tok-7f3a9c2e"), "the secret leaked: {f}");
+    // The script got it: what it echoed was redacted, not left empty.
+    assert_ne!(comment.trim(), "token", "{f}");
+    let db = std::fs::read(engine.data_dir.join("store.db")).unwrap();
+    assert!(!db.windows(12).any(|w| w == b"tok-7f3a9c2e"));
+}
+
+const WATCHED: &str = "name: Watched
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: wait-ticket, failed: needs-attention }
+  - id: wait-ticket
+    kind: watch
+    run: ticket
+    every: 1h
+    routes: { ready: look, failed: needs-attention }
+  - id: look
+    kind: person
+    question: \"Keep the item, or abandon it?\"
+    results: [keep, abandon]
+    routes: { keep: done, abandon: abandoned }
+  - id: needs-attention
+    kind: person
+    results: [retry, abandon]
+    routes: { retry: $return, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+    cleanup: [worktree]
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+    cleanup: [worktree, branch]
+";
+
+/// Waits with a state the first time, then answers `ready`.
+const TICKET: &str = r#"#!/bin/sh
+input=$(cat)
+case "$input" in
+  *'"state":null'*) echo '{"result": "waiting", "state": {"seen": 1}}' ;;
+  *'"seen":1'*) echo '{"result": "ready", "comment": "the ticket is ready"}' ;;
+  *) echo '{"result": "nope"}' ;;
+esac
+"#;
+
+#[test]
+fn a_watch_script_waits_with_its_state_and_then_answers() {
+    let repo = Repo::new(&[]);
+    write(&repo, "eom/pipelines/watched.yaml", WATCHED);
+    write(
+        &repo,
+        "eom/scripts/ticket.yaml",
+        "use: watch\nresults: [ready]\n",
+    );
+    write(&repo, "eom/scripts/ticket", TICKET);
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "ticket"]);
+
+    let engine = repo.engine();
+    let key = engine
+        .create_item(&NewItem {
+            pipeline: Some("watched".into()),
+            ..item("Wait for the ticket")
+        })
+        .unwrap()
+        .key;
+    // The first check runs on entering the step and waits.
+    wait_for_step(&engine, &key, "wait-ticket");
+    eventually("the first check", || {
+        let _ = engine.tick();
+        events(&engine, &key)
+            .iter()
+            .any(|(k, d)| k == "job_finished" && d["kind"] == "watch")
+    });
+    assert_at(&engine, &key, "wait-ticket");
+    // The next, due in an hour, gets the state back and answers.
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "look");
+    let watched: Vec<String> = events(&engine, &key)
+        .into_iter()
+        .filter(|(k, d)| k == "job_finished" && d["kind"] == "watch")
+        .map(|(_, d)| d["result"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(watched, vec!["waiting", "ready"]);
+}
+
+#[test]
+fn eom_script_test_runs_the_working_tree_copy() {
+    let repo = Repo::new(&[]);
+    write(&repo, "eom/scripts/lint.yaml", LINT_YAML);
+    write(
+        &repo,
+        "eom/scripts/lint",
+        "#!/bin/sh\ncat >/dev/null\necho '{\"result\": \"clean\", \"comment\": \"all good\"}'\n",
+    );
+    let out = eom(&repo.dir, &["script", "test", "lint"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("lint answered `clean`. all good"),
+        "{}",
+        text(&out)
+    );
+
+    write(
+        &repo,
+        "eom/scripts/lint",
+        "#!/bin/sh\necho '{\"result\": \"maybe\"}'\n",
+    );
+    let out = eom(&repo.dir, &["script", "test", "lint"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("doesn't declare"), "{}", text(&out));
 }
