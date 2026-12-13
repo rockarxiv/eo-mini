@@ -400,7 +400,14 @@ impl Engine {
         let paths = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(paths.iter().any(|p| Path::new(p).starts_with(dir)))
+        // Compare canonical forms, since the path recorded for an item and
+        // the folder a session names can spell one place two ways (a
+        // symlinked temp folder on macOS, for one).
+        let dir = crate::paths::canonical_lenient(dir);
+        Ok(paths.iter().any(|p| {
+            let p = Path::new(p);
+            p.starts_with(&dir) || crate::paths::canonical_lenient(p).starts_with(&dir)
+        }))
     }
 
     /// The repository a new item goes in: the one named, or the project's

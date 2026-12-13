@@ -110,6 +110,27 @@ pub fn canonical(p: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(real)
 }
 
+/// [`canonical`] for a path that may not exist (yet, or any more): the
+/// longest part of it that exists is made canonical and the rest is joined
+/// back on. So `/var/x/gone` on macOS reads `/private/var/x/gone`, as the same
+/// place does once it exists.
+pub fn canonical_lenient(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(real) = canonical(cur) {
+            return rest.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 /// Writes a file, replacing it atomically. Each writer has its own temporary
 /// file, so two processes (or threads) writing the same file at once don't
 /// rename each other's: the last rename wins and neither fails.
@@ -172,5 +193,24 @@ mod write_atomic_tests {
         let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(left.len(), 1, "temporary files left behind");
         assert!(fs::read_to_string(&file).unwrap().ends_with('\n'));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_is_made_canonical_through_its_existing_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let gone = link.join(".eom").join("worktrees").join("APP-1");
+        let want = canonical(&real).unwrap().join(".eom/worktrees/APP-1");
+        assert_eq!(canonical_lenient(&gone), want);
+        assert_eq!(canonical_lenient(&link), canonical(&real).unwrap());
     }
 }
