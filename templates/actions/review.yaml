@@ -3,7 +3,7 @@
 name: review
 description: Review the item's last verified commit against the base branch.
 results: [approved, changes_requested]
-handles: [handoff, answer, retry]
+handles: [handoff, answer, retry, review_changed]
 brief: |
   You are reviewing {{item.key}}: {{item.title}}
 

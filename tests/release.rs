@@ -132,12 +132,13 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
     // only added the listener tables, schema 3 findings and secret names,
     // schema 4 the item's pull request columns, schema 5 watch state, schema 6
     // replies, schema 7 the host runs, schema 8 the watcher's columns and
-    // schema 9 the failure causes and agent offers.
+    // schema 9 the failure causes and agent offers, schema 10 the item's
+    // repository and schema 11 the approved commit.
     let path = store_path(&repo);
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; ALTER TABLE items DROP COLUMN pr_state; ALTER TABLE items DROP COLUMN pr_branch; ALTER TABLE items DROP COLUMN watcher_parked_at; ALTER TABLE decisions DROP COLUMN watcher_reported_at; ALTER TABLE jobs DROP COLUMN cause; ALTER TABLE decisions DROP COLUMN agent_offer; ALTER TABLE items DROP COLUMN repo; DROP TABLE watches; DROP TABLE replies; DROP TABLE host_runs; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
+            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; ALTER TABLE items DROP COLUMN pr_state; ALTER TABLE items DROP COLUMN pr_branch; ALTER TABLE items DROP COLUMN watcher_parked_at; ALTER TABLE decisions DROP COLUMN watcher_reported_at; ALTER TABLE jobs DROP COLUMN cause; ALTER TABLE decisions DROP COLUMN agent_offer; ALTER TABLE items DROP COLUMN repo; ALTER TABLE items DROP COLUMN approved_commit; DROP TABLE watches; DROP TABLE replies; DROP TABLE host_runs; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
         )
         .unwrap();
     }

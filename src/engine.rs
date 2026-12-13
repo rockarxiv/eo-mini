@@ -82,7 +82,12 @@ pub struct Item {
     #[serde(skip)]
     pub verify_path: Option<String>,
     pub last_verified_commit: Option<String>,
+    /// The last verified commit when any reviewer verdict came in.
     pub last_reviewed_commit: Option<String>,
+    /// The last verified commit when a reviewer answered `approved`: what
+    /// `sync` compares the commit it would hand on against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_commit: Option<String>,
     #[serde(skip)]
     pub allow_rule_edits: bool,
     /// The item's pull request, once `publish` opened or found one.
@@ -109,7 +114,7 @@ pub struct Item {
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo";
+    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -142,6 +147,7 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         pr_state: r.get(26)?,
         pr_branch: r.get(27)?,
         repo: r.get(28)?,
+        approved_commit: r.get(29)?,
     })
 }
 
@@ -1459,6 +1465,7 @@ impl Engine {
             base_branch: config.base_branch.clone(),
             github_repo,
             last_verified: item.last_verified_commit.clone(),
+            approved: item.approved_commit.clone(),
             pushed: item.pushed_commit.clone(),
             pr_number: item.pr_number,
             body: item.body.clone(),
@@ -3375,6 +3382,7 @@ impl Engine {
                 }
             }
             "conflict" => "conflict",
+            "review_changed" => "review_changed",
             "blocked" if script == "reply-pr" => "handoff",
             "blocked" => "publish_blocked",
             _ => "handoff",
@@ -3475,7 +3483,14 @@ impl Engine {
                 payload["order"] = json!(tok);
                 payload["verification"] = entry.clone();
                 payload["verification"]["summary"] = json!(comment);
-                self.route(item_id, step, &worker_result, "handoff", payload)
+                // `sync@2` found the approved diff changed: the reviewer's
+                // brief says why it's back.
+                let kind = if order.is_none() && worker_result == "review_changed" {
+                    "review_changed"
+                } else {
+                    "handoff"
+                };
+                self.route(item_id, step, &worker_result, kind, payload)
             }
             "verify_failed" => {
                 self.event(

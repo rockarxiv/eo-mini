@@ -1716,6 +1716,13 @@ impl Engine {
                     "UPDATE items SET last_reviewed_commit = last_verified_commit WHERE id = ?1",
                     [order.item_id],
                 )?;
+                // Only an approval binds what may go out (`eom:sync@2`).
+                if result == "approved" {
+                    self.conn().execute(
+                        "UPDATE items SET approved_commit = last_verified_commit WHERE id = ?1",
+                        [order.item_id],
+                    )?;
+                }
             }
             if verify_now {
                 let message = answer["commit_message"]
@@ -2157,6 +2164,27 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                     .to_string(),
             );
             }
+        }
+        "review_changed" => {
+            let e = &p["entry"];
+            lines.push(format!(
+                "You approved commit {} earlier. Since then EO Mini brought the branch up to date ({}), and that changed the item's diff against its base branch, so it's back for review before anything is pushed.",
+                e["approved"]
+                    .as_str()
+                    .map(|c| &c[..c.len().min(12)])
+                    .unwrap_or("?"),
+                e["merged"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["from"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            lines.push(
+                "Review the whole change as it is now, including what the merge brought into the item's diff."
+                    .to_string(),
+            );
         }
         "checks_failed" => {
             let e = &p["entry"];

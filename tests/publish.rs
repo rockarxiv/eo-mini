@@ -69,6 +69,17 @@ steps:
     cleanup: [worktree, branch]
 ";
 
+/// The PR pipeline on `sync@2`, which sends a changed approval back to review.
+fn pr2() -> String {
+    PR.replacen("name: PR", "name: PR2", 1)
+        .replacen("run: eom:sync@1", "run: eom:sync@2", 1)
+        .replacen(
+            "routes: { synced: publish,",
+            "routes: { synced: publish, review_changed: review,",
+            1,
+        )
+}
+
 fn token() -> String {
     format!("ghp_{}{}", "Zx81QmTr5Lk2Wv9Pn4Hs7", "Gd3Jb6Yc0Fa1Ue8Ri2Ko")
 }
@@ -80,6 +91,7 @@ fn project() -> (Repo, Github) {
     });
     std::fs::write(repo.dir.join("eom/pipelines/pr.yaml"), PR).unwrap();
     std::fs::write(repo.dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
+    std::fs::write(repo.dir.join("eom/pipelines/pr2.yaml"), pr2()).unwrap();
     git(&repo.dir, &["add", "eom"]);
     git(&repo.dir, &["commit", "-q", "-m", "PR pipeline"]);
     let gh = Github::attach(&repo);
@@ -640,4 +652,148 @@ fn a_blocked_item_waits_for_its_blocker() {
     wait_for_step(&engine, &d, "needs-attention");
     let (_, result, payload) = latest(&engine, &d);
     assert_eq!(result, "blocker_abandoned", "{payload}");
+}
+
+fn create_pr2_item(engine: &Engine, driver: &Driver, title: &str) -> String {
+    engine
+        .create_item(&NewItem {
+            title: title.into(),
+            body: format!("{title}, please."),
+            pipeline: Some("pr2".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key
+}
+
+fn approved_commit(engine: &Engine, key: &str) -> Option<String> {
+    engine.item(key).unwrap().approved_commit
+}
+
+#[test]
+fn a_remote_change_after_approval_goes_back_to_review_before_it_is_pushed() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr2_item(&engine, &driver, "Add a greeting");
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+
+    // A reviewer asking for changes approves nothing.
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
+    done(&engine, &tok, "Add a greeting");
+    wait_for_step(&engine, &key, "review");
+    let tok = lease(&engine, &driver, &key, "review");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "changes_requested", "summary": "Say hi.", "changes": ["Say hi"] }),
+        )
+        .unwrap();
+    assert_eq!(approved_commit(&engine, &key), None);
+    let item = engine.item(&key).unwrap();
+    assert_eq!(item.last_reviewed_commit, item.last_verified_commit);
+
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hi\n")],
+        "Say hi",
+    );
+    wait_for_step(&engine, &key, "look");
+    let first = engine.item(&key).unwrap();
+    let approved = approved_commit(&engine, &key).expect("the approval is recorded");
+    assert_eq!(first.pushed_commit.as_deref(), Some(approved.as_str()));
+    assert_eq!(gh.tip(&branch).as_deref(), Some(approved.as_str()));
+
+    // Someone pushes to the PR branch after the approval. The merge changes
+    // the item's diff, so it goes back to review instead of being pushed.
+    let theirs = gh.push_commit(&branch, &[("notes.txt", "from a colleague\n")], "Add notes");
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "review");
+    let (kind, result, payload) = latest(&engine, &key);
+    assert_eq!(kind, "review_changed", "{payload}");
+    assert_eq!(result, "review_changed", "{payload}");
+    assert_eq!(payload["entry"]["approved"], json!(approved), "{payload}");
+    assert_eq!(
+        gh.tip(&branch).as_deref(),
+        Some(theirs.as_str()),
+        "nothing went out before the second review"
+    );
+    let item = engine.item(&key).unwrap();
+    let merged = item.last_verified_commit.clone().unwrap();
+    assert_ne!(merged, approved);
+    assert_eq!(item.approved_commit.as_deref(), Some(approved.as_str()));
+
+    // The reviewer's brief says why it's back.
+    let tok = lease(&engine, &driver, &key, "review");
+    let b = engine.brief(&tok).unwrap();
+    let why = b["why_here"].as_str().unwrap();
+    assert!(why.contains("changed the item's diff"), "{why}");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "approved", "summary": "The notes are fine." }),
+        )
+        .unwrap();
+    assert_eq!(
+        approved_commit(&engine, &key).as_deref(),
+        Some(merged.as_str())
+    );
+
+    // Approved as merged: nothing new, so sync hands it on and it's pushed.
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "pushed_draft", "{payload}");
+    assert_eq!(gh.tip(&branch).as_deref(), Some(merged.as_str()));
+}
+
+#[test]
+fn an_unrelated_base_change_after_approval_needs_no_second_review() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr2_item(&engine, &driver, "Add a greeting");
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    let approved = approved_commit(&engine, &key).unwrap();
+
+    // main moves on with a file the item doesn't touch: the item's diff
+    // against its base is the same, so the approval still holds.
+    let base = gh.push_commit("main", &[("other.txt", "unrelated\n")], "Add other");
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "pushed_draft", "{payload}");
+    let second_reviews: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE result = 'review_changed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_reviews, 0, "no second review");
+    let verified = engine.item(&key).unwrap().last_verified_commit.unwrap();
+    assert_ne!(verified, approved);
+    git(
+        &repo.worktree(&key),
+        &["merge-base", "--is-ancestor", &base, &verified],
+    );
+    assert_eq!(gh.tip(&branch).as_deref(), Some(verified.as_str()));
 }
