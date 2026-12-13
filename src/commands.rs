@@ -76,6 +76,9 @@ pub struct MigrateLine {
     pub from: u32,
     pub to: u32,
     pub status: String,
+    /// The registered project that holds the store, by name (phase 6).
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 fn migrate_one(path: &Path) -> MigrateLine {
@@ -85,6 +88,7 @@ fn migrate_one(path: &Path) -> MigrateLine {
         from: 0,
         to: 0,
         status: String::new(),
+        project: None,
     };
     let result = (|| -> Result<()> {
         let mut s = Store::open(path)?;
@@ -109,10 +113,64 @@ fn migrate_one(path: &Path) -> MigrateLine {
         }
         Ok(())
     })();
-    if let Err(e) = result {
-        line.status = format!("failed: {e:#}");
+    match result {
+        Err(e) => line.status = format!("failed: {e:#}"),
+        Ok(()) if line.to <= SCHEMA_VERSION => match register_store(path) {
+            Ok(Some(name)) => line.project = Some(name),
+            Ok(None) => {}
+            Err(note) => line.status = format!("{}; {note}", line.status),
+        },
+        Ok(()) => {}
     }
     line
+}
+
+/// Registers the project whose store this is, if it isn't registered yet,
+/// by the repository the store records (plan §3, "Moving from one
+/// repository per project"). The project's name, or why it can't be
+/// registered.
+fn register_store(path: &Path) -> std::result::Result<Option<String>, String> {
+    use crate::registry::Registry;
+    let dir = path.parent().unwrap_or(path);
+    let real = |p: &Path| paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    let reg = Registry::open().map_err(|e| format!("can't open the registry: {e:#}"))?;
+    if let Some(p) = reg
+        .projects()
+        .map_err(|e| format!("can't read the registry: {e:#}"))?
+        .into_iter()
+        .find(|p| real(&p.store_dir) == real(dir))
+    {
+        return Ok(Some(p.name));
+    }
+    let common = Store::open_read_only(path)
+        .and_then(|s| s.meta("git_common_dir"))
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    let Some(common) = common else {
+        return Err("not registered: the store doesn't say which repository it's for".into());
+    };
+    if !common.exists() {
+        return Err(format!(
+            "not registered: its repository ({}) is gone",
+            common.display()
+        ));
+    }
+    let top = common.parent().unwrap_or(&common).to_path_buf();
+    match Project::find(&top) {
+        Found::Project(p) => match &p.registered {
+            Some(r) if real(&r.project.store_dir) == real(dir) => Ok(Some(r.project.name.clone())),
+            Some(r) => Err(format!(
+                "not registered: its repository belongs to the project {}, whose store is elsewhere",
+                r.project.name
+            )),
+            None => Err("not registered: the registry can't be written".into()),
+        },
+        _ => Err(format!(
+            "not registered: {} has no EO Mini settings on its current branch",
+            top.display()
+        )),
+    }
 }
 
 /// Migrates every project store under the data folder.
@@ -123,11 +181,103 @@ pub fn migrate_all() -> Result<Vec<MigrateLine>> {
         .collect())
 }
 
+// ---------------------------------------------------------------- projects
+
+/// A project and its repositories, as `eom project list` and `eom project
+/// show` give them.
+#[derive(Debug, Serialize)]
+pub struct ProjectView {
+    #[serde(flatten)]
+    pub project: crate::registry::ProjectRow,
+    pub repos: Vec<crate::registry::RepoRow>,
+}
+
+/// Every registered project, oldest first.
+pub fn project_list() -> Result<Vec<ProjectView>> {
+    let Some(reg) = crate::registry::Registry::open_read_only()? else {
+        return Ok(Vec::new());
+    };
+    reg.projects()?
+        .into_iter()
+        .map(|p| {
+            let repos = reg.repos(&p.id)?;
+            Ok(ProjectView { project: p, repos })
+        })
+        .collect()
+}
+
+/// The project `name` names, or else the project of the folder.
+pub fn project_show(dir: &Path, name: Option<&str>) -> Result<ProjectView> {
+    let id = match name {
+        Some(n) => n.to_string(),
+        None => match Project::find_for_session(dir, None).0 {
+            Found::Project(p) => match &p.registered {
+                Some(r) => r.project.id.clone(),
+                None => bail!(
+                    "EO Mini's registry can't be read here, so this project isn't registered yet"
+                ),
+            },
+            _ => bail!(
+                "this folder is in no EO Mini project. Name one: `eom project show NAME`, or see `eom project list`."
+            ),
+        },
+    };
+    let reg = crate::registry::Registry::open_read_only()?
+        .ok_or_else(|| anyhow!("no EO Mini project is registered yet"))?;
+    let p = reg
+        .project(&id)?
+        .ok_or_else(|| anyhow!("there's no EO Mini project named {id}. See `eom project list`."))?;
+    let repos = reg.repos(&p.id)?;
+    Ok(ProjectView { project: p, repos })
+}
+
+pub fn print_project(v: &ProjectView, full: bool) {
+    let p = &v.project;
+    println!(
+        "{} ({}; items are {}-1, {}-2, …)",
+        p.name, p.id, p.key_prefix, p.key_prefix
+    );
+    if !p.description.is_empty() {
+        println!("  {}", p.description);
+    }
+    if full {
+        println!("  Store: {}", p.store_dir.display());
+        if let Some(w) = &p.worktree_folder {
+            println!("  Worktrees: {}", w.display());
+        }
+        for h in &p.home_folders {
+            println!("  Home folder: {}", h.display());
+        }
+    }
+    if v.repos.is_empty() {
+        println!("  No repositories yet.");
+    }
+    for r in &v.repos {
+        let gh = r
+            .github_repo
+            .as_deref()
+            .map(|g| format!(", {g}"))
+            .unwrap_or_default();
+        println!(
+            "  {}: {} (base {}{gh})",
+            r.name,
+            r.path.display(),
+            r.base_branch
+        );
+        if full && !r.description.is_empty() {
+            println!("    {}", r.description);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- status
 
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub contract: u32,
+    /// The project in the registry and how it was found; null where the
+    /// registry can't be read.
+    pub project: Option<crate::project::ProjectInfo>,
     pub project_id: String,
     pub key_prefix: String,
     pub base_branch: String,
@@ -169,6 +319,7 @@ pub fn status(dir: &Path) -> Result<Status> {
         .unwrap_or_else(|_| EOM_DIR.to_string());
     Ok(Status {
         contract: CONTRACT,
+        project: project.info(),
         project_id: project.config.project_id.clone(),
         key_prefix: project.config.key_prefix.clone(),
         base_branch: project.config.base_branch.clone(),
@@ -188,10 +339,19 @@ pub fn status(dir: &Path) -> Result<Status> {
 }
 
 pub fn print_status(st: &Status) {
-    println!(
-        "EO Mini project {} (items are {}-1, {}-2, …)",
-        st.project_id, st.key_prefix, st.key_prefix
-    );
+    match &st.project {
+        Some(p) => {
+            println!(
+                "EO Mini project {} ({}; items are {}-1, {}-2, …)",
+                p.name, p.id, st.key_prefix, st.key_prefix
+            );
+            println!("Repository: {} ({})", p.repo, p.how);
+        }
+        None => println!(
+            "EO Mini project {} (items are {}-1, {}-2, …)",
+            st.project_id, st.key_prefix, st.key_prefix
+        ),
+    }
     println!("Base branch: {}", st.base_branch);
     println!("Store: {} (schema {})", st.store.display(), st.schema);
     println!();

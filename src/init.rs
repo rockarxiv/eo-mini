@@ -545,6 +545,9 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         store.set_meta("git_common_dir", &repo.common_dir.to_string_lossy())?;
         store.set_meta("created_at", &ids::now_ms().to_string())?;
     }
+    // Registers the project (phase 6), so `eom project show` lists it at
+    // once. Best effort: the next command registers it otherwise.
+    let _ = crate::project::Project::find(&repo.toplevel);
 
     if kept.contains(&"eom/project.yaml".to_string()) {
         // An existing project.yaml isn't rewritten; say what it lacks.

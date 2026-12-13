@@ -109,6 +109,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described in [sc
 |---|---|
 | `project-missing`, `project-parse` | `eom/project.yaml` is there and in the right format. |
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
+| `repo-yaml-project` | (warning) `eom/repo.yaml` (phase 6) has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |

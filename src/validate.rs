@@ -957,7 +957,7 @@ pub fn validate_allowed_findings(file: &str, src: &str) -> Vec<Finding> {
     out.findings
 }
 
-/// Validates `eom/project.yaml`'s text.
+/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text.
 pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>, Vec<Finding>) {
     let mut out = Out::new(file);
     let c = match ProjectConfig::parse(src) {
@@ -971,14 +971,24 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             return (None, out.findings);
         }
     };
-    if !project::valid_project_id(&c.project_id) {
+    // From phase 6, `eom/repo.yaml` describes one repository; the registry
+    // holds the project's id and key prefix.
+    if file.ends_with("repo.yaml") {
+        if !c.project_id.is_empty() || !c.key_prefix.is_empty() {
+            out.warn(
+                None,
+                "repo-yaml-project",
+                "`project_id` and `key_prefix` belong to the project, which EO Mini's registry holds; they're ignored in eom/repo.yaml".into(),
+            );
+        }
+    } else if !project::valid_project_id(&c.project_id) {
         out.error(
             None,
             "project-id",
             format!("`{}` isn't a project id like the ones `eom init` writes (p_ and letters or digits)", c.project_id),
         );
     }
-    if !project::valid_key_prefix(&c.key_prefix) {
+    if !file.ends_with("repo.yaml") && !project::valid_key_prefix(&c.key_prefix) {
         out.error(
             None,
             "key-prefix",
@@ -1106,7 +1116,11 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
             .to_string()
     };
 
-    let project_file = eom_dir.join("project.yaml");
+    let project_file = project::SETTINGS_FILES
+        .iter()
+        .map(|n| eom_dir.join(n))
+        .find(|f| f.is_file())
+        .unwrap_or_else(|| eom_dir.join("project.yaml"));
     let config = match fs::read_to_string(&project_file) {
         Ok(src) => {
             let (c, f) = validate_project_config(&show(&project_file), &src);
@@ -1298,7 +1312,10 @@ pub fn validate_files(files: &[PathBuf], ctx: &Context) -> Report {
                 continue;
             }
         };
-        if path.file_name().is_some_and(|n| n == "project.yaml") {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "project.yaml" || n == "repo.yaml")
+        {
             let (_, f) = validate_project_config(&shown, &src);
             report.extend(shown, f);
         } else if path
