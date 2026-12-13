@@ -1,0 +1,180 @@
+//! Items in a repository (phase 6, slice 2): a project with two
+//! repositories, each item worked in its own, `blocked_by` across them, and a
+//! repository without `eom/` running the shipped pipelines on the registry's
+//! settings.
+
+use serde_json::json;
+
+mod common;
+use common::delivery::review;
+use common::github::{self, Github};
+use common::work::*;
+use common::*;
+use eom::engine::{Engine, NewItem};
+
+/// The `delivery` project from `common::delivery`, plus a second repository
+/// without `eom/`, added with `eom repo add` and pushing to its own fake
+/// GitHub repository.
+fn two_repos(extra: &[&str]) -> (Repo, Github, Repo, Github) {
+    let (api, gh_api) = common::delivery::project();
+    let web = Repo::plain("web", &[("test.sh", "echo fine\n")]);
+    let gh_web = Github::attach(&web);
+    gh_web.set("repo", json!("acme/web"));
+    let mut args = vec![
+        "repo",
+        "add",
+        web.dir.to_str().unwrap(),
+        "--name",
+        "web",
+        "--description",
+        "the web client",
+        "--github-repo",
+        "acme/web",
+        "--test-cmd",
+        "sh test.sh",
+    ];
+    if !sandbox_available() {
+        args.push("--no-sandbox");
+    }
+    args.extend_from_slice(extra);
+    let out = eom(&api.dir, &args);
+    assert!(out.status.success(), "{}", text(&out));
+    (api, gh_api, web, gh_web)
+}
+
+fn new_item(driver: &Driver, title: &str, repo: Option<&str>) -> NewItem {
+    NewItem {
+        title: title.into(),
+        body: format!("{title}, please."),
+        pipeline: Some("delivery".into()),
+        driver_id: Some(driver.id.clone()),
+        repo: repo.map(str::to_string),
+        ..NewItem::default()
+    }
+}
+
+/// Takes a delivery item from `implement` to its PR watch.
+fn to_watch(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, file: &str) {
+    wait_for_step(engine, key, "implement");
+    let tok = lease(engine, driver, key, "implement");
+    std::fs::write(repo.worktree(key).join(file), "hello\n").unwrap();
+    done(engine, &tok, &format!("Write {file}"));
+    review(engine, driver, key);
+    wait_for_step(engine, key, "mark-ready");
+    decide(engine, key, "ready");
+    wait_for_step(engine, key, "watch-pr");
+}
+
+#[test]
+fn each_item_is_worked_in_its_own_repository() {
+    let (api, gh_api, web, gh_web) = two_repos(&["--push-without-asking"]);
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+
+    // Two repositories: an item has to name its own.
+    let err = engine
+        .create_item(&new_item(&driver, "Add a greeting", None))
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("name the one the item is worked in"), "{msg}");
+    assert!(msg.contains("web (the web client)"), "{msg}");
+    assert!(msg.contains("app (no description yet)"), "{msg}");
+    let err = engine
+        .create_item(&new_item(&driver, "Add a greeting", Some("mobile")))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("no repository named mobile"));
+
+    let a = engine
+        .create_item(&new_item(&driver, "Add a greeting to the API", Some("app")))
+        .unwrap();
+    assert_eq!(a.repo.as_deref(), Some("app"));
+    let mut nb = new_item(&driver, "Show the greeting", Some("web"));
+    nb.blocked_by = vec![a.key.clone()];
+    let b = engine.create_item(&nb).unwrap();
+    // Keys are the project's, across its repositories.
+    assert!(b.key.starts_with("APP-"), "{}", b.key);
+    assert_eq!(engine.item(&b.key).unwrap().state, "blocked");
+    assert_eq!(engine.item(&b.key).unwrap().repo.as_deref(), Some("web"));
+
+    to_watch(&engine, &driver, &api, &a.key, "hello.txt");
+    assert!(api.worktree(&a.key).is_dir() || engine.item(&a.key).unwrap().worktree.is_some());
+    assert_eq!(gh_api.prs().len(), 1);
+    assert!(gh_web.prs().is_empty());
+    gh_api.merge(1);
+    run_now(&engine, &a.key, "watch");
+    wait_for_jobs(&engine, &a.key);
+    assert_eq!(engine.item(&a.key).unwrap().state, "done");
+
+    // The second starts once the first is merged, in the web repository,
+    // on the shipped `delivery` with the registry's test command.
+    to_watch(&engine, &driver, &web, &b.key, "greeting.html");
+    let item = engine.item(&b.key).unwrap();
+    let wt = std::path::PathBuf::from(item.worktree.clone().unwrap());
+    assert!(
+        wt.starts_with(eom::paths::canonical(&web.dir).unwrap_or(web.dir.clone()))
+            || wt.starts_with(&web.dir),
+        "{}",
+        wt.display()
+    );
+    assert_eq!(gh_api.prs().len(), 1, "nothing more on the API's GitHub");
+    let pr = gh_web.pr(1);
+    assert_eq!(pr["draft"], false, "{pr}");
+    let branch = pr["head"].as_str().unwrap().to_string();
+    assert!(gh_web.tip(&branch).is_some(), "pushed to the web remote");
+    let tree = git(
+        &web.dir,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &item.last_verified_commit.unwrap(),
+        ],
+    );
+    assert!(tree.contains("greeting.html"), "{tree}");
+    // The item took its rules from what EO Mini ships.
+    let created = events(&engine, &b.key)
+        .into_iter()
+        .find(|(k, _)| k == "item_created")
+        .unwrap()
+        .1;
+    assert_eq!(created["repo"], "web", "{created}");
+    assert_eq!(created["rules_from"], "shipped", "{created}");
+    // The web repository was given no `eom/`.
+    assert!(!web.dir.join("eom").exists());
+}
+
+#[test]
+fn a_repository_without_eom_asks_before_each_push_unless_told_otherwise() {
+    let (api, _gh_api, _web, _gh_web) = two_repos(&[]);
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+    let b = engine
+        .create_item(&new_item(&driver, "Show the greeting", Some("web")))
+        .unwrap();
+    let item = engine.item(&b.key).unwrap();
+    let rules = eom::snapshot::load(engine.store.conn(), item.snapshot_id.unwrap()).unwrap();
+    let pipeline = rules.pipeline("delivery").unwrap();
+    assert!(
+        pipeline.step("approve-push").is_some(),
+        "a repository not said to be private asks first"
+    );
+}
+
+#[test]
+fn a_single_repository_project_needs_no_repo() {
+    let (repo, _gh) = common::delivery::project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Add a greeting");
+    let item = engine.item(&key).unwrap();
+    assert_eq!(item.repo.as_deref(), Some("app"));
+    // An item made before phase 6 has no repository and is in the first.
+    engine
+        .store
+        .conn()
+        .execute("UPDATE items SET repo = NULL WHERE key = ?1", [&key])
+        .unwrap();
+    let item = engine.item(&key).unwrap();
+    assert_eq!(engine.item_repo(&item).unwrap().name, "app");
+    let _ = github::SLUG;
+}

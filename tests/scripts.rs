@@ -65,6 +65,7 @@ fn item(title: &str) -> NewItem {
         request_id: None,
         blocked_by: vec![],
         driver_id: None,
+        repo: None,
     }
 }
 

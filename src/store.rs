@@ -65,6 +65,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V9,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V10,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -263,6 +267,14 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// Slice 6.2: an item belongs to one of its project's repositories (plan §3).
+const SCHEMA_V10: &str = r#"
+-- The repository the item is worked in, by its name in the project's
+-- registry entry. NULL for an item made before phase 6: the project's
+-- first repository.
+ALTER TABLE items ADD COLUMN repo TEXT;
 "#;
 
 /// Slice 5.4: failed jobs the driver judges first (plan §12).

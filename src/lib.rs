@@ -29,6 +29,7 @@ pub mod poll;
 pub mod proc;
 pub mod project;
 pub mod registry;
+pub mod repos;
 pub mod sandbox;
 pub mod scan;
 pub mod scripts;

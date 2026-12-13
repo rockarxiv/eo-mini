@@ -375,6 +375,14 @@ fn with_via(found: Found, via: Via) -> Found {
     }
 }
 
+/// Whether `name` can name a repository in a project (`api`, `web-client`).
+pub fn valid_repo_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 40
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Whether a project id has the shape `eom init` writes.
 pub fn valid_project_id(id: &str) -> bool {
     id.len() >= 6
