@@ -58,6 +58,11 @@ pub struct JobResult {
     pub exit_status: Option<i32>,
     pub output: Option<Output>,
     pub error: Option<String>,
+    /// Why a job with no output failed, when the runner knows: `timeout`,
+    /// `dead` or `host_sandbox` (plan §7, §12). Otherwise EO Mini works it
+    /// out from the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     pub finished_at: i64,
 }
 
@@ -68,10 +73,29 @@ impl JobResult {
             exit_status: None,
             output: None,
             error: Some(error),
+            cause: None,
             finished_at: ids::now_ms(),
         }
     }
+
+    /// The same failure, with the cause the runner knows.
+    pub fn because(mut self, cause: &str) -> JobResult {
+        self.cause = Some(cause.to_string());
+        self
+    }
 }
+
+/// A script that ran past its time limit.
+#[derive(Debug)]
+struct TimedOut(String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 pub fn read_result(data_dir: &Path, id: &str) -> Option<JobResult> {
     let text = fs::read_to_string(result_path(data_dir, id)).ok()?;
@@ -131,6 +155,20 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     };
     if state != "running" {
         bail!("job {id} is {state}, not running; nothing to do");
+    }
+    // A runner inside an agent host's command sandbox can't do a job's work
+    // (plan §12: `host_sandbox`, the person's to fix).
+    if std::env::var_os("CODEX_SANDBOX").is_some() {
+        let res = JobResult::failure(
+            id,
+            "the job's runner found itself inside an agent host's command sandbox; jobs start from `eom mcp` or a plain terminal".to_string(),
+        )
+        .because("host_sandbox");
+        paths::write_atomic(
+            &result_path(&data_dir, id),
+            &serde_json::to_string(&res).expect("serializing a job result"),
+        )?;
+        return Ok(res);
     }
     // Everything this job starts stops with it (on Windows, a job object).
     proc::enter_job_group();
@@ -220,6 +258,7 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
                     entry: crate::scan::redact_json(&out.entry, &secret_values),
                 }),
                 error: None,
+                cause: None,
                 finished_at: ids::now_ms(),
             },
             Err(_) => JobResult {
@@ -237,9 +276,13 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
                         )
                     }
                 )),
+                cause: None,
                 finished_at: ids::now_ms(),
             },
         },
+        Err(e) if e.downcast_ref::<TimedOut>().is_some() => {
+            JobResult::failure(id, format!("{e:#}")).because("timeout")
+        }
         Err(e) => JobResult::failure(id, format!("{e:#}")),
     };
     paths::write_atomic(
@@ -330,10 +373,11 @@ fn run_script(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
+            return Err(TimedOut(format!(
                 "{label} ran past its {}-second limit and was stopped",
                 limit.as_secs()
-            );
+            ))
+            .into());
         }
         std::thread::sleep(Duration::from_millis(50));
     };

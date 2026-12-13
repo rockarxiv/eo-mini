@@ -205,6 +205,9 @@ pub fn print_status(st: &Status) {
                 "  {}  {}  on {}, waiting on {}",
                 i.key, i.title, step, i.waiting_on
             );
+            for c in &i.agent_choices {
+                println!("      {}", agent_choice_line(c));
+            }
         }
     }
     if st.pending_decisions.is_empty() {
@@ -291,6 +294,15 @@ pub fn print_log(events: &[Event], item: Option<&str>) {
         return;
     }
     for e in events {
+        if e.kind == "agent_decided" {
+            println!(
+                "{}  {:<8}  {}",
+                ids::format_ms(e.at),
+                e.item.as_deref().unwrap_or("-"),
+                agent_decided_line(&e.data)
+            );
+            continue;
+        }
         let data = if e.data.as_object().is_some_and(|o| o.is_empty()) {
             String::new()
         } else {
@@ -303,6 +315,54 @@ pub fn print_log(events: &[Event], item: Option<&str>) {
             e.kind,
             data
         );
+    }
+}
+
+/// One driver choice on a failed job, as a sentence for `eom status`.
+fn agent_choice_line(c: &crate::store::AgentChoice) -> String {
+    let step = c.step.as_deref().unwrap_or("a step");
+    let cause = c.cause.as_deref().map(cause_words).unwrap_or("failed");
+    match c.result.as_str() {
+        "ask_person" => format!(
+            "The agent looked at {step} ({cause}) and left it to you: {}",
+            c.reason
+        ),
+        r => format!(
+            "The agent chose {r} after {step} {cause} (try {} of {}): {}",
+            c.try_no, c.of, c.reason
+        ),
+    }
+}
+
+/// An `agent_decided` event as a sentence for `eom log`. The failure
+/// output itself stays in the store; the log shows the choice.
+fn agent_decided_line(d: &serde_json::Value) -> String {
+    let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
+    let step = d["failed_step"].as_str().unwrap_or("a step");
+    let cause = d["cause"].as_str().map(cause_words).unwrap_or("failed");
+    let result = s("result");
+    let reason = s("reason");
+    if result == "ask_person" {
+        format!("agent_decided  the agent left {step} ({cause}) to the person: {reason}")
+    } else {
+        format!(
+            "agent_decided  the agent chose {result} after {step} {cause} (try {} of {}): {reason}",
+            d["try"].as_u64().unwrap_or(0),
+            d["of"].as_u64().unwrap_or(0)
+        )
+    }
+}
+
+/// A failure cause in plain words.
+fn cause_words(cause: &str) -> &'static str {
+    match cause {
+        "timeout" => "timed out",
+        "dead" => "stopped unexpectedly",
+        "exit" => "failed",
+        "bad_output" => "gave output EO Mini couldn't read",
+        "setup" => "couldn't set up",
+        "sandbox" | "host_sandbox" => "couldn't start its sandbox",
+        _ => "failed",
     }
 }
 

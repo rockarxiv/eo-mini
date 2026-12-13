@@ -177,6 +177,38 @@ pub fn validate_pipeline(file: &str, src: &str, ctx: &Context) -> Vec<Finding> {
     out.findings
 }
 
+/// Agent-judged failures (plan §12): `agent_tries` is a backstop, and the
+/// agent may choose `rework` only where it reaches an agent step.
+fn check_agent_judgment(p: &Pipeline, out: &mut Out) {
+    if p.agent_tries.is_some_and(|n| n > pipeline::MAX_AGENT_TRIES) {
+        out.warn(
+            None,
+            "agent-tries-large",
+            format!(
+                "`agent_tries` is a backstop for a judgment that keeps being wrong, not a budget; more than {} lets one item fail that often before the person hears",
+                pipeline::MAX_AGENT_TRIES
+            ),
+        );
+    }
+    if p.agent_tries() == 0 {
+        return;
+    }
+    for s in &p.steps {
+        if s.kind() != Some(pipeline::Kind::Person) {
+            continue;
+        }
+        if let Some(t) = s.routes.get(pipeline::AGENT_REWORK)
+            && p.step(t).and_then(pipeline::Step::kind) != Some(pipeline::Kind::Agent)
+        {
+            out.warn(
+                Some(&s.id),
+                "agent-choice-route",
+                format!("`rework` goes to {t}, which isn't an agent step, so the agent can't choose it here; only the person can"),
+            );
+        }
+    }
+}
+
 fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
     if p.name.trim().is_empty() {
         out.error(None, "missing-field", "the pipeline needs a `name`".into());
@@ -192,6 +224,7 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
         out.error(None, "empty-pipeline", "the pipeline has no steps".into());
         return;
     }
+    check_agent_judgment(p, out);
 
     // Step ids: shape and uniqueness. The first step with an id wins.
     let mut index: HashMap<&str, usize> = HashMap::new();

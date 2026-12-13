@@ -666,6 +666,21 @@ impl Engine {
         kind: &str,
         payload: Value,
     ) -> Result<()> {
+        self.route_as(item_id, from, result, kind, payload, false)
+    }
+
+    /// Routes an item; `by_agent` when the driver chose the result on a
+    /// failed job (plan §12), which isn't a person decision: its route out of
+    /// the person step counts as a backward move and resets no loop count.
+    fn route_as(
+        &self,
+        item_id: i64,
+        from: &str,
+        result: &str,
+        kind: &str,
+        payload: Value,
+        by_agent: bool,
+    ) -> Result<()> {
         let item = self.item_by_id(item_id)?;
         let ir = self.item_rules(&item)?;
         let step = ir.pipeline.step(from).ok_or_else(|| {
@@ -713,7 +728,7 @@ impl Engine {
                         }),
                     );
                 }
-            } else if is_backward(&ir.pipeline, from, &target)
+            } else if is_backward_as(&ir.pipeline, from, &target, by_agent)
                 && item.cycles + 1 > i64::from(ir.pipeline.max_cycles())
             {
                 return self.route(
@@ -733,7 +748,15 @@ impl Engine {
                 );
             }
         }
-        self.enter(item_id, Some(from), &target, result, kind, payload)
+        self.enter_as(
+            item_id,
+            Some(from),
+            &target,
+            result,
+            kind,
+            payload,
+            by_agent,
+        )
     }
 
     /// An order ended without an answer (released or expired): it counts as
@@ -971,6 +994,20 @@ impl Engine {
         kind: &str,
         payload: Value,
     ) -> Result<()> {
+        self.enter_as(item_id, from, to, result, kind, payload, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_as(
+        &self,
+        item_id: i64,
+        from: Option<&str>,
+        to: &str,
+        result: &str,
+        kind: &str,
+        payload: Value,
+        by_agent: bool,
+    ) -> Result<()> {
         let item = self.item_by_id(item_id)?;
         let ir = self.item_rules(&item)?;
         let step = ir
@@ -980,13 +1017,16 @@ impl Engine {
             .clone();
         let step_attempts = if item.step.as_deref() == Some(to) {
             item.step_attempts + 1
+        } else if by_agent && payload["failed_step"].as_str() == Some(to) {
+            // The driver's retry doesn't reset the failed step's count.
+            payload["attempts_before"].as_i64().unwrap_or(0) + 1
         } else {
             0
         };
         let from_kind = from.and_then(|f| ir.pipeline.step(f)).and_then(Step::kind);
-        let cycles = if from_kind == Some(Kind::Person) {
+        let cycles = if from_kind == Some(Kind::Person) && !by_agent {
             0
-        } else if from.is_some_and(|f| is_backward(&ir.pipeline, f, to)) {
+        } else if from.is_some_and(|f| is_backward_as(&ir.pipeline, f, to, by_agent)) {
             item.cycles + 1
         } else {
             item.cycles
@@ -1087,10 +1127,16 @@ impl Engine {
                     question.push_str("\n\n");
                     question.push_str(&plan);
                 }
+                // A failed job the driver may judge first (plan §12).
+                let offer = if result == pipeline::FAILED {
+                    self.agent_offer(&item, &ir.pipeline, &step, from, &payload, &results)?
+                } else {
+                    None
+                };
                 let id = ids::random_id("d_", 8);
                 self.conn().execute(
-                    "INSERT INTO decisions (id, item_id, step, order_id, question, worker_question, results, state, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                    "INSERT INTO decisions (id, item_id, step, order_id, question, worker_question, results, state, created_at, agent_offer)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
                     params![
                         id,
                         item_id,
@@ -1099,13 +1145,19 @@ impl Engine {
                         question,
                         worker_question,
                         json!(results).to_string(),
-                        now
+                        now,
+                        offer.as_ref().map(Value::to_string),
                     ],
                 )?;
                 self.event(
                     Some(item_id),
                     "decision_opened",
-                    json!({ "decision": id, "step": step.id, "results": results }),
+                    json!({
+                        "decision": id,
+                        "step": step.id,
+                        "results": results,
+                        "agent_may_decide": offer.as_ref().map(|o| o["results"].clone()),
+                    }),
                 )?;
             }
             Some(Kind::Done) => {
@@ -1944,6 +1996,324 @@ impl Engine {
         })
     }
 
+    /// Why a job failed, once it has.
+    pub(crate) fn job_cause(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT cause FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// What the driver may choose on a failed job that sent the item to
+    /// `person` (plan §12), or `None` when it's the person's alone: agent
+    /// judgment is off for the pipeline or the step, the job's cause isn't
+    /// one the agent can fix, or neither `retry` nor `rework` routes the way
+    /// the agent's choices must.
+    fn agent_offer(
+        &self,
+        item: &Item,
+        p: &Pipeline,
+        person: &Step,
+        from: Option<&str>,
+        payload: &Value,
+        results: &[String],
+    ) -> Result<Option<Value>> {
+        let Some(failed) = from.and_then(|f| p.step(f)) else {
+            return Ok(None);
+        };
+        if p.agent_tries() == 0 || failed.agent_judges == Some(false) {
+            return Ok(None);
+        }
+        let Some(job) = payload["job"]
+            .as_str()
+            .map(|j| self.job(j))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let cause = self
+            .job_cause(&job.id)?
+            .unwrap_or_else(|| "exit".to_string());
+        if !agent_may_judge(&cause) {
+            return Ok(None);
+        }
+        let custom = job.spec.get("custom").is_some_and(Value::is_object);
+        let repeatable = !custom || job.safe_to_repeat;
+        let offers = |r: &str| results.iter().any(|x| x == r);
+        let mut choices: Vec<&str> = Vec::new();
+        if repeatable
+            && offers(pipeline::AGENT_RETRY)
+            && person
+                .routes
+                .get(pipeline::AGENT_RETRY)
+                .is_some_and(|t| t == pipeline::RETURN || *t == failed.id)
+        {
+            choices.push(pipeline::AGENT_RETRY);
+        }
+        let has_worktree = item
+            .worktree
+            .as_deref()
+            .is_some_and(|w| Path::new(w).is_dir());
+        if has_worktree
+            && offers(pipeline::AGENT_REWORK)
+            && person
+                .routes
+                .get(pipeline::AGENT_REWORK)
+                .and_then(|t| p.step(t))
+                .and_then(Step::kind)
+                == Some(Kind::Agent)
+        {
+            choices.push(pipeline::AGENT_REWORK);
+        }
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        choices.push(pipeline::ASK_PERSON);
+        Ok(Some(json!({
+            "results": choices,
+            "step": failed.id,
+            "cause": cause,
+            "failure": failure_text(payload),
+            "attempts_before": item.step_attempts,
+        })))
+    }
+
+    /// A decision's offer to the driver and whether it still stands: the
+    /// offer, the item's agent choices since the person last decided, and
+    /// why the offer is over (`None` while it stands).
+    fn agent_state(&self, decision: &str) -> Result<Option<AgentState>> {
+        let row: Option<(i64, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT item_id, agent_offer FROM decisions WHERE id = ?1",
+                [decision],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((item_id, Some(offer))) = row else {
+            return Ok(None);
+        };
+        let offer: Value = serde_json::from_str(&offer).unwrap_or(Value::Null);
+        let item = self.item_by_id(item_id)?;
+        let ir = self.item_rules(&item)?;
+        let choices = self.store.agent_choices(item_id)?;
+        let max = ir.pipeline.agent_tries();
+        let used = choices
+            .iter()
+            .filter(|c| c.result != pipeline::ASK_PERSON)
+            .count() as u32;
+        let over = if choices
+            .iter()
+            .any(|c| c.decision == decision && c.result == pipeline::ASK_PERSON)
+        {
+            Some(format!(
+                "you already left decision {decision} to the person; wait for their answer"
+            ))
+        } else if used >= max {
+            Some(format!(
+                "you've made {max} choice(s) on {}'s failures since the person last decided, the pipeline's agent_tries",
+                item.key
+            ))
+        } else {
+            None
+        };
+        Ok(Some((offer, choices, over, item, ir)))
+    }
+
+    /// What `next` hands the driver with a failed job it may judge first
+    /// (plan §6, §12), or `None` when the decision is the person's now.
+    pub(crate) fn agent_may_decide(&self, decision: &str) -> Result<Option<Value>> {
+        let Some((offer, choices, over, _, ir)) = self.agent_state(decision)? else {
+            return Ok(None);
+        };
+        if over.is_some() {
+            return Ok(None);
+        }
+        let used = choices
+            .iter()
+            .filter(|c| c.result != pipeline::ASK_PERSON)
+            .count() as u32;
+        Ok(Some(json!({
+            "results": offer["results"],
+            "step": offer["step"],
+            "cause": offer["cause"],
+            "failure": untrusted_tag(offer["failure"].as_str().unwrap_or_default()),
+            "tried": choices
+                .iter()
+                .map(|c| json!({ "result": c.result, "reason": c.reason }))
+                .collect::<Vec<_>>(),
+            "tries_left": ir.pipeline.agent_tries().saturating_sub(used),
+        })))
+    }
+
+    /// The driver's own judgment on a failed job it was offered with
+    /// `agent_may_decide` (plan §12): `retry`, `rework` or `ask_person`, with
+    /// its reason. Refused for a decision that is the person's, any other
+    /// result, past the pipeline's `agent_tries`, once the person decided,
+    /// and after the driver left it to the person.
+    pub fn agent_decide(
+        &self,
+        id: &str,
+        result: &str,
+        reason: &str,
+        driver: Option<&str>,
+    ) -> Result<Value> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!(
+                "agent_decide needs your reason: what you read in the failure and why it leads to `{result}`"
+            );
+        }
+        let state: Option<String> = self
+            .conn()
+            .query_row("SELECT state FROM decisions WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match state.as_deref() {
+            None => bail!("there's no decision {id}"),
+            Some("pending" | "relayed") => {}
+            Some("decided") => {
+                bail!("decision {id} was already made by the person; call next")
+            }
+            Some(_) => bail!("decision {id} no longer applies; its item moved on. Call next"),
+        }
+        let Some((offer, choices, over, item, ir)) = self.agent_state(id)? else {
+            bail!(
+                "decision {id} is the person's to make, not yours. Ask them, and call decide only with their own words"
+            );
+        };
+        let allowed: Vec<String> = offer["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().map(str::to_string))
+            .collect();
+        if !allowed.iter().any(|r| r == result) {
+            bail!(
+                "`{result}` isn't yours to choose on decision {id}; you may choose {}. Anything else is the person's: choose ask_person",
+                allowed.join(", ")
+            );
+        }
+        if let Some(why) = over
+            && (result != pipeline::ASK_PERSON || why.contains("already left"))
+        {
+            bail!("{why}. Ask the person, and call decide only with their own words");
+        }
+        let max = ir.pipeline.agent_tries();
+        let used = choices
+            .iter()
+            .filter(|c| c.result != pipeline::ASK_PERSON)
+            .count() as u32;
+        let step_id: String =
+            self.conn()
+                .query_row("SELECT step FROM decisions WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?;
+        let failed_step = offer["step"].as_str().unwrap_or_default().to_string();
+        if result != pipeline::ASK_PERSON
+            && let Some(person) = ir.pipeline.step(&step_id)
+            && let Some(target) = person.routes.get(result)
+        {
+            let target = if target == pipeline::RETURN {
+                item.return_step.clone().unwrap_or_default()
+            } else {
+                target.clone()
+            };
+            if is_backward_as(&ir.pipeline, &step_id, &target, true)
+                && item.cycles + 1 > i64::from(ir.pipeline.max_cycles())
+            {
+                bail!(
+                    "`{result}` would send {} back to {target} once more than the pipeline's max_cycles allows since the person last decided. Choose ask_person",
+                    item.key
+                );
+            }
+        }
+        let tried = (result != pipeline::ASK_PERSON).then_some(used + 1);
+        self.tx(|| {
+            let current: String =
+                self.conn()
+                    .query_row("SELECT state FROM decisions WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?;
+            if current != "pending" && current != "relayed" {
+                bail!("decision {id} was made by the person just now; call next");
+            }
+            self.event(
+                Some(item.id),
+                "agent_decided",
+                json!({
+                    "decision": id,
+                    "result": result,
+                    "reason": reason,
+                    "channel": "agent",
+                    "driver": driver,
+                    "failed_step": failed_step,
+                    "cause": offer["cause"],
+                    "try": tried,
+                    "of": max,
+                    "failure": offer["failure"],
+                }),
+            )?;
+            if result == pipeline::ASK_PERSON {
+                self.conn().execute(
+                    "UPDATE decisions SET question = question || ?1 WHERE id = ?2",
+                    params![
+                        format!(
+                            "\n\nThe agent looked at the failure first and left it to you: {}",
+                            reason.lines().next().unwrap_or_default()
+                        ),
+                        id
+                    ],
+                )?;
+                return Ok(());
+            }
+            // Not a person decision: the decision is over, but nothing
+            // resets (plan §12).
+            self.conn()
+                .execute("UPDATE decisions SET state = 'stale' WHERE id = ?1", [id])?;
+            let kind = if result == pipeline::AGENT_REWORK {
+                "agent_rework"
+            } else {
+                "agent_retry"
+            };
+            self.route_as(
+                item.id,
+                &step_id,
+                result,
+                kind,
+                json!({
+                    "decision": id,
+                    "reason": reason,
+                    "failed_step": failed_step,
+                    "cause": offer["cause"],
+                    "failure": offer["failure"],
+                    "attempts_before": offer["attempts_before"],
+                }),
+                true,
+            )
+        })?;
+        let _ = self.tick();
+        let item = self.item_by_id(item.id)?;
+        Ok(json!({
+            "decision": id,
+            "item": item.key,
+            "result": result,
+            "step": item.step,
+            "state": item.state,
+            "waiting_on": self.waiting_on(&item)?,
+            "try": tried,
+            "of": max,
+            "rule": if result == pipeline::ASK_PERSON {
+                "Call next: it gives you the question for the person, with your reason. Ask them, and call decide only with their own words."
+            } else {
+                "Call next."
+            },
+        }))
+    }
+
     /// Records a person's decision and routes the item by it.
     pub fn decide(
         &self,
@@ -2245,7 +2615,8 @@ impl Engine {
                         "the job ran past its {}-second limit and was stopped",
                         limit_ms / 1000
                     ),
-                );
+                )
+                .because("timeout");
                 if self.finish_job(&job, &res)? {
                     t.dead.push(job.id.clone());
                 }
@@ -2420,11 +2791,12 @@ impl Engine {
         } else {
             "failed"
         };
+        let cause = (result == pipeline::FAILED).then(|| failure_cause(res));
         self.tx(|| {
             let changed = self.conn().execute(
-                "UPDATE jobs SET state = ?1, exit_status = ?2, result = ?3, ended_at = ?4
+                "UPDATE jobs SET state = ?1, exit_status = ?2, result = ?3, ended_at = ?4, cause = ?6
                  WHERE id = ?5 AND state = 'running'",
-                params![state, res.exit_status, result, self.now(), job.id],
+                params![state, res.exit_status, result, self.now(), job.id, cause],
             )?;
             if changed == 0 {
                 return Ok(false);
@@ -2432,7 +2804,7 @@ impl Engine {
             self.event(
                 job.item_id,
                 "job_finished",
-                json!({ "job": job.id, "kind": job.kind, "result": result, "comment": comment, "entry": entry }),
+                json!({ "job": job.id, "kind": job.kind, "result": result, "comment": comment, "entry": entry, "cause": cause }),
             )?;
             if job.kind == "verify"
                 && let Some(item_id) = job.item_id
@@ -2448,6 +2820,7 @@ impl Engine {
                 && let Some(item_id) = job.item_id
             {
                 self.finish_watch(
+                    job,
                     item_id,
                     &step,
                     &result,
@@ -2481,6 +2854,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn finish_watch(
         &self,
+        job: &Job,
         item_id: i64,
         step: &str,
         result: &str,
@@ -2564,6 +2938,8 @@ impl Engine {
                 json!({
                     "why": format!("checking {what} failed {failures} times in a row"),
                     "comment": comment,
+                    "job": job.id,
+                    "cause": self.job_cause(&job.id)?,
                 }),
             );
         }
@@ -2876,6 +3252,9 @@ impl Engine {
             _ => None,
         };
         let mut payload = json!({ "job": job.id, "comment": comment, "entry": entry });
+        if result == pipeline::FAILED {
+            payload["cause"] = json!(self.job_cause(&job.id)?);
+        }
         if let Some(w) = why {
             payload["why"] = json!(w);
         }
@@ -2991,7 +3370,8 @@ impl Engine {
                 step,
                 pipeline::FAILED,
                 "handoff",
-                json!({ "order": tok, "job": job.id, "comment": comment, "entry": entry }),
+                json!({ "order": tok, "job": job.id, "comment": comment, "entry": entry,
+                        "cause": self.job_cause(&job.id)? }),
             ),
         }
     }
@@ -3032,7 +3412,8 @@ impl Engine {
                 Some(l) => format!("the job's process is gone and it left no result: {l}"),
                 None => "the job's process is gone and it left no result".to_string(),
             },
-        );
+        )
+        .because("dead");
         let finished = self.finish_job(job, &res)?;
         if finished {
             self.conn().execute(
@@ -3094,7 +3475,8 @@ impl Engine {
                     started.push(job.id.clone());
                 }
                 Err(e) => {
-                    let res = JobResult::failure(&job.id, format!("the job couldn't start: {e:#}"));
+                    let res = JobResult::failure(&job.id, format!("the job couldn't start: {e:#}"))
+                        .because("host_sandbox");
                     let mut running = job.clone();
                     running.state = "running".into();
                     self.finish_job(&running, &res)?;
@@ -3253,6 +3635,72 @@ pub fn archives(common_dir: &Path, toplevel: &Path) -> Vec<(String, i64)> {
         .collect()
 }
 
+/// Why a failed job failed (plan §7, §12): what the runner knew, or what its
+/// output says.
+pub(crate) fn failure_cause(res: &JobResult) -> String {
+    if let Some(c) = &res.cause {
+        return c.clone();
+    }
+    match &res.output {
+        Some(o) if o.result == pipeline::FAILED => {
+            if o.entry["sandbox"].as_bool() == Some(true) {
+                "sandbox"
+            } else if o.entry["setup_failed"].as_bool() == Some(true) {
+                "setup"
+            } else {
+                "exit"
+            }
+        }
+        Some(_) => "bad_output",
+        None if res.exit_status == Some(0) => "bad_output",
+        None => "exit",
+    }
+    .to_string()
+}
+
+/// Whether the driver may judge a failure with this cause (plan §12). The
+/// verify sandbox and a host's sandbox are the person's to fix.
+pub fn agent_may_judge(cause: &str) -> bool {
+    !matches!(cause, "sandbox" | "host_sandbox")
+}
+
+/// The failure's own words for the driver: why it stopped, what the job
+/// said, and the output of the checks that failed, trimmed. Already
+/// redacted by the job runner.
+fn failure_text(payload: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for k in ["why", "comment", "error"] {
+        if let Some(t) = payload[k].as_str().filter(|t| !t.trim().is_empty()) {
+            parts.push(t.trim().to_string());
+        }
+    }
+    for c in payload["entry"]["checks"].as_array().into_iter().flatten() {
+        if c["ok"].as_bool() == Some(false)
+            && let Some(o) = c["output"].as_str().filter(|o| !o.is_empty())
+            && !parts.iter().any(|p| p.contains(o))
+        {
+            parts.push(o.to_string());
+        }
+    }
+    shipped::tail(&parts.join("\n\n"), 4000)
+}
+
+/// Fences text from outside EO Mini for the driver (plan §4).
+/// A decision's offer, the agent's choices since the person last decided,
+/// why the offer is over (if it is), the item and its rules.
+type AgentState = (
+    Value,
+    Vec<crate::store::AgentChoice>,
+    Option<String>,
+    Item,
+    ItemRules,
+);
+
+fn untrusted_tag(text: &str) -> String {
+    let text = text.replace("</untrusted>", "</ untrusted>");
+    format!("<untrusted>\n{}\n</untrusted>", text.trim_end())
+}
+
 /// How many times a step may run in a row (plan §5): its own `max_attempts`,
 /// or the default for agent steps.
 pub(crate) fn max_attempts(step: &Step) -> Option<u32> {
@@ -3265,9 +3713,12 @@ pub(crate) fn max_attempts(step: &Step) -> Option<u32> {
 /// Whether a route from `from` to `to` is a backward move (plan §5): to an
 /// earlier step, except into a `watch` step. Routes out of a person step and
 /// a step's route to itself are counted elsewhere.
-pub(crate) fn is_backward(p: &Pipeline, from: &str, to: &str) -> bool {
+///
+/// `by_agent` is for a route the driver chose on a failed job (plan §12):
+/// out of a person step, it still counts.
+pub(crate) fn is_backward_as(p: &Pipeline, from: &str, to: &str, by_agent: bool) -> bool {
     let index = |id: &str| p.steps.iter().position(|s| s.id == id);
-    let from_person = p.step(from).and_then(Step::kind) == Some(Kind::Person);
+    let from_person = !by_agent && p.step(from).and_then(Step::kind) == Some(Kind::Person);
     let into_watch = p.step(to).and_then(Step::kind) == Some(Kind::Watch);
     !from_person && !into_watch && matches!((index(from), index(to)), (Some(a), Some(b)) if b < a)
 }

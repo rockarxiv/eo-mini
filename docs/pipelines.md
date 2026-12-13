@@ -9,6 +9,7 @@ A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order listed
 ```yaml
 name: Minimal
 max_cycles: 6            # backward moves allowed since a person last decided (default 6)
+agent_tries: 3           # retry and rework choices the driver may make on failed jobs (default 3, 0 turns it off)
 steps:
   - id: implement        # lower case letters, digits and hyphens
     kind: agent          # agent | script | watch | person | done
@@ -24,11 +25,19 @@ steps:
 | `person` | `question`, `results` | exactly the `results` listed |
 | `done` | `outcome` (success, abandoned), `cleanup` (worktree, branch) | none |
 
+Agent, script and watch steps also take `agent_judges: false`, which keeps their failed jobs with the person (see below).
+
 Any step that can move back may also route `cycles_exhausted`. A route's target is a step id or `$return`, which sends the item back to the step that sent it here.
 
 `verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
 
 Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
+
+## Failed jobs the driver judges
+
+When a job fails and the step routes `failed` to a person step, the driver reads the failure first and may choose for the person ([plan §12](plan.md#12-person-decisions)). It may choose `retry` where the person step routes `retry` to `$return` or to the step that failed, and `rework` where it routes `rework` to an agent step; otherwise it leaves the question to the person with its reason (`ask_person`). It never chooses another result, and it never judges a worker's question, a loop limit, a secret finding, a PR the person has to decide on, or a sandbox that couldn't start. A project script is retried only when its manifest says `safe_to_repeat: true`.
+
+`agent_tries` caps the driver's `retry` and `rework` choices on an item since the person last decided. Past it, the person gets the question with every earlier choice and its reason. An agent's choice resets no loop count, and its route out of the person step counts as a backward move, so `max_cycles` also bounds it. `eom log` and `eom status` show each choice and why.
 
 ## Routing rules
 
@@ -44,6 +53,7 @@ Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`
 | `no-done-step` | The pipeline has a done step. |
 | `done-has-routes` | A done step has no routes. |
 | `unreachable-step` | (warning) Every step can be reached from the first. |
+| `agent-choice-route` | (warning) While `agent_tries` isn't 0, a person step's `rework` goes to an agent step; otherwise the driver can't choose it there. |
 
 ## Step rules
 
@@ -59,6 +69,7 @@ Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`
 | `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/` ([scripts.md](scripts.md)), and the script fits the step (a watch script on a watch step). |
 | `bad-verify`, `unknown-check` | `verify` lists known checks, each once, and isn't empty. |
 | `bad-limit` | `max_attempts` and `max_cycles` are at least 1. |
+| `agent-tries-large` | (warning) `agent_tries` is 10 or less; it's a backstop, not a budget. |
 | `bad-duration` | `every` and `give_up_after` are durations like `10m` or `2h`. |
 | `bad-outcome`, `bad-cleanup` | A done step's outcome is success or abandoned; cleanup lists worktree and branch only. |
 | `duplicate-result`, `reserved-result`, `bad-result-name` | A person step's results are lower-case names, each once, and none of the results EO Mini itself gives (like `failed`). |

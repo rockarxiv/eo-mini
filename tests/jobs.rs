@@ -279,6 +279,7 @@ fn job_wait_waits_for_the_result_file() {
             exit_status: Some(0),
             output: Some(eom::shipped::Output::ok("created", serde_json::json!({}))),
             error: None,
+            cause: None,
             finished_at: ids::now_ms(),
         };
         eom::paths::write_atomic(&path, &serde_json::to_string(&res).unwrap()).unwrap();

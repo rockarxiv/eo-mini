@@ -38,6 +38,7 @@ Create an item with item_create, then call next and do what its answer says, fol
 next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
 Workers use brief, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
+The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
 Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -146,6 +147,16 @@ pub struct DecideParams {
     pub allow_for_future_items: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentDecideParams {
+    /// The decision_id that next gave you with agent_may_decide.
+    pub decision_id: String,
+    /// Your judgment: retry, rework or ask_person, and only one that agent_may_decide.results lists.
+    pub result: String,
+    /// Why: what you read in the failure and why it leads to this result. Kept in the item's log for the person.
+    pub reason: String,
+}
+
 #[derive(Clone)]
 pub struct Server {
     cwd: PathBuf,
@@ -204,6 +215,7 @@ impl Server {
                 "heartbeat",
                 "release",
                 "decide",
+                "agent_decide",
                 "poll",
                 "item_park",
             ] {
@@ -633,6 +645,29 @@ impl Server {
             }
             v["rule"] = json!("Call next.");
             Ok(v)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "agent_decide",
+        description = "Only for a failed job that next gave you with agent_may_decide: record your own judgment, retry, rework or ask_person, with your reason. Ask the person whenever you aren't sure. Never for any other decision or result.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn agent_decide(
+        &self,
+        Parameters(p): Parameters<AgentDecideParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("agent_decide", None, move |me, engine| {
+            let driver = match me.watcher.lock().expect("watcher lock").clone() {
+                Some(w) => Some(w),
+                None => me.driver_id(engine).ok(),
+            };
+            engine.agent_decide(&p.decision_id, &p.result, &p.reason, driver.as_deref())
         })
         .await
     }
