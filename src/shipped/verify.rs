@@ -495,6 +495,9 @@ fn verify(input: &Input) -> Result<Output> {
                             entry: result_entry,
                         });
                     }
+                    // The setup command broke on something the item didn't
+                    // change: a `setup` failure (plan §12).
+                    result_entry["setup_failed"] = json!(true);
                     return Ok(Output::failed(format!("{message}\n{output}"), result_entry));
                 }
             }

@@ -52,6 +52,17 @@ pub const OUTCOMES: &[&str] = &["success", "abandoned"];
 
 pub const DEFAULT_MAX_CYCLES: u32 = 6;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// How many `retry` and `rework` choices the driver may make on a failed job
+/// since the person last decided (plan §12).
+pub const DEFAULT_AGENT_TRIES: u32 = 3;
+/// Above this, `eom validate` warns that `agent_tries` is a budget, not a backstop.
+pub const MAX_AGENT_TRIES: u32 = 10;
+
+/// What the driver may answer on a failed job it judges (plan §12).
+pub const AGENT_RETRY: &str = "retry";
+pub const AGENT_REWORK: &str = "rework";
+pub const ASK_PERSON: &str = "ask_person";
+pub const AGENT_RESULTS: &[&str] = &[AGENT_RETRY, AGENT_REWORK, ASK_PERSON];
 pub const DEFAULT_WATCH_EVERY: &str = "10m";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +71,10 @@ pub struct Pipeline {
     pub name: String,
     #[serde(default)]
     pub max_cycles: Option<u32>,
+    /// The driver's `retry` and `rework` choices on failed jobs allowed since
+    /// the person last decided (plan §12); 0 turns agent judgment off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_tries: Option<u32>,
     #[serde(default)]
     pub steps: Vec<Step>,
 }
@@ -71,6 +86,10 @@ impl Pipeline {
 
     pub fn max_cycles(&self) -> u32 {
         self.max_cycles.unwrap_or(DEFAULT_MAX_CYCLES)
+    }
+
+    pub fn agent_tries(&self) -> u32 {
+        self.agent_tries.unwrap_or(DEFAULT_AGENT_TRIES)
     }
 
     pub fn step(&self, id: &str) -> Option<&Step> {
@@ -90,6 +109,10 @@ pub struct Step {
     // agent and script
     pub verify: Option<Vec<String>>,
     pub max_attempts: Option<u32>,
+    // agent, script and watch: `false` keeps this step's failed jobs with the
+    // person; the driver never judges them (plan §12)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_judges: Option<bool>,
     // script and watch
     pub run: Option<String>,
     // watch
@@ -123,6 +146,7 @@ impl Step {
         add(self.isolation.is_some(), "isolation");
         add(self.verify.is_some(), "verify");
         add(self.max_attempts.is_some(), "max_attempts");
+        add(self.agent_judges.is_some(), "agent_judges");
         add(self.run.is_some(), "run");
         add(self.every.is_some(), "every");
         add(self.give_up_after.is_some(), "give_up_after");
@@ -177,10 +201,11 @@ impl Kind {
                 "isolation",
                 "verify",
                 "max_attempts",
+                "agent_judges",
                 "routes",
             ],
-            Kind::Script => &["run", "verify", "max_attempts", "routes"],
-            Kind::Watch => &["run", "every", "give_up_after", "routes"],
+            Kind::Script => &["run", "verify", "max_attempts", "agent_judges", "routes"],
+            Kind::Watch => &["run", "every", "give_up_after", "agent_judges", "routes"],
             Kind::Person => &["question", "results", "routes"],
             Kind::Done => &["outcome", "cleanup"],
         }

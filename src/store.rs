@@ -61,6 +61,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V8,
     },
+    Migration {
+        contract: 1,
+        sql: SCHEMA_V9,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -261,6 +265,17 @@ CREATE TABLE outbox (
 ) STRICT;
 "#;
 
+/// Slice 5.4: failed jobs the driver judges first (plan §12).
+const SCHEMA_V9: &str = r#"
+-- Why a failed job failed: exit, bad_output, timeout, dead, setup, sandbox
+-- or host_sandbox. It says whether the driver may judge the failure.
+ALTER TABLE jobs ADD COLUMN cause TEXT;
+-- What the driver may choose on this decision (a failed job, plan §12), as
+-- JSON; NULL when the decision is the person's alone. The choices themselves
+-- are `agent_decided` events.
+ALTER TABLE decisions ADD COLUMN agent_offer TEXT;
+"#;
+
 /// Slice 2.5: replies the person approved, waiting to be posted (plan §5).
 /// Slice 3.1: what each `eom mcp` saw of the agent host it ran under, for
 /// the Codex experiment (plan §11) and `eom hosts`.
@@ -443,6 +458,26 @@ pub struct ItemSummary {
     pub state: String,
     pub step: Option<String>,
     pub waiting_on: String,
+    /// The driver's choices on failed jobs since the person last decided
+    /// (plan §12).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_choices: Vec<AgentChoice>,
+}
+
+/// One choice the driver made on a failed job (plan §12).
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentChoice {
+    pub decision: String,
+    pub result: String,
+    pub reason: String,
+    /// The step whose job failed.
+    pub step: Option<String>,
+    pub cause: Option<String>,
+    /// Which of the pipeline's agent_tries this was, and how many it allows.
+    #[serde(rename = "try")]
+    pub try_no: u64,
+    pub of: u64,
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -680,15 +715,56 @@ impl Store {
                     _ => "nothing yet".to_string(),
                 }
             };
-            Ok(ItemSummary {
-                key: r.get(1)?,
-                title: r.get(2)?,
-                state,
-                step: r.get(4)?,
-                waiting_on,
-            })
+            Ok((
+                r.get::<_, i64>(0)?,
+                ItemSummary {
+                    key: r.get(1)?,
+                    title: r.get(2)?,
+                    state,
+                    step: r.get(4)?,
+                    waiting_on,
+                    agent_choices: Vec::new(),
+                },
+            ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mut summary) = row?;
+            summary.agent_choices = self.agent_choices(id)?;
+            out.push(summary);
+        }
+        Ok(out)
+    }
+
+    /// The driver's choices on an item's failed jobs since the person last
+    /// decided, oldest first (plan §12). They're `agent_decided` events.
+    pub fn agent_choices(&self, item_id: i64) -> Result<Vec<AgentChoice>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, data FROM events
+             WHERE item_id = ?1 AND kind = 'agent_decided'
+               AND id > (SELECT COALESCE(MAX(id), 0) FROM events WHERE item_id = ?1 AND kind = 'decided')
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([item_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, data) = row?;
+            let d: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+            let s = |k: &str| d[k].as_str().map(str::to_string);
+            out.push(AgentChoice {
+                decision: s("decision").unwrap_or_default(),
+                result: s("result").unwrap_or_default(),
+                reason: s("reason").unwrap_or_default(),
+                step: s("failed_step"),
+                cause: s("cause"),
+                try_no: d["try"].as_u64().unwrap_or(0),
+                of: d["of"].as_u64().unwrap_or(0),
+                at: ids::format_ms(at),
+            });
+        }
+        Ok(out)
     }
 
     /// Decisions the person hasn't made yet.

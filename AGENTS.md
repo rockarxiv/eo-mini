@@ -24,7 +24,7 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/store.rs`: the SQLite store and its migrations. Migrations only add; never edit one that has shipped, add the next one.
 - `src/contract.rs`: the contract number and `--contract-range`. Bump the contract only for a change the plugin must know about.
 - `src/init.rs`, `src/doctor.rs`, `src/commands.rs`: `eom init`, `eom doctor`, and install, migrate, status and log.
-- `src/engine.rs`: items, routing through a pipeline (with `$return` and both loop limits), decisions, and the job bookkeeping (`tick`: finish ended jobs, notice dead ones, start due ones).
+- `src/engine.rs`: items, routing through a pipeline (with `$return` and both loop limits), decisions, and the job bookkeeping (`tick`: finish ended jobs, notice dead ones, start due ones), and the failed jobs the driver judges first (`agent_decide`, plan §12; `tests/judged.rs`).
 - `src/jobs.rs`: `eom job run`, `eom job wait` and `eom script-run`, and the job files under the project's data folder.
 - `src/shipped/`: the shipped scripts (`worktree`, `cleanup`, `sync`, `publish`, and `verify`, the commit and verify job that `submit` queues). `forge.rs` is GitHub through `gh api`: find, read and open pull requests, comments, reviews and check runs, and the marker that names EO Mini's own posts. `pr.rs` is `ready-pr`, `reopen-pr` and the `pr-state` check; `watch_pr.rs` is the PR watch, which hands its state back through `Output::state`; `reply_pr.rs` posts the approved replies, scanning them first. They run git through `git::Safe`: the repository named explicitly, hooks off.
 - `src/snapshot.rs`: the rules an item keeps, copied from `eom/` at its base commit.

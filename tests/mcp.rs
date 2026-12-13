@@ -20,6 +20,7 @@ fn tools_and_their_annotations() {
     assert_eq!(
         names,
         [
+            "agent_decide",
             "ask",
             "brief",
             "decide",
@@ -53,6 +54,7 @@ fn tools_and_their_annotations() {
         "decide",
         "poll",
         "item_park",
+        "agent_decide",
     ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
     }

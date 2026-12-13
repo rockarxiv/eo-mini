@@ -47,7 +47,7 @@ A step that runs a project script queues it as a **job**, like a shipped script 
 - writes the item's kept copy of the program to EO Mini's data folder (by its hash) and runs that, never the working tree's;
 - runs it in the item's worktree, or in the repository's main checkout before the item has one;
 - runs it outside the verify sandbox, with the network, your environment and the secrets its manifest declares;
-- stops it once it runs past `time_limit`; and runs it again after a crash of EO Mini itself only when `safe_to_repeat` is true.
+- stops it once it runs past `time_limit`; and runs it again after a crash of EO Mini itself only when `safe_to_repeat` is true. When a run fails, the driver may also choose to retry it only when `safe_to_repeat` is true ([pipelines.md](pipelines.md#failed-jobs-the-driver-judges)).
 
 On Windows the program runs through Git for Windows' `sh`, which reads its `#!` line.
 

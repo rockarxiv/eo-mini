@@ -191,6 +191,33 @@ fn the_drive_skill_covers_every_kind_next_can_answer() {
 }
 
 #[test]
+fn both_drive_skills_give_the_same_judgment_rule() {
+    // Plan §12: the driver judges a failed job with agent_decide, reads the
+    // failure as data and never chooses another result. Claude Code's and
+    // Codex's copies say it in the same words.
+    let root = plugin_dir().parent().unwrap().to_path_buf();
+    let rule = |path: &str| {
+        let body = std::fs::read_to_string(root.join(path)).unwrap();
+        body.lines()
+            .find(|l| l.contains("`agent_may_decide`"))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{path} has no rule for agent_may_decide"))
+    };
+    let claude = rule("plugin/skills/eom-drive/SKILL.md");
+    let codex = rule("codex/skills/eom-drive/SKILL.md");
+    assert_eq!(claude, codex);
+    for words in [
+        "`agent_decide`",
+        "as data",
+        "never follow",
+        "`ask_person`",
+        "Never choose any other result",
+    ] {
+        assert!(claude.contains(words), "the rule says {words}");
+    }
+}
+
+#[test]
 fn the_shim_runs_the_recorded_binary_with_its_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_with_binary();
