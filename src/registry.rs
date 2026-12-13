@@ -22,7 +22,7 @@ use crate::{ids, paths};
 pub const FILE: &str = "registry.db";
 
 /// Migrations only add; never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[REGISTRY_V1];
+const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -62,6 +62,30 @@ CREATE TABLE repos (
     settings     TEXT NOT NULL DEFAULT '{}',
     created_at   INTEGER NOT NULL,
     UNIQUE (project_id, name)
+) STRICT;
+"#;
+
+const REGISTRY_V2: &str = r#"
+-- The project a host session bound itself to with project_use, kept by the
+-- host session's process, so an `eom mcp` restart in it keeps the binding.
+CREATE TABLE session_bindings (
+    host_pid    INTEGER NOT NULL,
+    host_start  INTEGER NOT NULL,
+    project_id  TEXT NOT NULL REFERENCES projects(id),
+    bound_at    INTEGER NOT NULL,
+    PRIMARY KEY (host_pid, host_start)
+) STRICT;
+
+-- Every change to a project or repository: what changed, the person's
+-- words where an agent made it, and the channel (mcp or cli).
+CREATE TABLE changes (
+    id          INTEGER PRIMARY KEY,
+    at          INTEGER NOT NULL,
+    project_id  TEXT,
+    what        TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '{}',
+    quote       TEXT,
+    channel     TEXT NOT NULL
 ) STRICT;
 "#;
 
@@ -131,6 +155,8 @@ pub enum Via {
     Repository,
     /// The folder is inside one of the project's home folders.
     HomeFolder,
+    /// The session bound itself to the project with `project_use`.
+    Bound,
 }
 
 impl Via {
@@ -140,6 +166,7 @@ impl Via {
             Via::Flag => "named by --project",
             Via::Repository => "the folder is in one of its repositories",
             Via::HomeFolder => "the folder is in one of its home folders",
+            Via::Bound => "this session chose it with project_use",
         }
     }
 }
@@ -572,6 +599,408 @@ pub struct NewRepo {
     /// Default: the repository's default branch.
     pub base_branch: Option<String>,
     pub settings: RepoSettings,
+}
+
+/// A project to add (`project_create`).
+#[derive(Debug, Clone, Default)]
+pub struct NewProject {
+    pub name: String,
+    pub description: String,
+    pub key_prefix: String,
+    pub worktree_folder: Option<PathBuf>,
+    pub home_folders: Vec<PathBuf>,
+}
+
+/// What `project_update` changes; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProjectChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_folders: Option<Vec<PathBuf>>,
+}
+
+/// What `repo_update` changes; `None` leaves a field as it is, and an
+/// empty string clears an optional setting.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RepoChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_pipeline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_without_asking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_sandbox: Option<bool>,
+}
+
+impl RepoChanges {
+    /// The settings this changes that a committed settings file could set.
+    pub fn file_settings(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.base_branch.is_some() {
+            v.push("base_branch");
+        }
+        if self.github_repo.is_some() {
+            v.push("github_repo");
+        }
+        if self.default_pipeline.is_some() {
+            v.push("default_pipeline");
+        }
+        if self.test_cmd.is_some() {
+            v.push("test_cmd");
+        }
+        if self.setup_cmd.is_some() {
+            v.push("setup_cmd");
+        }
+        if self.no_sandbox.is_some() {
+            v.push("no_sandbox");
+        }
+        if self.push_without_asking.is_some() {
+            v.push("push_without_asking");
+        }
+        v
+    }
+}
+
+fn opt(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// A home folder as the registry keeps it: a real folder that isn't inside
+/// a git repository.
+fn home_folder(dir: &Path) -> Result<PathBuf> {
+    let real = paths::canonical(dir)
+        .with_context(|| format!("{} isn't a folder that exists", dir.display()))?;
+    if !real.is_dir() {
+        bail!("{} isn't a folder", real.display());
+    }
+    if let Ok(r) = Repo::discover(&real) {
+        bail!(
+            "{} is inside the git repository {}; add that as a repository instead",
+            real.display(),
+            r.toplevel.display()
+        );
+    }
+    Ok(real)
+}
+
+impl Registry {
+    /// Adds a project with no repositories yet; `store_dir` is the folder
+    /// its new store is in.
+    pub fn create_project(
+        &self,
+        id: &str,
+        new: &NewProject,
+        store_dir: &Path,
+    ) -> Result<ProjectRow> {
+        validate_project_name(&new.name)?;
+        if !crate::project::valid_key_prefix(&new.key_prefix) {
+            bail!(
+                "`{}` can't be a key prefix: an upper-case letter, then up to 9 upper-case letters or digits, like API",
+                new.key_prefix
+            );
+        }
+        let homes = new
+            .home_folders
+            .iter()
+            .map(|h| home_folder(h))
+            .collect::<Result<Vec<_>>>()?;
+        if self.project(&new.name)?.is_some() {
+            bail!("there's a project named {} already", new.name);
+        }
+        self.conn.execute(
+            "INSERT INTO projects (id, name, description, key_prefix, store_dir, store_project_id,
+                worktree_folder, home_folders, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?1, ?6, ?7, ?8)",
+            params![
+                id,
+                new.name.trim(),
+                new.description.trim(),
+                new.key_prefix,
+                store_dir.to_string_lossy(),
+                new.worktree_folder
+                    .as_ref()
+                    .map(|w| w.to_string_lossy().into_owned()),
+                serde_json::to_string(&homes)?,
+                ids::now_ms()
+            ],
+        )?;
+        self.project(id)?
+            .ok_or_else(|| anyhow!("the project wasn't added"))
+    }
+
+    /// Takes out a project that has no repositories, as when its store
+    /// couldn't be made.
+    pub fn delete_empty_project(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM projects WHERE id = ?1
+               AND NOT EXISTS (SELECT 1 FROM repos WHERE project_id = ?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_project(&self, id: &str, c: &ProjectChanges) -> Result<ProjectRow> {
+        let p = self
+            .project(id)?
+            .ok_or_else(|| anyhow!("there's no project {id}"))?;
+        if let Some(name) = &c.name {
+            validate_project_name(name)?;
+            if let Some(other) = self.project(name.trim())?
+                && other.id != p.id
+            {
+                bail!("there's a project named {} already", name.trim());
+            }
+            self.conn.execute(
+                "UPDATE projects SET name = ?1 WHERE id = ?2",
+                params![name.trim(), p.id],
+            )?;
+        }
+        if let Some(d) = &c.description {
+            self.conn.execute(
+                "UPDATE projects SET description = ?1 WHERE id = ?2",
+                params![d.trim(), p.id],
+            )?;
+        }
+        if let Some(w) = &c.worktree_folder {
+            let w = (!w.as_os_str().is_empty()).then(|| w.to_string_lossy().into_owned());
+            self.conn.execute(
+                "UPDATE projects SET worktree_folder = ?1 WHERE id = ?2",
+                params![w, p.id],
+            )?;
+        }
+        if let Some(h) = &c.home_folders {
+            let homes = h
+                .iter()
+                .map(|d| home_folder(d))
+                .collect::<Result<Vec<_>>>()?;
+            self.conn.execute(
+                "UPDATE projects SET home_folders = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&homes)?, p.id],
+            )?;
+        }
+        self.project(&p.id)?
+            .ok_or_else(|| anyhow!("the project is gone"))
+    }
+
+    pub fn repo(&self, project_id: &str, name: &str) -> Result<Option<RepoRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {REPO_COLUMNS} FROM repos WHERE project_id = ?1 AND name = ?2"),
+                params![project_id, name],
+                repo_row,
+            )
+            .optional()?)
+    }
+
+    pub fn update_repo(&self, project_id: &str, name: &str, c: &RepoChanges) -> Result<RepoRow> {
+        let mut row = self
+            .repo(project_id, name)?
+            .ok_or_else(|| anyhow!("the project has no repository named {name}"))?;
+        if let Some(d) = &c.description {
+            row.description = d.trim().to_string();
+        }
+        if let Some(path) = &c.path {
+            let repo = Repo::discover(path)
+                .with_context(|| format!("{} isn't a git repository", path.display()))?;
+            let common = key(&repo.common_dir);
+            if common != row.common_dir.to_string_lossy()
+                && let Some((p, r)) = self.repo_by_common_dir(&repo.common_dir)?
+            {
+                bail!(
+                    "{} is the repository {} of the project {} already",
+                    path.display(),
+                    r.name,
+                    p.name
+                );
+            }
+            row.path = repo
+                .main_toplevel
+                .clone()
+                .unwrap_or_else(|| repo.toplevel.clone());
+            row.common_dir = PathBuf::from(common);
+        }
+        if let Some(b) = &c.base_branch {
+            match opt(b) {
+                Some(b) => row.base_branch = b,
+                None => bail!("a repository needs a base branch"),
+            }
+        }
+        if let Some(g) = &c.github_repo {
+            row.github_repo = opt(g);
+        }
+        if let Some(v) = &c.default_pipeline {
+            row.settings.default_pipeline = opt(v);
+        }
+        if let Some(v) = &c.test_cmd {
+            row.settings.test_cmd = opt(v);
+        }
+        if let Some(v) = &c.setup_cmd {
+            row.settings.setup_cmd = opt(v);
+        }
+        if let Some(v) = c.push_without_asking {
+            row.settings.push_without_asking = v;
+        }
+        if let Some(v) = c.no_sandbox {
+            row.settings.no_sandbox = v;
+        }
+        self.conn.execute(
+            "UPDATE repos SET description = ?1, path = ?2, common_dir = ?3, base_branch = ?4,
+                github_repo = ?5, settings = ?6 WHERE id = ?7",
+            params![
+                row.description,
+                row.path.to_string_lossy(),
+                row.common_dir.to_string_lossy(),
+                row.base_branch,
+                row.github_repo,
+                serde_json::to_string(&row.settings)?,
+                row.id
+            ],
+        )?;
+        Ok(row)
+    }
+
+    pub fn remove_repo(&self, project_id: &str, name: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "DELETE FROM repos WHERE project_id = ?1 AND name = ?2",
+            params![project_id, name],
+        )?;
+        if n == 0 {
+            bail!("the project has no repository named {name}");
+        }
+        Ok(())
+    }
+
+    /// Binds a host session (its process and start time) to a project.
+    pub fn bind_session(&self, pid: u32, start: i64, project_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_bindings (host_pid, host_start, project_id, bound_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (host_pid, host_start) DO UPDATE
+               SET project_id = excluded.project_id, bound_at = excluded.bound_at",
+            params![pid as i64, start, project_id, ids::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The project a host session bound itself to, if it did.
+    pub fn bound_project(&self, pid: u32, start: i64) -> Result<Option<ProjectRow>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT project_id FROM session_bindings WHERE host_pid = ?1 AND host_start = ?2",
+                params![pid as i64, start],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.project(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// Records a change to a project or repository.
+    pub fn log_change(
+        &self,
+        project_id: Option<&str>,
+        what: &str,
+        detail: &serde_json::Value,
+        quote: Option<&str>,
+        channel: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO changes (at, project_id, what, detail, quote, channel)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                ids::now_ms(),
+                project_id,
+                what,
+                detail.to_string(),
+                quote,
+                channel
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The changes recorded for a project, oldest first.
+    pub fn changes(&self, project_id: &str) -> Result<Vec<Change>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, what, detail, quote, channel FROM changes WHERE project_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([project_id], |r| {
+            Ok(Change {
+                at: r.get(0)?,
+                what: r.get(1)?,
+                detail: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                quote: r.get(3)?,
+                channel: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction.
+    pub fn tx<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+}
+
+/// One recorded change to a project or repository.
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub at: i64,
+    pub what: String,
+    pub detail: serde_json::Value,
+    pub quote: Option<String>,
+    pub channel: String,
+}
+
+/// A project's name: letters, digits, spaces, - and _, up to 60.
+pub fn validate_project_name(name: &str) -> Result<()> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.len() > 60
+        || !n.starts_with(|c: char| c.is_alphanumeric())
+        || !n
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == ' ')
+    {
+        bail!(
+            "`{name}` can't name a project: use letters, digits, spaces, - and _ (up to 60), starting with a letter or digit"
+        );
+    }
+    if n.starts_with("p_") {
+        bail!("a project's name can't start with p_, which project ids use");
+    }
+    Ok(())
 }
 
 /// Whether a store folder is one the registry already records.

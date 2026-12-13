@@ -22,6 +22,7 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - `src/validate.rs`: every `eom validate` rule. Each finding has a code; `docs/pipelines.md` lists them, and `tests/validate.rs` has a test for each.
 - `src/pipeline.rs`, `src/actions.rs`, `src/scripts.rs`: the pipeline format, actions and the shipped script manifests.
 - `src/registry.rs`: `registry.db`, the projects and their repositories (phase 6), with its own migrations; `src/project.rs` finds a command's or session's project through it (`find`, `find_for_session`). `tests/registry.rs`.
+- `src/projects.rs`: reading and changing projects and repositories, shared by the MCP tools (`project_list`, `project_read`, `project_create`, `project_update`, `repo_add`, `repo_update`, `repo_remove`) and `eom project …`/`eom repo …`; changes need `quote` from MCP and are logged in the registry. `src/mcp.rs` offers only the project tools until the session has a project, and keeps `project_use`'s binding. `tests/projects.rs`.
 - `src/repos.rs`: the repository an item is worked in (`RepoCtx`, `Engine::item_repo`), its settings from its own `eom/` or from the registry. `tests/multi_repo.rs`.
 - `src/store.rs`: the SQLite store and its migrations. Migrations only add; never edit one that has shipped, add the next one.
 - `src/contract.rs`: the contract number and `--contract-range`. Bump the contract only for a change the plugin must know about.

@@ -19,7 +19,7 @@ Phase 3, Codex, is built. `eom install --agent codex`, run in a repository, sets
 
 Phase 5, custom scripts and pipeline editing, is built. A project's own scripts live in `eom/scripts/`, each with a small manifest, and a pipeline step can run one or use it as a watch. An item runs the copy committed on the base branch, never your working tree's. `eom script list` shows them with their hashes, and `eom script test <name>` runs one once on a sample input. The `eom-pipelines` and `eom-scripts` skills let the agent change a pipeline or write a script: it shows you the change, writes it only on your yes in chat, and runs `eom validate`. There is no approval command for scripts; your yes in chat is the approval.
 
-Phase 4, sealed reviewer runs, is now an optional backlog item. Phase 6, projects that span several repositories, is under way (its first two slices are built: the project registry, and items worked in any of a project's repositories), and phase 7, an optional minimal UI, isn't built. The builds cover Linux, macOS and Windows; Windows has no test sandbox yet and no `eom timer`, and `eom doctor` says so. Three parts haven't been tried in a real setting yet: Codex in the real app, the editing skills in a live session, and Windows on a real machine.
+Phase 4, sealed reviewer runs, is now an optional backlog item. Phase 6, projects that span several repositories, is under way (its first three slices are built: the project registry, items worked in any of a project's repositories, and the tools an agent reads and changes projects with), and phase 7, an optional minimal UI, isn't built. The builds cover Linux, macOS and Windows; Windows has no test sandbox yet and no `eom timer`, and `eom doctor` says so. Three parts haven't been tried in a real setting yet: Codex in the real app, the editing skills in a live session, and Windows on a real machine.
 
 ### Try it
 
@@ -36,6 +36,8 @@ eom project show            # the project and its repository
 ```
 
 A project can hold more than one repository. `eom repo add ../web --name web --description "the web client"` adds one; it needs no `eom/` of its own, and its items then run the shipped pipelines on the settings given there (`--test-cmd`, `--setup-cmd`, `--base-branch`, `--github-repo`). Without `--push-without-asking`, the shipped `delivery` asks you before each push there. An item names its repository with `item_create`'s `repo` once a project has more than one.
+
+An agent session started outside any project's folder asks which project you mean and binds itself to it (`project_list`, `project_use`); it keeps that project across a restart of `eom mcp`. Agents can also set up and change projects (`project_create`, `repo_add`, `repo_update` and the rest), but only with your own words as `quote`, and every change is logged. From a terminal, `eom project create|update` and `eom repo add|update|remove` do the same. A repository that keeps its settings in `eom/` is changed there, not through these tools.
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 

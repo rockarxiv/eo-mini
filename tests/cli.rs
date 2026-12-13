@@ -87,7 +87,11 @@ fn version() {
     let env = Env::new();
     let out = env.eom(env.tmp.path(), &["--version"]);
     assert_eq!(code(&out), 0);
-    assert!(text(&out).contains("contract 1"), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("contract {}", eom::contract::CONTRACT)),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -243,16 +247,16 @@ fn refuses_a_contract_outside_its_range() {
         .current_dir(&repo)
         .env("EOM_DATA_DIR", env.tmp.path().join("data"))
         .env("EOM_CONFIG_DIR", env.tmp.path().join("config"))
-        .env("EOM_CONTRACT_RANGE", "2-3")
+        .env("EOM_CONTRACT_RANGE", "3-4")
         .output()
         .unwrap();
     assert_eq!(code(&out), 3, "{}", text(&out));
     assert!(text(&out).contains("contract"), "{}", text(&out));
 
-    let out = env.eom(&repo, &["--contract-range", "2", "validate"]);
+    let out = env.eom(&repo, &["--contract-range", "1", "validate"]);
     assert_eq!(code(&out), 3, "{}", text(&out));
 
-    let out = env.eom(&repo, &["--contract-range", "1-2", "status"]);
+    let out = env.eom(&repo, &["--contract-range", "2-3", "status"]);
     assert_eq!(code(&out), 0, "{}", text(&out));
 }
 

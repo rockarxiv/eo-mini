@@ -82,7 +82,7 @@ On Windows the binary is `target/release/eom.exe`; copy it to `~/.local/bin/eom.
 ~/.local/bin/eom doctor
 ```
 
-`eom --version` prints something like `eom 0.1.0 (contract 1, schema 2)`, and `eom doctor` says `eom install recorded this binary`. This is the one copy of `eom`: the plugin and the person's terminal both use it.
+`eom --version` prints something like `eom 0.1.0 (contract 2, schema 10)`, and `eom doctor` says `eom install recorded this binary`. This is the one copy of `eom`: the plugin and the person's terminal both use it.
 
 If `command -v eom` finds nothing, `~/.local/bin` isn't on the person's `PATH`. The plugin still finds the binary. Ask the person whether to add `~/.local/bin` to `PATH` in their shell profile; don't edit it without their yes. Until then, call it as `~/.local/bin/eom`.
 

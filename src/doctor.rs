@@ -183,7 +183,7 @@ fn registry_checks(checks: &mut Vec<Check>) {
     }
 }
 
-fn repo_problem(r: &crate::registry::RepoRow, name: &str) -> Option<Check> {
+pub fn repo_problem(r: &crate::registry::RepoRow, name: &str) -> Option<Check> {
     if !r.path.exists() {
         return Some(warn(
             format!("the repository {name} is gone from {}", r.path.display()),

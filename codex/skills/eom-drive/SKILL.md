@@ -7,11 +7,11 @@ description: Drive EO Mini work items in this repository. Use when the person as
 
 EO Mini keeps the process: which step each item is on, what each worker must do and what counts as done. You are the driver. Your whole job is a loop: call the `next` tool on the `eom` MCP server and do exactly what its answer says. Workers do the steps; you never do one yourself.
 
-This skill speaks EO Mini contract 1. Every answer carries `contract`. If it isn't 1, stop and tell the person to update EO Mini (`eom self-update`, then `eom install --agent codex` in this repository) and start a new chat.
+This skill speaks EO Mini contract 2. Every answer carries `contract`. If it isn't 2, stop and tell the person to update EO Mini (`eom self-update`, then `eom install --agent codex` in this repository) and start a new chat.
 
 ## Starting
 
-- To start work, call `item_create` with a short title and a body that says what the person wants, in their words. Then call `next`.
+- To start work, call `item_create` with a short title and a body that says what the person wants, in their words. When the project has more than one repository, pass `repo`: `project_read` gives each one's description; when one plainly fits, use it and tell the person which in a line, and when two could fit or none does, ask. Work that spans repositories is one item per repository, linked with `blocked_by` in the order they should merge. Then call `next`.
 - To see what's going on, call `project_status`. To carry on, call `next`.
 - If `next` answers `owned_elsewhere`, another chat drives those items. Tell the person. Take one over with `next` and its `item` only if they ask.
 
@@ -27,6 +27,7 @@ Call `next`, then switch on `kind`. Every answer has a `rule`; follow it, even w
 - **`awaiting_person`**: you already asked. Wait for their answer, then call `decide` as above.
 - **`waiting`**: nothing for you now. Stop calling and tell the person in a line what the item waits on. Run `$eom-drive` again later, or when the person next writes.
 - **`wrong_folder`**: this chat started outside the repository's top folder, so agents can't reach the item worktrees. Tell the person to start a chat at the folder the answer names.
+- **`no_project`**: this chat has no project yet. Call `project_list`, ask the person which project they mean, then call `project_use` with it and call `next` again. Never pick one for them. Add or change a project or repository (`project_create`, `repo_add` and the like) only when the person asks, after showing them the change, with their words as `quote`.
 - **`idle`**: no open items. Stop.
 
 Stop when the person says stop.

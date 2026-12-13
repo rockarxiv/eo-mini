@@ -7,7 +7,7 @@
 # usual install folders, then `eom` on PATH.
 
 # The contracts this plugin's skills and agents speak. eom refuses outside them.
-contracts=1
+contracts=2
 
 root=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
 self="$root/bin/eom"

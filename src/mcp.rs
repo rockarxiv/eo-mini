@@ -5,11 +5,12 @@
 //! says how to set up. While it runs, it starts due jobs every few seconds, so
 //! jobs that wait (a delayed cleanup) start without anyone calling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use rmcp::Peer;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -29,6 +30,7 @@ use crate::hosts;
 use crate::orders::{Host, NextOpts};
 use crate::proc;
 use crate::project::{Found, Project};
+use crate::projects::Channel;
 use crate::registry::Via;
 
 /// How often a running `eom mcp` starts jobs that came due.
@@ -40,7 +42,10 @@ next hands out orders: spawn a subagent with the prompt it gives, word for word,
 Workers use brief, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
-Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote.";
+Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote. \
+When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
+Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
+Add or change projects and repositories only on the person's yes, with their words as quote. guide has the full guides.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ItemCreateParams {
@@ -161,28 +166,287 @@ pub struct AgentDecideParams {
     pub reason: String,
 }
 
-#[derive(Clone)]
-pub struct Server {
+/// Where the session works: which project, through which folder. It
+/// changes when `project_use` binds the session or `repo_add` gives a bound
+/// project its first repository.
+#[derive(Debug, Clone, Default)]
+struct Place {
+    /// The folder commands run from: the session's folder, or the first
+    /// repository of a project named or bound.
     cwd: PathBuf,
-    eom_bin: PathBuf,
-    host: Option<proc::Info>,
-    driver: Arc<Mutex<Option<String>>>,
-    /// This process's watcher driver, once a scheduled tick called next as one.
-    watcher: Arc<Mutex<Option<String>>>,
-    client: Arc<Mutex<Option<String>>>,
-    /// This run's row in `host_runs`, once the client has said hello.
-    run: Arc<Mutex<Option<String>>>,
     set_up: bool,
-    /// Started by EO Mini's Claude Code plugin, whose agents it can name.
-    plugin: bool,
     /// The repository has EO Mini's Codex agent files.
     codex_agents: bool,
     /// The repository's top, when the session started in a folder below it.
     wrong_folder: Option<PathBuf>,
     /// How the session found its project, when it found one (plan §3).
     via: Option<Via>,
-    /// Why the project EOM_PROJECT or --project names can't be used.
+    /// Why the project EOM_PROJECT, --project or project_use names can't be used.
     named_problem: Option<String>,
+    /// The registry's id for the session's project, when it has one, even
+    /// one with no repositories yet.
+    project: Option<String>,
+}
+
+impl Place {
+    fn find(cwd: &Path, flag: Option<&str>, bound: Option<&str>) -> Place {
+        let (found, via) = Project::find_for_session_bound(cwd, flag, bound);
+        let set_up = matches!(found, Found::Project(_));
+        // A project named by EOM_PROJECT, --project, a home folder or
+        // project_use is worked in through its repository, wherever the
+        // session started.
+        let named = matches!(
+            via,
+            Some(Via::Env | Via::Flag | Via::HomeFolder | Via::Bound)
+        );
+        let named_problem = match (&found, via) {
+            (Found::Project(_), _) => None,
+            (Found::NotARepo(e), Some(v @ (Via::Env | Via::Flag))) => Some(format!(
+                "The project {} can't be used: {e}. `eom project list` shows the projects; fix the name, then restart the agent session.",
+                v.describe()
+            )),
+            (Found::NotARepo(e), Some(Via::Bound)) => Some(format!(
+                "This session chose its project with project_use, but it can't be used: {e}."
+            )),
+            (_, Some(v @ (Via::Env | Via::Flag | Via::Bound))) => Some(format!(
+                "The project {} isn't usable yet. Run `eom doctor` in its repository, then restart the agent session.",
+                v.describe()
+            )),
+            _ => None,
+        };
+        let session_cwd = match (&found, named) {
+            (Found::Project(p), true) => p.repo.toplevel.clone(),
+            _ => cwd.to_path_buf(),
+        };
+        let wrong_folder = match &found {
+            Found::Project(_) if named => None,
+            Found::Project(p) => {
+                let top = &p.repo.toplevel;
+                let real = |d: &Path| crate::paths::canonical(d).ok();
+                (real(cwd) != real(top)).then(|| top.clone())
+            }
+            _ => None,
+        };
+        let codex_agents = match &found {
+            Found::Project(p) => crate::codex::agents_installed(&p.repo.toplevel),
+            _ => false,
+        };
+        let project = match &found {
+            Found::Project(p) => p.registered.as_ref().map(|r| r.project.id.clone()),
+            _ if via == Some(Via::Bound) => bound
+                .map(str::to_string)
+                .or_else(|| crate::project::bound_project().map(|p| p.id)),
+            _ => None,
+        };
+        Place {
+            cwd: session_cwd,
+            set_up,
+            codex_agents,
+            wrong_folder,
+            via: if set_up { via } else { None },
+            named_problem,
+            project,
+        }
+    }
+}
+
+/// The tools a session without a project is offered.
+const WITHOUT_PROJECT: &[&str] = &[
+    "project_status",
+    "next",
+    "project_list",
+    "project_read",
+    "project_use",
+    "project_create",
+    "project_update",
+    "repo_add",
+    "repo_update",
+    "repo_remove",
+    "guide",
+];
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectRefParams {
+    /// The project's name or id. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectUseParams {
+    /// The project the person named, by its name or id from project_list.
+    pub project: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectCreateParams {
+    /// The project's name: letters, digits, spaces, - and _.
+    pub name: String,
+    /// What the project is, in the person's words. Ask for it; never invent one.
+    pub description: String,
+    /// Item keys start with it, like API for API-12: an upper-case letter, then up to 9 upper-case letters or digits.
+    pub key_prefix: String,
+    /// The person's own words asking for this project, quoted exactly.
+    pub quote: String,
+    /// Where new items' worktrees go. Defaults to a folder in EO Mini's data folder.
+    #[serde(default)]
+    pub worktree_folder: Option<String>,
+    /// Folders that aren't repositories but mean this project, such as a parent folder of its checkouts.
+    #[serde(default)]
+    pub home_folders: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectUpdateParams {
+    /// The project's name or id. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The person's own words asking for the change, quoted exactly.
+    pub quote: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Applies to new items; an empty string goes back to the default.
+    #[serde(default)]
+    pub worktree_folder: Option<String>,
+    /// Replaces the list.
+    #[serde(default)]
+    pub home_folders: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RepoAddParams {
+    /// The project's name or id. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The repository's name in the project, like api or web. Defaults to its folder's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The checkout's folder; a relative path is from the folder the session started in.
+    pub path: String,
+    /// What the repository holds, in the person's words. Ask for it; never invent one.
+    pub description: String,
+    /// The person's own words asking for this, quoted exactly.
+    pub quote: String,
+    /// owner/name on GitHub. Defaults to origin's.
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    /// Defaults to the repository's default branch.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// For a repository without eom/: the pipeline items use when none is named (minimal or delivery).
+    #[serde(default)]
+    pub default_pipeline: Option<String>,
+    /// For a repository without eom/: the command that runs its tests.
+    #[serde(default)]
+    pub test_cmd: Option<String>,
+    /// For a repository without eom/: the command that prepares a fresh checkout.
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+    /// For a repository without eom/: push without asking first. Only when the person says so.
+    #[serde(default)]
+    pub push_without_asking: Option<bool>,
+    /// For a repository without eom/: run setup and tests outside the OS sandbox, on a machine that has none.
+    #[serde(default)]
+    pub no_sandbox: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RepoUpdateParams {
+    /// The repository's name in the project.
+    pub repo: String,
+    /// The project's name or id. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The person's own words asking for the change, quoted exactly.
+    pub quote: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Where the checkout is now; it must be the same repository.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    /// An empty string clears it.
+    #[serde(default)]
+    pub default_pipeline: Option<String>,
+    /// An empty string clears it.
+    #[serde(default)]
+    pub test_cmd: Option<String>,
+    /// An empty string clears it.
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+    #[serde(default)]
+    pub push_without_asking: Option<bool>,
+    #[serde(default)]
+    pub no_sandbox: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RepoRemoveParams {
+    /// The repository's name in the project.
+    pub repo: String,
+    /// The project's name or id. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuideParams {
+    /// drive, pipelines, scripts or setup. Leave it out for the list.
+    #[serde(default)]
+    pub topic: Option<String>,
+}
+
+/// The shipped skills' text, for `guide`.
+const GUIDES: &[(&str, &str, &str)] = &[
+    (
+        "drive",
+        "Driving items: next, workers, the person's decisions.",
+        include_str!("../plugin/skills/eom-drive/SKILL.md"),
+    ),
+    (
+        "pipelines",
+        "Writing and changing pipelines.",
+        include_str!("../plugin/skills/eom-pipelines/SKILL.md"),
+    ),
+    (
+        "scripts",
+        "Writing project scripts.",
+        include_str!("../plugin/skills/eom-scripts/SKILL.md"),
+    ),
+    (
+        "setup",
+        "Setting EO Mini up in a repository.",
+        include_str!("../codex/skills/eom-setup/SKILL.md"),
+    ),
+];
+
+#[derive(Clone)]
+pub struct Server {
+    /// The folder the session started in.
+    start: PathBuf,
+    /// `--project`, if given.
+    flag: Option<String>,
+    eom_bin: PathBuf,
+    host: Option<proc::Info>,
+    driver: Arc<Mutex<Option<String>>>,
+    /// This process's watcher driver, once a scheduled tick called next as one.
+    watcher: Arc<Mutex<Option<String>>>,
+    client: Arc<Mutex<Option<String>>>,
+    hello: Arc<Mutex<Option<hosts::Hello>>>,
+    /// This run's row in `host_runs`, once the client has said hello.
+    run: Arc<Mutex<Option<String>>>,
+    place: Arc<Mutex<Place>>,
+    /// The project this session chose with `project_use`.
+    bound: Arc<Mutex<Option<String>>>,
+    /// Started by EO Mini's Claude Code plugin, whose agents it can name.
+    plugin: bool,
     tool_router: ToolRouter<Server>,
 }
 
@@ -197,81 +461,69 @@ fn result(r: Result<Value>) -> Result<CallToolResult, McpError> {
 impl Server {
     /// A server for a session started in `cwd`; `project` is `--project`.
     pub fn new(cwd: PathBuf, eom_bin: PathBuf, project: Option<&str>) -> Server {
-        let (found, via) = Project::find_for_session(&cwd, project);
-        let set_up = matches!(found, Found::Project(_));
-        // A project named by EOM_PROJECT, --project or a home folder is
-        // worked in through its repository, wherever the session started.
-        let named = matches!(via, Some(Via::Env | Via::Flag | Via::HomeFolder));
-        let named_problem = match (&found, via) {
-            (Found::Project(_), _) => None,
-            (Found::NotARepo(e), Some(v @ (Via::Env | Via::Flag))) => Some(format!(
-                "The project {} can't be used: {e}. `eom project list` shows the projects; fix the name, then restart the agent session.",
-                v.describe()
-            )),
-            (_, Some(v @ (Via::Env | Via::Flag))) => Some(format!(
-                "The project {} isn't usable yet. Run `eom doctor` in its repository, then restart the agent session.",
-                v.describe()
-            )),
-            _ => None,
-        };
-        let cwd = match (&found, named) {
-            (Found::Project(p), true) => p.repo.toplevel.clone(),
-            _ => cwd,
-        };
-        let wrong_folder = match &found {
-            Found::Project(_) if named => None,
-            Found::Project(p) => {
-                let top = &p.repo.toplevel;
-                let real = |d: &std::path::Path| crate::paths::canonical(d).ok();
-                (real(&cwd) != real(top)).then(|| top.clone())
-            }
-            _ => None,
-        };
-        let codex_agents = match &found {
-            Found::Project(p) => crate::codex::agents_installed(&p.repo.toplevel),
-            _ => false,
-        };
-        let mut tool_router = Self::tool_router();
-        if !set_up {
-            for t in [
-                "item_create",
-                "item_cancel",
-                "item_detail",
-                "next",
-                "brief",
-                "submit",
-                "ask",
-                "heartbeat",
-                "release",
-                "decide",
-                "agent_decide",
-                "poll",
-                "item_park",
-            ] {
-                tool_router.remove_route(t);
-            }
-        }
+        let place = Place::find(&cwd, project, None);
         Server {
-            cwd,
+            start: cwd,
+            flag: project.map(str::to_string),
             eom_bin,
             host: proc::host_session(),
             driver: Arc::new(Mutex::new(None)),
             watcher: Arc::new(Mutex::new(None)),
             client: Arc::new(Mutex::new(None)),
+            hello: Arc::new(Mutex::new(None)),
             run: Arc::new(Mutex::new(None)),
-            set_up,
+            place: Arc::new(Mutex::new(place)),
+            bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
-            codex_agents,
-            wrong_folder,
-            via: if set_up { via } else { None },
-            named_problem,
-            tool_router,
+            tool_router: Self::tool_router(),
         }
     }
 
+    fn place(&self) -> Place {
+        self.place.lock().expect("place lock").clone()
+    }
+
+    fn set_up(&self) -> bool {
+        self.place.lock().expect("place lock").set_up
+    }
+
+    /// Whether the session is offered `tool` now.
+    fn offers(&self, tool: &str) -> bool {
+        self.set_up() || WITHOUT_PROJECT.contains(&tool)
+    }
+
+    /// Looks for the session's project again, after a change that may give
+    /// it one or change it. Says whether the tools offered changed.
+    fn refind(&self) -> bool {
+        let bound = self.bound.lock().expect("bound lock").clone();
+        let place = Place::find(&self.start, self.flag.as_deref(), bound.as_deref());
+        let mut p = self.place.lock().expect("place lock");
+        let changed = p.set_up != place.set_up;
+        let moved = p.project != place.project || p.cwd != place.cwd;
+        *p = place;
+        drop(p);
+        if moved {
+            // Drivers, watchers and host runs are rows of one project's store.
+            *self.driver.lock().expect("driver lock") = None;
+            *self.watcher.lock().expect("watcher lock") = None;
+            *self.run.lock().expect("run lock") = None;
+            let hello = self.hello.lock().expect("hello lock").clone();
+            if let Some(h) = hello {
+                self.start_host_run(h);
+            }
+        }
+        changed
+    }
+
     fn engine(&self) -> Result<Engine> {
-        let mut project = crate::commands::require_project(&self.cwd)?;
-        if let Some(via) = self.via {
+        let place = self.place();
+        if !place.set_up {
+            anyhow::bail!(
+                "this session has no project yet: call project_list, ask the person which project they mean, then call project_use"
+            );
+        }
+        let mut project = crate::commands::require_project(&place.cwd)?;
+        if let Some(via) = place.via {
             project.set_via(via);
         }
         Engine::open(project, self.eom_bin.clone())
@@ -312,7 +564,7 @@ impl Server {
     /// Records this run once the client has said who it is, and probes the
     /// network on a thread of its own so the handshake stays quick.
     fn start_host_run(&self, hello: hosts::Hello) {
-        if !self.set_up {
+        if !self.set_up() {
             return;
         }
         let Ok(engine) = self.engine() else { return };
@@ -352,7 +604,7 @@ impl Server {
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
             .with_plugin(self.plugin)
-            .with_codex_agents(self.codex_agents)
+            .with_codex_agents(self.place().codex_agents)
     }
 
     #[tool(
@@ -426,16 +678,9 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn project_status(&self, meta: RequestMetaObject) -> Result<CallToolResult, McpError> {
-        if !self.set_up {
-            if let Some(msg) = &self.named_problem {
-                return result(Ok(json!({ "set_up": false, "message": msg })));
-            }
-            let msg = match Project::find(&self.cwd) {
-                Found::NotARepo(_) => "This folder isn't in a git repository. EO Mini works in a git repository: open the agent session in one.".to_string(),
-                Found::Broken(_, file, e) => format!("{} can't be read ({e}). Fix it, then restart the agent session.", file.display()),
-                _ => "EO Mini isn't set up in this repository. Run `eom init` in it, commit eom/, then restart the agent session.".to_string(),
-            };
-            return result(Ok(json!({ "set_up": false, "message": msg })));
+        let place = self.place();
+        if !place.set_up {
+            return result(Ok(self.without_project(&place)));
         }
         self.with_engine("project_status", Some(meta), |_, engine| {
             let mut v = serde_json::to_value(engine.status()?)?;
@@ -459,15 +704,20 @@ impl Server {
         Parameters(p): Parameters<NextParams>,
         meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
+        let place = self.place();
+        if !place.set_up {
+            return result(Ok(self.no_project(&place)));
+        }
         self.with_engine("next", Some(meta), move |me, engine| {
-            if let Some(top) = &me.wrong_folder {
+            let place = me.place();
+            if let Some(top) = &place.wrong_folder {
                 return Ok(json!({
                     "kind": "wrong_folder",
                     "contract": crate::contract::CONTRACT,
                     "top": top,
                     "rule": format!(
                         "This session started in {}, a folder inside the repository, so workers can't reach the item worktrees in {}/.eom/worktrees. Tell the person to restart the session in {}. Don't drive items from here.",
-                        me.cwd.display(),
+                        me.start.display(),
                         top.display(),
                         top.display()
                     ),
@@ -707,14 +957,428 @@ impl Server {
         })
         .await
     }
+
+    #[tool(
+        name = "project_list",
+        description = "Every EO Mini project: its id, name, description, its repositories' names, and which one this session is in.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn project_list(&self) -> Result<CallToolResult, McpError> {
+        self.blocking(|me| {
+            let current = me.place().project;
+            crate::projects::list(current.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_read",
+        description = "One project, this session's by default: its description, key prefix and folders, and each repository with its description, path, GitHub repository, base branch, settings (and whether each comes from its eom/ file or the registry), the pipelines it can run with how each delivers work, and anything wrong with it. Read it before filing work.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn project_read(
+        &self,
+        Parameters(p): Parameters<ProjectRefParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let id = me.project_arg(p.project)?;
+            let mut v = crate::projects::read(&id)?;
+            v["this_session"] = json!(me.place().project.as_deref() == v["id"].as_str());
+            Ok(v)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_use",
+        description = "Binds this session to the project the person named, when the folder it started in names none. Changes nothing else. Then call next.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn project_use(
+        &self,
+        Parameters(p): Parameters<ProjectUseParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.clone();
+        let out = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let reg = crate::registry::Registry::open_read_only()?
+                .ok_or_else(|| anyhow::anyhow!("no EO Mini project is registered yet"))?;
+            let project = reg.project(p.project.trim())?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "there's no EO Mini project named {}; project_list shows them",
+                    p.project.trim()
+                )
+            })?;
+            let place = me.place();
+            if let (Some(via @ (Via::Repository | Via::Env | Via::Flag | Via::HomeFolder)), Some(cur)) =
+                (place.via, place.project.as_deref())
+                && cur != project.id
+            {
+                anyhow::bail!(
+                    "this session is in another project ({}), so it can't switch; start a session outside it to work in {}",
+                    via.describe(),
+                    project.name
+                );
+            }
+            if let Some(host) = &me.host {
+                // Best effort: without it the binding lasts as long as this server.
+                if let Ok(w) = crate::registry::Registry::open() {
+                    let _ = w.bind_session(host.pid, host.start, &project.id);
+                }
+            }
+            *me.bound.lock().expect("bound lock") = Some(project.id.clone());
+            Ok(json!({ "project": project.id, "name": project.name }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("the call stopped: {e}"), None))?;
+        let mut v = match out {
+            Ok(v) => v,
+            Err(e) => return result(Err(e)),
+        };
+        self.after_change(&peer).await;
+        let place = self.place();
+        v["set_up"] = json!(place.set_up);
+        v["rule"] = json!(if place.set_up {
+            "Call next.".to_string()
+        } else {
+            place.named_problem.clone().unwrap_or_else(|| {
+                "The project has no repositories yet: ask the person which checkouts belong to it and add each with repo_add.".to_string()
+            })
+        });
+        result(Ok(v))
+    }
+
+    #[tool(
+        name = "project_create",
+        description = "Adds a project, on the person's yes, with their words as quote. Then add its repositories with repo_add.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn project_create(
+        &self,
+        Parameters(p): Parameters<ProjectCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            if p.description.trim().is_empty() {
+                anyhow::bail!("a project needs a description: ask the person what it is");
+            }
+            let new = crate::registry::NewProject {
+                name: p.name,
+                description: p.description,
+                key_prefix: p.key_prefix.trim().to_string(),
+                worktree_folder: p
+                    .worktree_folder
+                    .filter(|w| !w.trim().is_empty())
+                    .map(|w| me.path_arg(&w)),
+                home_folders: p.home_folders.iter().map(|h| me.path_arg(h)).collect(),
+            };
+            let row = crate::projects::create(&new, Some(&p.quote), Channel::Mcp)?;
+            let mut v = serde_json::to_value(&row)?;
+            v["rule"] = json!("Add the project's repositories with repo_add, then call project_use if this session should work in it.");
+            Ok(v)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_update",
+        description = "Changes a project's name, description, worktree folder or home folders, on the person's yes, with their words as quote.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn project_update(
+        &self,
+        Parameters(p): Parameters<ProjectUpdateParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let r = self
+            .blocking(move |me| {
+                let id = me.project_arg(p.project)?;
+                let c = crate::registry::ProjectChanges {
+                    name: p.name,
+                    description: p.description,
+                    worktree_folder: p.worktree_folder.map(|w| {
+                        if w.trim().is_empty() {
+                            PathBuf::new()
+                        } else {
+                            me.path_arg(&w)
+                        }
+                    }),
+                    home_folders: p
+                        .home_folders
+                        .map(|h| h.iter().map(|d| me.path_arg(d)).collect()),
+                };
+                let row = crate::projects::update(&id, &c, Some(&p.quote), Channel::Mcp)?;
+                Ok(serde_json::to_value(&row)?)
+            })
+            .await;
+        self.after_change(&peer).await;
+        r
+    }
+
+    #[tool(
+        name = "repo_add",
+        description = "Adds a repository to a project, on the person's yes, with their words as quote: checks it's a git repository no project holds, and reads origin and the default branch where they aren't given.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_add(
+        &self,
+        Parameters(p): Parameters<RepoAddParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let r = self
+            .blocking(move |me| {
+                let id = me.project_arg(p.project)?;
+                if p.description.trim().is_empty() {
+                    anyhow::bail!("a repository needs a description: ask the person what it holds");
+                }
+                let new = crate::registry::NewRepo {
+                    name: p.name.unwrap_or_default().trim().to_string(),
+                    path: me.path_arg(&p.path),
+                    description: p.description.trim().to_string(),
+                    github_repo: p.github_repo,
+                    base_branch: p.base_branch,
+                    settings: crate::registry::RepoSettings {
+                        default_pipeline: p.default_pipeline.filter(|v| !v.trim().is_empty()),
+                        test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
+                        setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
+                        push_without_asking: p.push_without_asking.unwrap_or(false),
+                        no_sandbox: p.no_sandbox.unwrap_or(false),
+                    },
+                };
+                let (project, row) =
+                    crate::projects::add_repo(&id, &new, Some(&p.quote), Channel::Mcp)?;
+                let mut v = serde_json::to_value(&row)?;
+                v["project"] = json!(project.name);
+                Ok(v)
+            })
+            .await;
+        self.after_change(&peer).await;
+        r
+    }
+
+    #[tool(
+        name = "repo_update",
+        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_update(
+        &self,
+        Parameters(p): Parameters<RepoUpdateParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let r = self
+            .blocking(move |me| {
+                let id = me.project_arg(p.project)?;
+                let c = crate::registry::RepoChanges {
+                    description: p.description,
+                    path: p.path.map(|x| me.path_arg(&x)),
+                    base_branch: p.base_branch,
+                    github_repo: p.github_repo,
+                    default_pipeline: p.default_pipeline,
+                    test_cmd: p.test_cmd,
+                    setup_cmd: p.setup_cmd,
+                    push_without_asking: p.push_without_asking,
+                    no_sandbox: p.no_sandbox,
+                };
+                let row =
+                    crate::projects::update_repo(&id, &p.repo, &c, Some(&p.quote), Channel::Mcp)?;
+                Ok(serde_json::to_value(&row)?)
+            })
+            .await;
+        self.after_change(&peer).await;
+        r
+    }
+
+    #[tool(
+        name = "repo_remove",
+        description = "Takes a repository out of its project, on the person's yes, with their words as quote. Refused while it has open items. Its checkout and branches stay as they are.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn repo_remove(
+        &self,
+        Parameters(p): Parameters<RepoRemoveParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let r = self
+            .blocking(move |me| {
+                let id = me.project_arg(p.project)?;
+                crate::projects::remove_repo(&id, &p.repo, Some(&p.quote), Channel::Mcp)?;
+                Ok(json!({ "removed": p.repo }))
+            })
+            .await;
+        self.after_change(&peer).await;
+        r
+    }
+
+    #[tool(
+        name = "guide",
+        description = "EO Mini's guides, for an agent without its skills: drive, pipelines, scripts or setup. Leave topic out for the list.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn guide(
+        &self,
+        Parameters(p): Parameters<GuideParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let topics: Vec<Value> = GUIDES
+            .iter()
+            .map(|(t, about, _)| json!({ "topic": t, "about": about }))
+            .collect();
+        match p.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            None => result(Ok(json!({ "topics": topics }))),
+            Some(t) => match GUIDES.iter().find(|(name, _, _)| *name == t) {
+                Some((name, _, text)) => result(Ok(json!({ "topic": name, "text": text }))),
+                None => result(Err(anyhow::anyhow!(
+                    "there's no guide {t}; the guides are drive, pipelines, scripts and setup"
+                ))),
+            },
+        }
+    }
+}
+
+impl Server {
+    /// What `project_status` says when the session has no project.
+    fn without_project(&self, place: &Place) -> Value {
+        let msg = if let Some(msg) = &place.named_problem {
+            msg.clone()
+        } else {
+            match Project::find(&self.start) {
+                Found::NotARepo(_) => "This folder isn't in a git repository and names no project. Call project_list, ask the person which project they mean, then call project_use; or, on their word, set one up with project_create and repo_add.".to_string(),
+                Found::Broken(_, file, e) => format!("{} can't be read ({e}). Fix it, then restart the agent session.", file.display()),
+                _ => "EO Mini isn't set up in this repository. Run `eom init` in it, commit eom/, then restart the agent session. To work in a project EO Mini already has, call project_list, ask the person which one, then call project_use.".to_string(),
+            }
+        };
+        json!({ "set_up": false, "message": msg, "guide": "guide lists EO Mini's guides" })
+    }
+
+    /// `next`'s answer when the session has no project (plan §3).
+    fn no_project(&self, place: &Place) -> Value {
+        let rule = match &place.named_problem {
+            Some(msg) => format!("{msg} Tell the person; don't drive items until it's fixed."),
+            None => "Call project_list and ask the person which project they mean, then call project_use with it. Don't pick one for them.".to_string(),
+        };
+        json!({
+            "kind": "no_project",
+            "contract": crate::contract::CONTRACT,
+            "project": place.project,
+            "rule": rule,
+        })
+    }
+
+    /// The project a project tool means: the one named, or this session's.
+    fn project_arg(&self, p: Option<String>) -> Result<String> {
+        match p.filter(|p| !p.trim().is_empty()) {
+            Some(p) => Ok(p),
+            None => self.place().project.ok_or_else(|| {
+                anyhow::anyhow!("this session has no project: name one (project_list shows them)")
+            }),
+        }
+    }
+
+    fn path_arg(&self, p: &str) -> PathBuf {
+        self.start.join(p.trim())
+    }
+
+    /// Runs `f` off the async thread.
+    async fn blocking<F>(&self, f: F) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(&Server) -> Result<Value> + Send + 'static,
+    {
+        let me = self.clone();
+        let out = tokio::task::spawn_blocking(move || f(&me))
+            .await
+            .map_err(|e| McpError::internal_error(format!("the call stopped: {e}"), None))?;
+        result(out)
+    }
+
+    /// After a change to a project: looks again, and tells the client when
+    /// the tools offered changed.
+    async fn after_change(&self, peer: &Peer<RoleServer>) {
+        let me = self.clone();
+        let changed = tokio::task::spawn_blocking(move || me.refind())
+            .await
+            .unwrap_or(false);
+        if changed {
+            let _ = peer.notify_tool_list_changed().await;
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("eom", crate::VERSION))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("eom", crate::VERSION))
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        rmcp::handler::server::common::reject_cursor(request.as_ref())?;
+        Ok(rmcp::model::ListToolsResult {
+            tools: self
+                .tool_router
+                .list_all()
+                .into_iter()
+                .filter(|t| self.offers(&t.name))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        if !self.offers(name) {
+            return None;
+        }
+        self.tool_router.get(name).cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        if !self.offers(&request.name) {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": format!(
+                    "{} needs a project: call next, which says how to find one",
+                    request.name
+                )
+            }))
+            .into());
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
     }
 
     async fn initialize(
@@ -723,11 +1387,13 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
         *self.client.lock().expect("client lock") = Some(request.client_info.name.clone());
-        self.start_host_run(hosts::Hello {
+        let hello = hosts::Hello {
             client: Some(request.client_info.name.clone()),
             client_version: Some(request.client_info.version.clone()),
             protocol: Some(request.protocol_version.to_string()),
-        });
+        };
+        *self.hello.lock().expect("hello lock") = Some(hello.clone());
+        self.start_host_run(hello);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -740,21 +1406,22 @@ pub fn serve(cwd: PathBuf, eom_bin: PathBuf, project: Option<String>) -> Result<
         .build()?;
     rt.block_on(async move {
         let server = Server::new(cwd, eom_bin, project.as_deref());
-        if server.set_up {
-            let ticker = server.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(TICK_EVERY).await;
-                    let s = ticker.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(e) = s.engine() {
-                            let _ = e.tick();
-                        }
-                    })
-                    .await;
+        let ticker = server.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TICK_EVERY).await;
+                if !ticker.set_up() {
+                    continue;
                 }
-            });
-        }
+                let s = ticker.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(e) = s.engine() {
+                        let _ = e.tick();
+                    }
+                })
+                .await;
+            }
+        });
         let service = server.serve(rmcp::transport::stdio()).await?;
         service.waiting().await?;
         Ok::<(), anyhow::Error>(())

@@ -65,8 +65,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 1,
         sql: SCHEMA_V9,
     },
+    // Items in a repository (phase 6): a binary that knows one repository
+    // per project would run them in the wrong one, so it must stop.
     Migration {
-        contract: 1,
+        contract: 2,
         sql: SCHEMA_V10,
     },
 ];
@@ -690,6 +692,24 @@ impl Store {
             params![item_id, ids::now_ms(), kind, data.to_string()],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Keys of the items worked in the repository `repo` that are open or
+    /// blocked, or whose cleanup or other job hasn't run yet; with `first`,
+    /// also those made before phase 6, which have no repository.
+    pub fn open_keys_in_repo(&self, repo: &str, first: bool) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.key FROM items i
+             WHERE (i.repo = ?1 OR (i.repo IS NULL AND ?2))
+               AND (i.state IN ('open', 'blocked')
+                    OR EXISTS (SELECT 1 FROM jobs j WHERE j.item_id = i.id
+                               AND j.state IN ('queued', 'running')))
+             ORDER BY i.id",
+        )?;
+        let rows = stmt
+            .query_map(params![repo, first], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
     }
 
     /// Open and blocked items, oldest first, with what each is waiting on.

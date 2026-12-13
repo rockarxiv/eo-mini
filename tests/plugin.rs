@@ -180,6 +180,7 @@ fn the_drive_skill_covers_every_kind_next_can_answer() {
         "awaiting_person",
         "waiting",
         "wrong_folder",
+        "no_project",
         "owned_elsewhere",
         "idle",
     ] {
@@ -266,10 +267,13 @@ fn the_shim_runs_the_recorded_binary_with_its_contracts() {
     fs::create_dir_all(other.path().join("bin")).unwrap();
     let src = fs::read_to_string(plugin_dir().join("bin/eom")).unwrap();
     let changed = src.replace(
-        "\ncontracts=1\n",
+        &format!("\ncontracts={CONTRACT}\n"),
         &format!("\ncontracts={}\n", CONTRACT + 5),
     );
-    assert_ne!(src, changed, "the shim has a contracts=1 line");
+    assert_ne!(
+        src, changed,
+        "the shim has a contracts= line for this contract"
+    );
     let path = other.path().join("bin/eom");
     fs::write(&path, changed).unwrap();
     #[cfg(unix)]

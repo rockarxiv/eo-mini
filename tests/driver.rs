@@ -44,7 +44,7 @@ impl Driver {
                 },
             )
             .unwrap();
-        assert_eq!(v["contract"], 1, "{v}");
+        assert_eq!(v["contract"], eom::contract::CONTRACT, "{v}");
         assert!(v["pending_decisions"].is_array(), "{v}");
         assert!(v["rule"].is_string() || v["kind"] == "idle", "{v}");
         v
