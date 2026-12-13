@@ -1,6 +1,6 @@
 # EO Mini: implementation slices
 
-The build order in [plan.md §16](plan.md#16-build-order) has phases 1 to 6, with phase 4 (sealed runs) moved to an optional backlog. Phase 1 alone is still too big to build and check in one go, so this page cuts phases 1 to 3 into **slices**. Phases 5 and 6 are small enough to stay one slice each.
+The build order in [plan.md §16](plan.md#16-build-order) has phases 1 to 6, with phase 4 (sealed runs) moved to an optional backlog. Phase 1 alone is still too big to build and check in one go, so this page cuts phases 1, 2, 3 and 5 into **slices**. Phase 6 is small enough to stay one slice.
 
 Each slice:
 
@@ -175,9 +175,17 @@ Settle the open points listed in §16 before slice 2.3. Six slices:
 
    **Built.** `poll` runs the due checks and jobs and says whether the tick has work: a worker to spawn or a question not yet reported, on an item whose chat is gone or that was parked for it. `next(driver: "watcher")` drives those items as the watcher, a driver of its own per `eom mcp` process, so its leases end with the tick's chat. It holds the project's `watcher` claim (20 minutes, renewed by each call), so a second tick answers `watcher_busy` and stops. It adopts nothing; an open chat doesn't adopt an item while a tick's lease on it is live, and gets `watcher_working` with "Stop here" for its own items the tick is working on. It never relays a question: the first tick that sees one gets it as `needs_person` with the `eom decide` command to put at the end of its reply, and later ticks don't repeat it (schema 8: `items.watcher_parked_at`, `decisions.watcher_reported_at`). `item_park` takes the person's words; the chat then gets `parked` for that item until it calls `next` with the item, which takes it back once no tick holds it. That differs from the plan's "the owner's next `next` call takes it back", which would undo a park at the chat's next call. The Codex `eom-setup` skill explains the tick and its cost, and creates the 10-minute standalone task with the plan's prompt on the person's yes, or gives them the settings. `eom doctor` shows when the last tick ran and how often, and warns when a Codex repository has none or the last is over 30 minutes old. The proofs are in `tests/watcher.rs`. Not yet tried in the Codex app; whether a standalone task can run every 10 minutes, and whether the app gives each tick its own `eom mcp`, are still the experiment's.
 
-## Phases 5 and 6
+## Phase 5: custom scripts and pipeline editing
 
-One slice each, as in §16: custom scripts and the pipeline-editing skills, and the optional minimal UI. Custom scripts have no approval command: the agent asks the person before adding or changing one and writes it on their yes, as for a pipeline edit, and an item runs the script committed on the base branch (plan §4, §10).
+Custom scripts have no approval command: the agent asks the person before adding or changing one and writes it on their yes, as for a pipeline edit, and an item runs the script committed on the base branch (plan §4, §10). Three slices:
+
+1. **Custom script manifests.** `eom/scripts/<name>.yaml` beside the program it runs, the manifest format (results, use, time limit, whether it's safe to repeat, the programs it needs, the secrets it reads), `eom validate` for manifests and for steps that `run:` a custom script, the item's snapshot keeping the manifest and the program with a content hash from the base branch commit, `eom script list`, and `eom doctor` checks. *Try it:* write a script and its manifest, see `eom validate` name what's wrong, commit it, and see `eom script list` show its hash. *Proves it:* validator tests for every new rule, and a snapshot test that an item keeps the committed script while the working tree changes, and that an item refuses to start on a script that isn't committed. **Built.** `src/custom.rs`, `eom script list`, the script rules in `docs/pipelines.md`, `docs/scripts.md`; tests in `tests/validate.rs` and `tests/scripts.rs`.
+2. **Running custom scripts.** The job runner runs the snapshot's copy of the program (never the working tree's), with the input on stdin and the result on stdout as for shipped scripts, outside the verify sandbox, with the secrets its manifest declares, its time limit and its retry rule. Watch scripts get their `state` back. `eom log` shows which hash ran. `eom script test` runs a script once on a sample input. `docs/scripts.md` is the contract. *Try it:* a pipeline with a custom `script` step and a custom `watch` step runs end to end. *Proves it:* tests for the results a script declares and one it doesn't, a crash, a timeout, a watch that waits and then answers, a declared secret reaching the script and being redacted, and an edit to the working tree after the item started that doesn't reach it. They run on Linux, macOS and Windows.
+3. **The editing skills.** `eom-pipelines` (changing a process) and `eom-scripts` (writing or changing a custom script) for the Claude Code plugin and for Codex: show the person the change or the diff, write it only on their yes in chat, run `eom validate` (and `eom script test` where it's safe), and remind them that items use what's committed on the base branch. The `eom-drive` skill points to them. *Try it:* ask a session to add a lint step to `minimal.yaml`. *Proves it:* the plugin and Codex tests check the skills against the binary's commands.
+
+## Phase 6
+
+One slice, as in §16: the optional minimal UI.
 
 ## Backlog
 

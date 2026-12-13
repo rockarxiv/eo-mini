@@ -1,7 +1,8 @@
 //! The rules an item runs on (plan §4, §7).
 //!
 //! When an item is created, EO Mini copies its rules (`project.yaml`, the
-//! pipelines, the actions, and the manifests of the shipped scripts it uses)
+//! pipelines, the actions, the manifests of the shipped scripts it uses, and
+//! the custom scripts it runs, programs included)
 //! from the committed `eom/` at the base branch commit its worktree starts
 //! from. Before `eom/` is first committed, it takes them from the working tree
 //! and says so. The item keeps that copy however `eom/` changes afterwards.
@@ -43,6 +44,10 @@ pub struct Rules {
     /// `name@version` → SHA-256 of the manifest built into this binary.
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
+    /// The project's own scripts the item's pipeline runs, with their
+    /// programs, as committed at the base commit (plan §10).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_scripts: BTreeMap<String, crate::custom::Kept>,
     /// `eom/allowed-findings.yaml`, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_findings: Option<String>,
@@ -81,19 +86,30 @@ impl Rules {
             .unwrap_or_default()
     }
 
-    /// Records the manifests of the shipped scripts `pipeline` uses.
+    /// The custom scripts' manifests, by name, for checking pipelines.
+    pub fn custom_manifests(&self) -> BTreeMap<String, crate::custom::Manifest> {
+        self.custom_scripts
+            .iter()
+            .filter_map(|(n, k)| k.parsed().ok().map(|m| (n.clone(), m)))
+            .collect()
+    }
+
+    /// Records the manifests of the shipped scripts `pipeline` uses, and
+    /// keeps only the custom scripts it uses.
     pub fn record_scripts(&mut self, pipeline: &Pipeline) {
         let mut runs: Vec<(String, u32)> = Vec::new();
+        let mut custom: Vec<String> = Vec::new();
         for s in &pipeline.steps {
-            if let Some(r) = &s.run
-                && let Ok(ScriptRef::Shipped { name, version }) = scripts::parse_run(r)
-            {
-                runs.push((name, version));
+            match s.run.as_deref().map(scripts::parse_run) {
+                Some(Ok(ScriptRef::Shipped { name, version })) => runs.push((name, version)),
+                Some(Ok(ScriptRef::Custom(name))) => custom.push(name),
+                _ => {}
             }
             if s.cleanup.as_ref().is_some_and(|c| !c.is_empty()) {
                 runs.push(("cleanup".into(), 1));
             }
         }
+        self.custom_scripts.retain(|name, _| custom.contains(name));
         for (name, version) in runs {
             if let Some(m) = scripts::shipped(&name, version) {
                 let json = serde_json::to_string(m).unwrap_or_default();
@@ -133,6 +149,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
             pipelines: BTreeMap::new(),
             actions: BTreeMap::new(),
             scripts: BTreeMap::new(),
+            custom_scripts: crate::custom::at_commit(&top, &rel, c),
             allowed_findings: crate::git::try_run(
                 &top,
                 &[
@@ -173,6 +190,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         pipelines: BTreeMap::new(),
         actions: BTreeMap::new(),
         scripts: BTreeMap::new(),
+        custom_scripts: crate::custom::in_tree(eom_dir),
         allowed_findings: fs::read_to_string(eom_dir.join(crate::scan::ALLOWED_FINDINGS_FILE)).ok(),
     };
     for (sub, map) in [

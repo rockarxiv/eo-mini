@@ -527,19 +527,26 @@ impl Engine {
             );
         };
         let actions = rules.actions();
+        let custom = rules.custom_manifests();
         let ctx = validate::Context {
             actions: &actions,
             project: Some(&config),
+            scripts: &custom,
         };
         let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
-        if let Some(f) = validate::validate_pipeline(&file, &src, &ctx)
+        let findings = validate::validate_pipeline(&file, &src, &ctx);
+        // A script that's only in the working tree gets the clearer message
+        // from check_runnable, so it goes first when the pipeline parses.
+        if let Ok(pipeline) = Pipeline::parse(&src) {
+            check_runnable(&name, &pipeline, &rules, &self.project.eom_dir)?;
+        }
+        if let Some(f) = findings
             .into_iter()
             .find(|f| f.severity == validate::Severity::Error)
         {
             bail!("{file} has problems, so no item was made; run `eom validate`. First: {f}");
         }
         let pipeline = Pipeline::parse(&src)?;
-        check_runnable(&name, &pipeline)?;
         rules.record_scripts(&pipeline);
         let first = pipeline
             .steps
@@ -2231,7 +2238,7 @@ impl Engine {
             );
         };
         let pipeline = Pipeline::parse(&src)?;
-        check_runnable(&item.pipeline, &pipeline)?;
+        check_runnable(&item.pipeline, &pipeline, &rules, &self.project.eom_dir)?;
         rules.record_scripts(&pipeline);
         let snapshot_id = snapshot::save(self.conn(), &rules)?;
         self.conn().execute(
@@ -2926,7 +2933,12 @@ impl Engine {
 }
 
 /// Refuses pipelines with steps this version can't run yet.
-fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
+fn check_runnable(name: &str, pipeline: &Pipeline, rules: &Rules, in_tree: &Path) -> Result<()> {
+    let base = rules
+        .base_commit
+        .as_deref()
+        .map(|c| format!("the base branch commit {}", &c[..c.len().min(12)]))
+        .unwrap_or_else(|| "the base branch".into());
     for s in &pipeline.steps {
         match s.kind() {
             Some(Kind::Script) | Some(Kind::Watch) => {
@@ -2938,10 +2950,44 @@ fn check_runnable(name: &str, pipeline: &Pipeline) -> Result<()> {
                         "pipeline `{name}` runs {run} at `{}`, which isn't runnable in this eom yet",
                         s.id
                     ),
-                    _ => bail!(
-                        "pipeline `{name}` runs the project script `{run}` at `{}`; project scripts come in a later phase",
-                        s.id
-                    ),
+                    Ok(ScriptRef::Custom(script)) => match rules.custom_scripts.get(&script) {
+                        None if rules.source == snapshot::Source::Commit
+                            && in_tree
+                                .join(crate::custom::DIR)
+                                .join(format!("{script}.yaml"))
+                                .is_file() =>
+                        {
+                            bail!(
+                                "pipeline `{name}` runs the project script `{script}` at `{}`, but eom/scripts/{script}.yaml and its program aren't both committed at {base}. Items run the scripts committed on the base branch: commit them there, then try again",
+                                s.id
+                            )
+                        }
+                        None => bail!(
+                            "pipeline `{name}` runs the project script `{script}` at `{}`, but there's no eom/scripts/{script}.yaml with a program that reads",
+                            s.id
+                        ),
+                        Some(kept) => {
+                            let m = kept
+                                .parsed()
+                                .with_context(|| format!("eom/scripts/{script}.yaml"))?;
+                            let content = kept.content.as_bytes();
+                            if let Some(p) = crate::custom::check(&script, &m, Some(content))
+                                .into_iter()
+                                .find(|p| !p.warning)
+                            {
+                                bail!(
+                                    "the project script `{script}` has problems, so no item was made; run `eom validate`. First: {} [{}]",
+                                    p.message,
+                                    p.code
+                                );
+                            }
+                            bail!(
+                                "pipeline `{name}` runs the project script `{script}` at `{}`; this eom checks project scripts but runs them only from slice 5.2",
+                                s.id
+                            );
+                        }
+                    },
+                    Err(e) => bail!("pipeline `{name}` at `{}`: {e}", s.id),
                 }
             }
             _ => {}

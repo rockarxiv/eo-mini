@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use eom::actions::{self, Action};
+use eom::custom;
 use eom::project::ProjectConfig;
 use eom::templates;
 use eom::validate::{self, Context, Finding, Severity};
@@ -68,7 +69,22 @@ fn check_with(
     project: Option<&ProjectConfig>,
 ) -> Vec<Finding> {
     let src = serde_yaml_ng::to_string(v).unwrap();
-    let ctx = Context { actions, project };
+    let scripts = BTreeMap::new();
+    let ctx = Context {
+        actions,
+        project,
+        scripts: &scripts,
+    };
+    validate::validate_pipeline("test.yaml", &src, &ctx)
+}
+
+fn check_scripts(v: &Value, scripts: &BTreeMap<String, custom::Manifest>) -> Vec<Finding> {
+    let src = serde_yaml_ng::to_string(v).unwrap();
+    let ctx = Context {
+        actions: &actions::builtin(),
+        project: None,
+        scripts,
+    };
     validate::validate_pipeline("test.yaml", &src, &ctx)
 }
 
@@ -77,9 +93,11 @@ fn check(v: &Value) -> Vec<Finding> {
 }
 
 fn check_src(src: &str) -> Vec<Finding> {
+    let scripts = BTreeMap::new();
     let ctx = Context {
         actions: &actions::builtin(),
         project: None,
+        scripts: &scripts,
     };
     validate::validate_pipeline("test.yaml", src, &ctx)
 }
@@ -468,7 +486,7 @@ fn scripts_must_be_shipped_versions() {
 
     let mut v = minimal();
     set(&mut v, "worktree", "run", "my-setup".into());
-    has(&check(&v), "unapproved-script", Some("worktree"));
+    has_message(&check(&v), "unknown-script", "eom/scripts/my-setup.yaml");
 
     let mut v = delivery();
     set(&mut v, "sync", "run", "eom:watch-pr@1".into());
@@ -842,4 +860,162 @@ fn unreadable_files_are_reported() {
     std::fs::write(eom.join("pipelines/broken.yaml"), [0xff, 0xfe, 0x00]).unwrap();
     let r = validate::validate_project_dir(&eom, tmp.path());
     assert!(r.has_code("unreadable"), "{}", show(&r.findings));
+}
+
+// ------------------------------------------------------------ custom scripts
+
+fn manifest(src: &str) -> custom::Manifest {
+    custom::Manifest::parse(src).unwrap()
+}
+
+/// minimal.yaml with a custom `lint` step between worktree and implement.
+fn with_lint() -> Value {
+    let mut v = minimal();
+    let lint: Value = doc(
+        "id: lint\nkind: script\nrun: lint\nroutes:\n  clean: implement\n  dirty: implement\n  failed: needs-attention\n",
+    );
+    steps(&mut v).insert(1, lint);
+    route(&mut v, "worktree", "created", "lint");
+    v
+}
+
+#[test]
+fn a_step_can_run_a_custom_script_with_a_manifest() {
+    let scripts = BTreeMap::from([("lint".to_string(), manifest("results: [clean, dirty]\n"))]);
+    let v = with_lint();
+    let f = check_scripts(&v, &scripts);
+    assert!(
+        !f.iter().any(|f| f.severity == Severity::Error),
+        "{}",
+        show(&f)
+    );
+
+    // Without its manifest the step names the missing file.
+    has_message(&check(&v), "unknown-script", "eom/scripts/lint.yaml");
+
+    // Every result the manifest declares must be routed.
+    let mut v = with_lint();
+    unroute(&mut v, "lint", "dirty");
+    has_message(&check_scripts(&v, &scripts), "unrouted-result", "dirty");
+
+    // A watch script can't run as a script step, nor the other way round.
+    let watch = BTreeMap::from([(
+        "lint".to_string(),
+        manifest("use: watch\nresults: [clean, dirty]\n"),
+    )]);
+    has(
+        &check_scripts(&with_lint(), &watch),
+        "script-kind-mismatch",
+        Some("lint"),
+    );
+}
+
+#[test]
+fn a_custom_watch_scripts_outside_text_goes_to_a_planner() {
+    let scripts = BTreeMap::from([(
+        "ticket".to_string(),
+        manifest("use: watch\nresults: [commented, closed]\noutside_text_results: [commented]\n"),
+    )]);
+    let mut v = delivery();
+    set(&mut v, "watch-pr", "run", "ticket".into());
+    let routes = routes(&mut v, "watch-pr");
+    routes.clear();
+    for (r, t) in [
+        ("commented", "needs-attention"),
+        ("closed", "done"),
+        ("failed", "needs-attention"),
+        ("timed_out", "needs-attention"),
+    ] {
+        routes.insert(r.into(), t.into());
+    }
+    has(
+        &check_scripts(&v, &scripts),
+        "outside-text-to-person",
+        Some("watch-pr"),
+    );
+}
+
+#[test]
+fn script_manifests_are_checked_with_their_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("eom").join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let run = |name: &str, manifest: &str, program: Option<&str>| -> Vec<Finding> {
+        let path = scripts.join(format!("{name}.yaml"));
+        std::fs::write(&path, manifest).unwrap();
+        let prog = scripts.join(name);
+        let _ = std::fs::remove_file(&prog);
+        if let Some(p) = program {
+            std::fs::write(&prog, p).unwrap();
+        }
+        validate::validate_script_manifest(&path, "m.yaml", manifest)
+    };
+    assert!(run("ok", "results: [done]\n", Some("#!/bin/sh\n")).is_empty());
+    has(&run("a", "results: [done]\n", None), "script-program", None);
+    has(
+        &run("b", "results: [done]\n", Some("echo hi\n")),
+        "script-program",
+        None,
+    );
+    has(
+        &run("c", "results: []\n", Some("#!/bin/sh\n")),
+        "script-results",
+        None,
+    );
+    has(
+        &run("d", "results: [waiting]\n", Some("#!/bin/sh\n")),
+        "reserved-result",
+        None,
+    );
+    has(
+        &run("e", "results: [Done]\n", Some("#!/bin/sh\n")),
+        "bad-result-name",
+        None,
+    );
+    has(
+        &run(
+            "f",
+            "results: [done]\noutside_text_results: [other]\n",
+            Some("#!/bin/sh\n"),
+        ),
+        "script-outside-text",
+        None,
+    );
+    has(
+        &run(
+            "g",
+            "results: [done]\ntime_limit: soon\n",
+            Some("#!/bin/sh\n"),
+        ),
+        "bad-duration",
+        None,
+    );
+    has(
+        &run(
+            "h",
+            "results: [done]\nsecrets: [token]\n",
+            Some("#!/bin/sh\n"),
+        ),
+        "script-secret",
+        None,
+    );
+    has(
+        &run(
+            "i",
+            "results: [done]\nneeds: [\"a b\"]\n",
+            Some("#!/bin/sh\n"),
+        ),
+        "script-needs",
+        None,
+    );
+    has(
+        &run("j", "results: [done]\napprove: yes\n", Some("#!/bin/sh\n")),
+        "script-parse",
+        None,
+    );
+    has(
+        &run("Bad", "results: [done]\n", Some("#!/bin/sh\n")),
+        "script-name",
+        None,
+    );
 }

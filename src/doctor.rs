@@ -263,6 +263,8 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         checks.push(ok("eom/ validates"));
     }
 
+    script_checks(p, checks);
+
     match p.store_path() {
         Err(e) => checks.push(fail(format!("{e:#}"), "Check the data folder.")),
         Ok(path) if !path.exists() => checks.push(fail(
@@ -491,6 +493,72 @@ fn quick_output(prog: &str, args: &[&str]) -> Option<String> {
 }
 
 /// "2.1.300 (Claude Code)" → (2, 1, 300).
+/// The project's own scripts (phase 5): each reads, what it needs is on
+/// `PATH`, its secrets are set, and items can run the committed copy.
+fn script_checks(p: &Project, checks: &mut Vec<Check>) {
+    let top = p
+        .repo
+        .main_toplevel
+        .clone()
+        .unwrap_or(p.repo.toplevel.clone());
+    let listed = crate::custom::list(&top, &p.eom_dir, &p.config.base_branch);
+    if listed.is_empty() {
+        return;
+    }
+    let stored: Vec<String> = p
+        .store_path()
+        .ok()
+        .filter(|s| s.exists())
+        .and_then(|s| Store::open_read_only(&s).ok())
+        .and_then(|s| {
+            let mut stmt = s.conn().prepare("SELECT name FROM secrets").ok()?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+            Some(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    let base = &p.config.base_branch;
+    for l in &listed {
+        let name = &l.name;
+        if !l.problems.is_empty() {
+            checks.push(fail(
+                format!("Script {name} has {} problem(s)", l.problems.len()),
+                "Run `eom validate` to see them.",
+            ));
+            continue;
+        }
+        match l.committed {
+            crate::custom::Committed::Same => checks.push(ok(format!(
+                "Script {name} is committed on {base} ({})",
+                &l.hash.as_deref().unwrap_or_default()[..12]
+            ))),
+            crate::custom::Committed::Changed => checks.push(warn(
+                format!("Script {name} has changed since {base}'s commit, so items still run the committed copy"),
+                format!("Commit eom/scripts/ on {base} when the change is ready."),
+            )),
+            crate::custom::Committed::No => checks.push(warn(
+                format!("Script {name} isn't committed on {base}, so items can't run it yet"),
+                format!("Commit eom/scripts/{name}.yaml and its program on {base}."),
+            )),
+        }
+        for n in &l.needs {
+            if crate::shell::which(n).is_none() {
+                checks.push(warn(
+                    format!("Script {name} needs `{n}`, which isn't on PATH"),
+                    format!("Install {n}, or take it out of the script's `needs`."),
+                ));
+            }
+        }
+        for sec in &l.secrets {
+            if !stored.contains(sec) {
+                checks.push(warn(
+                    format!("Script {name} reads the secret {sec}, which isn't set"),
+                    format!("Run `eom secret set {sec}`."),
+                ));
+            }
+        }
+    }
+}
+
 pub fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
     let v = s.split_whitespace().next()?;
     let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());

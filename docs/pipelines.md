@@ -2,7 +2,7 @@
 
 A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order listed; each step ends with a **result**, and the step's `routes` say which step comes next for each result. The design behind this is [plan §5](plan.md#5-pipelines). This page is the reference for the file format and for every rule `eom validate` checks.
 
-`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/` and every file in `eom/actions/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data.
+`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data.
 
 ## The format
 
@@ -19,7 +19,7 @@ steps:
 | Kind | Fields | Results it can give |
 |---|---|---|
 | `agent` | `role` (implementer, reviewer, planner), `action`, optional `isolation` (`worktree`; `sealed` is an optional backlog item), `verify`, `max_attempts` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; with `isolation: sealed`, `failed` |
-| `script` | `run` (`eom:<name>@<version>`), `verify`, `max_attempts` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
+| `script` | `run` (`eom:<name>@<version>`, or a project script's name), `verify`, `max_attempts` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
 | `watch` | `run` (a watch script), `every` (default 10m), `give_up_after` | the script's results, `failed`; with `give_up_after`, `timed_out` |
 | `person` | `question`, `results` | exactly the `results` listed |
 | `done` | `outcome` (success, abandoned), `cleanup` (worktree, branch) | none |
@@ -28,7 +28,7 @@ Any step that can move back may also route `cycles_exhausted`. A route's target 
 
 `verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
 
-Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`.
+Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
 
 ## Routing rules
 
@@ -39,7 +39,7 @@ Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`
 | `unknown-target` | A route points at a step in the pipeline, or `$return`. |
 | `backward-needs-cycles` | A step with a route to an earlier step also routes `cycles_exhausted`, so a loop always ends with a person. Not counted as backward: a step routing to itself (counted by `max_attempts`), routes out of a person step, and routes into a watch step. `$return` from a step that isn't a person step counts as possibly backward. |
 | `return-required` | When two or more steps lead into a person step, its `retry` and `allow_finding` routes must be `$return`, so the item goes back where it came from. |
-| `outside-text-to-person` | The `watch-pr` results that carry other people's comments (`changes_requested`, `author_commented`, `others_commented`) go to a planner step, never straight to a person step or `$return`. |
+| `outside-text-to-person` | The results that carry other people's text (for `watch-pr`: `changes_requested`, `author_commented`, `others_commented`; for a project script, its `outside_text_results`) go to a planner step, never straight to a person step or `$return`. |
 | `first-step-done` | The first step isn't a done step. |
 | `no-done-step` | The pipeline has a done step. |
 | `done-has-routes` | A done step has no routes. |
@@ -56,7 +56,7 @@ Shipped scripts: `worktree@1`, `sync@1`, `publish@1`, `ready-pr@1`, `reply-pr@1`
 | `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
 | `unknown-role`, `unknown-action` | Agent steps name a shipped role and an action in `eom/actions/` or shipped with eom. |
 | `bad-isolation`, `not-yet-available` | `isolation` is `worktree`; `sealed` isn't available (it's an optional backlog item). |
-| `bad-run`, `unknown-script`, `script-kind-mismatch`, `unapproved-script` | `run` is `eom:<name>@<version>` naming a shipped script and version, and the script fits the step (a watch script on a watch step). Project scripts come later. |
+| `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/` ([scripts.md](scripts.md)), and the script fits the step (a watch script on a watch step). |
 | `bad-verify`, `unknown-check` | `verify` lists known checks, each once, and isn't empty. |
 | `bad-limit` | `max_attempts` and `max_cycles` are at least 1. |
 | `bad-duration` | `every` and `give_up_after` are durations like `10m` or `2h`. |
@@ -77,6 +77,20 @@ An action (`eom/actions/<name>.yaml`) is what an agent step asks for: its result
 | `empty-brief`, `unknown-placeholder` | The brief isn't empty and uses only known `{{placeholders}}`. |
 | `schema-invalid` | `schema` is a valid JSON Schema. |
 | `schema-results` | The schema requires the result field, and its `enum` (or `const`) is exactly the action's results. |
+
+## Script rules
+
+A project script (`eom/scripts/<name>.yaml` and its program) is described in [scripts.md](scripts.md).
+
+| Code | Rule |
+|---|---|
+| `script-parse` | The manifest is YAML in the script format, with no unknown fields. |
+| `script-name` | The file name is a lower-case name. |
+| `script-program` | The program is there beside the manifest, is text, starts with a `#!` line, and that line doesn't end in a carriage return. |
+| `script-results`, `reserved-result`, `bad-result-name` | The script has results, each once, each a lower-case name that EO Mini doesn't use itself. |
+| `script-outside-text` | `outside_text_results` lists only the script's own results. |
+| `bad-duration` | `time_limit` is a duration like `10m`, at most `6h`. |
+| `script-secret`, `script-needs` | `secrets` are names `eom secret set` takes, and `needs` are program names. |
 
 ## Project rules
 
