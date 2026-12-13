@@ -79,6 +79,22 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
             ".agents/skills/eom-setup/agents/openai.yaml",
             "skills/eom-setup/agents/openai.yaml",
         ),
+        (
+            ".agents/skills/eom-pipelines/SKILL.md",
+            "skills/eom-pipelines/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-pipelines/agents/openai.yaml",
+            "skills/eom-pipelines/agents/openai.yaml",
+        ),
+        (
+            ".agents/skills/eom-scripts/SKILL.md",
+            "skills/eom-scripts/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-scripts/agents/openai.yaml",
+            "skills/eom-scripts/agents/openai.yaml",
+        ),
     ] {
         assert_eq!(
             fs::read_to_string(repo.dir.join(dest)).unwrap(),

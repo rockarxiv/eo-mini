@@ -589,7 +589,7 @@ eo-mini/
 │  ├─ .claude-plugin/plugin.json
 │  ├─ .mcp.json            ${CLAUDE_PLUGIN_ROOT}/bin/eom mcp
 │  ├─ monitors/monitors.json   ${CLAUDE_PLUGIN_ROOT}/bin/eom wait
-│  ├─ skills/eom-drive/SKILL.md, skills/eom-setup/SKILL.md
+│  ├─ skills/eom-drive/, eom-setup/, eom-pipelines/, eom-scripts/ (each a SKILL.md)
 │  ├─ agents/eom-implementer.md, eom-reviewer.md, eom-planner.md
 │  └─ bin/eom              a shim that runs the installed binary and checks its contract
 ├─ codex/                  agent files and skills for Codex, placed by eom install

@@ -378,3 +378,90 @@ fn permission_rules_are_shown_and_written_only_when_asked() {
     assert!(!out.status.success());
     assert_eq!(fs::read_to_string(&settings).unwrap(), "{ not json");
 }
+
+/// The `eom` commands a skill names in backticks, as their words before the
+/// first argument: `eom script test <name>` is `["script", "test"]`.
+fn commands_named(body: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for span in body.split('`').skip(1).step_by(2) {
+        let Some(rest) = span.strip_prefix("eom ") else {
+            continue;
+        };
+        let words: Vec<String> = rest
+            .split_whitespace()
+            .take_while(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+            .map(str::to_string)
+            .collect();
+        if !words.is_empty() && !found.contains(&words) {
+            found.push(words);
+        }
+    }
+    found
+}
+
+#[test]
+fn the_editing_skills_match_in_both_agents_and_name_only_real_commands() {
+    let codex = Path::new(env!("CARGO_MANIFEST_DIR")).join("codex");
+    for name in ["eom-pipelines", "eom-scripts"] {
+        let path = plugin_dir().join("skills").join(name).join("SKILL.md");
+        let (fm, body) = front_matter(&path);
+        assert_eq!(fm["name"].as_str(), Some(name));
+        assert!(
+            fm["description"].as_str().is_some_and(|d| d.len() > 40),
+            "{name} says when to use it"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(codex.join("skills").join(name).join("SKILL.md")).unwrap(),
+            "{name} is the same for Claude Code and Codex"
+        );
+        // The parts the slice promises: the yes before writing, the checks
+        // after, and where items take their rules from.
+        assert!(body.contains("only on their yes"), "{name}");
+        assert!(body.contains("`eom validate`"), "{name}");
+        assert!(body.contains("base branch"), "{name}");
+
+        let commands = commands_named(&body);
+        assert!(!commands.is_empty(), "{name} names its commands");
+        for words in commands {
+            let out = Command::new(eom_bin())
+                .args(&words)
+                .arg("--help")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} names `eom {}`, which the binary doesn't have: {}",
+                words.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let (_, scripts) = front_matter(&plugin_dir().join("skills/eom-scripts/SKILL.md"));
+    assert!(scripts.contains("`eom script test"), "{scripts}");
+
+    for drive in [
+        plugin_dir().join("skills/eom-drive/SKILL.md"),
+        codex.join("skills/eom-drive/SKILL.md"),
+    ] {
+        let text = fs::read_to_string(&drive).unwrap();
+        for name in ["eom-pipelines", "eom-scripts"] {
+            assert!(
+                text.contains(&format!("`{name}`")),
+                "{} points to {name}",
+                drive.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_command_check_would_catch_a_made_up_command() {
+    let words = commands_named("Run `eom validate`, then `eom script approve <name>`.");
+    assert_eq!(words, [vec!["validate"], vec!["script", "approve"]]);
+    let out = Command::new(eom_bin())
+        .args(["script", "approve", "--help"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
