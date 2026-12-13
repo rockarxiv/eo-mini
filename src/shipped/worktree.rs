@@ -181,21 +181,33 @@ fn fetch_base(repo: &Safe, input: &Input) -> Option<Result<String>> {
 }
 
 fn check_inputs(input: &Input) -> Result<()> {
-    let wt_root = input
-        .repo
-        .toplevel
-        .join(crate::project::WORKTREES_DIR)
-        .join("worktrees");
-    if !input.worktree.starts_with(&wt_root)
+    let mut roots = input.worktree_roots.clone();
+    if roots.is_empty() {
+        roots.push(
+            input
+                .repo
+                .toplevel
+                .join(crate::project::WORKTREES_DIR)
+                .join("worktrees"),
+        );
+    }
+    let under = roots
+        .iter()
+        .any(|r| input.worktree.parent() == Some(r.as_path()));
+    if !under
         || input
             .worktree
             .components()
             .any(|c| matches!(c, Component::ParentDir))
     {
         bail!(
-            "the worktree path {} isn't under {}",
+            "the worktree path {} isn't in {}",
             input.worktree.display(),
-            wt_root.display()
+            roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
         );
     }
     let ok = Command::new("git")

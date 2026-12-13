@@ -513,10 +513,15 @@ fn gc_prunes_only_archives_past_30_days() {
 
 #[test]
 fn worktree_retry_after_a_failed_setup_reuses_the_worktree() {
-    let repo = Repo::new(&[
-        "--setup-cmd",
-        "touch made-by-setup && test -f ../../../.setup-ok",
-    ]);
+    // The worktree is outside the repository (slice 6.4), so the marker
+    // the setup looks for is at a path of its own.
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join(".setup-ok");
+    let setup = format!(
+        "touch made-by-setup && test -f '{}'",
+        marker.to_string_lossy().replace('\\', "/")
+    );
+    let repo = Repo::new(&["--setup-cmd", &setup]);
     let engine = repo.engine();
     engine.create_item(&try_item("Setup fails first")).unwrap();
     eventually("the needs-attention step", || {
@@ -539,7 +544,7 @@ fn worktree_retry_after_a_failed_setup_reuses_the_worktree() {
 
     // Something of the first run's is still there after the retry.
     fs::write(wt.join("keep-me.txt"), "from before the retry\n").unwrap();
-    fs::write(repo.dir.join(".setup-ok"), "").unwrap();
+    fs::write(&marker, "").unwrap();
     let d = decision(&engine, "APP-1");
     engine.decide(&d, "retry", None, "cli").unwrap();
     eventually("the person step", || {

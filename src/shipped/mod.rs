@@ -39,8 +39,13 @@ pub struct RepoRef {
 pub struct Input {
     pub item: ItemRef,
     pub repo: RepoRef,
-    /// The item's worktree, inside the repository under `.eom/worktrees/`.
+    /// The item's worktree: `<worktree folder>/<repo>/<KEY>`, or for an item
+    /// made before slice 6.4, `<repository>/.eom/worktrees/<KEY>`.
     pub worktree: PathBuf,
+    /// The folders the worktree may be in. Empty from an older input, which
+    /// means the repository's `.eom/worktrees`.
+    #[serde(default)]
+    pub worktree_roots: Vec<PathBuf>,
     /// The item's local branch.
     pub branch: String,
     /// The commit a new branch starts from.

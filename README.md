@@ -19,7 +19,7 @@ Phase 3, Codex, is built. `eom install --agent codex`, run in a repository, sets
 
 Phase 5, custom scripts and pipeline editing, is built. A project's own scripts live in `eom/scripts/`, each with a small manifest, and a pipeline step can run one or use it as a watch. An item runs the copy committed on the base branch, never your working tree's. `eom script list` shows them with their hashes, and `eom script test <name>` runs one once on a sample input. The `eom-pipelines` and `eom-scripts` skills let the agent change a pipeline or write a script: it shows you the change, writes it only on your yes in chat, and runs `eom validate`. There is no approval command for scripts; your yes in chat is the approval.
 
-Phase 4, sealed reviewer runs, is now an optional backlog item. Phase 6, projects that span several repositories, is under way (its first three slices are built: the project registry, items worked in any of a project's repositories, and the tools an agent reads and changes projects with), and phase 7, an optional minimal UI, isn't built. The builds cover Linux, macOS and Windows; Windows has no test sandbox yet and no `eom timer`, and `eom doctor` says so. Three parts haven't been tried in a real setting yet: Codex in the real app, the editing skills in a live session, and Windows on a real machine.
+Phase 4, sealed reviewer runs, is now an optional backlog item. Phase 6, projects that span several repositories, is built in four slices: the project registry, items worked in any of a project's repositories, the tools an agent reads and changes projects with, and the `eom-projects` skill with worktrees moved to one folder per project that the host is told to allow. Phase 7, an optional minimal UI, isn't built. The builds cover Linux, macOS and Windows; Windows has no test sandbox yet and no `eom timer`, and `eom doctor` says so. Three parts haven't been tried in a real setting yet: Codex in the real app, the editing skills in a live session, and Windows on a real machine.
 
 ### Try it
 
@@ -52,12 +52,12 @@ Then let EO Mini's workers run without a prompt for each edit:
 
 ```sh
 eom permissions             # lists the rules for .claude/settings.local.json
-eom permissions --write     # adds them; only if you agree with them
+eom permissions --write     # adds them; only if you agree with them (--user: your own settings)
 ```
 
-`eom init` offers the same rules when you run it in a terminal. They allow EO Mini's tools, edits under `.eom/worktrees/` (never a worktree's `.git` file), your test command, read-only git and the read-only `eom` commands. Start a new Claude Code session in the repository's top folder, then:
+`eom init` offers the same rules when you run it in a terminal. They allow EO Mini's tools, edits in the project's worktree folder (never a worktree's `.git` file), which they add as an extra folder, your test command, read-only git and the read-only `eom` commands. Start a new Claude Code session in the repository, then:
 
-1. Run `/eom:eom-drive` and say "create an item for …" with a small change. A worktree appears under `.eom/worktrees/<KEY>` on the branch `eom/<KEY>`, and Claude spawns `eom-implementer` with the prompt EO Mini gave. Without the plugin, a plain MCP server (`claude mcp add eom -- "$(command -v eom)" mcp`) still works: ask Claude to "call `next` and do what it says", and it spawns general subagents instead.
+1. Run `/eom:eom-drive` and say "create an item for …" with a small change. A worktree appears in the project's worktree folder (`worktrees/<project>/<repo>/<KEY>` in EO Mini's data folder) on the branch `eom/<KEY>`, and Claude spawns `eom-implementer` with the prompt EO Mini gave. Without the plugin, a plain MCP server (`claude mcp add eom -- "$(command -v eom)" mcp`) still works: ask Claude to "call `next` and do what it says", and it spawns general subagents instead.
 2. The implementer calls `brief`, edits the worktree and calls `submit` with a commit message. EO Mini commits the change (never your `verify.copy` files or anything `.gitignore` excludes), then runs your test command on that commit in the item's verify checkout. Claude stops while it runs; a line from the monitor ("EO Mini: APP-1 has work for an agent …") wakes it when the next step is ready. Without the monitor it waits with `eom job wait`.
 3. Break a test on purpose (or ask for a change that does): the item comes back to the implementer with the failing output, and after three tries it waits for you at `needs-attention`.
 4. When the checks pass, `eom-reviewer` reads the change. With `approved` the item reaches `done`: its worktree goes and its branch stays at the verified commit. With `changes_requested` it goes back to the implementer.

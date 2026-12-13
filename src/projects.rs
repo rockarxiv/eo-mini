@@ -60,6 +60,16 @@ fn project_of(reg: &Registry, id_or_name: &str) -> Result<ProjectRow> {
     })
 }
 
+/// The project's worktree folder: the one it sets, or `worktrees/<id>/` in
+/// EO Mini's data folder. An item's worktree is `<folder>/<repo>/<KEY>`
+/// (plan §3, "Where worktrees go").
+pub fn worktree_folder(p: &ProjectRow) -> Result<PathBuf> {
+    match &p.worktree_folder {
+        Some(f) => Ok(f.clone()),
+        None => Ok(paths::data_dir()?.join("worktrees").join(&p.id)),
+    }
+}
+
 /// Every project: id, name, description and its repositories' names, and
 /// which one `current` is.
 pub fn list(current: Option<&str>) -> Result<Value> {
@@ -262,7 +272,7 @@ pub fn read(id_or_name: &str) -> Result<Value> {
         "name": p.name,
         "description": p.description,
         "key_prefix": p.key_prefix,
-        "worktree_folder": p.worktree_folder,
+        "worktree_folder": worktree_folder(&p).ok(),
         "home_folders": p.home_folders,
         "repos": repos,
         "problems": problems,

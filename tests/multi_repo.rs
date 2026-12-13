@@ -110,11 +110,17 @@ fn each_item_is_worked_in_its_own_repository() {
     to_watch(&engine, &driver, &web, &b.key, "greeting.html");
     let item = engine.item(&b.key).unwrap();
     let wt = std::path::PathBuf::from(item.worktree.clone().unwrap());
+    // In the project's worktree folder, in a folder for its repository.
     assert!(
-        wt.starts_with(eom::paths::canonical(&web.dir).unwrap_or(web.dir.clone()))
-            || wt.starts_with(&web.dir),
+        wt.ends_with(std::path::Path::new("web").join(&b.key)),
         "{}",
         wt.display()
+    );
+    assert!(!wt.starts_with(&web.dir), "{}", wt.display());
+    let first = std::path::PathBuf::from(engine.item(&a.key).unwrap().worktree.unwrap());
+    assert_eq!(
+        first.parent().unwrap().parent(),
+        wt.parent().unwrap().parent()
     );
     assert_eq!(gh_api.prs().len(), 1, "nothing more on the API's GitHub");
     let pr = gh_web.pr(1);

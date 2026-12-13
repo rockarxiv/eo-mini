@@ -1,13 +1,33 @@
 ---
 name: eom-setup
-description: Set up EO Mini's scheduled tick for this repository in the Codex app, so pull request reviews and finished checks are picked up every 10 minutes with no chat open. Use only when the person asks for it.
+description: Set up EO Mini beyond one repository: a project with several repositories, letting Codex edit the project's worktree folder, and the scheduled tick that picks up pull request reviews and finished checks every 10 minutes with no chat open. Use only when the person asks for one of these.
 ---
 
-# Setting up EO Mini's scheduled tick
+# Setting up EO Mini
+
+## A project with several repositories
+
+A project can hold several repositories, each with a description that says what lives in it; agents pick the repository for each item from those descriptions (the `eom-projects` skill).
+
+1. Ask the person for the project's name and a one-line description, and for each repository its folder (its main checkout) and a description, in their words. Never invent a description.
+2. Show them what you'll set up, and do it only on their yes: `project_create` with their words as `quote`, then `repo_add` for each repository. From a terminal they can do the same with `eom project create` and `eom repo add`.
+3. A repository needs no `eom/` folder: without one, its items run the shipped pipelines on the settings `repo_add` and `repo_update` keep (test and setup commands, base branch, default pipeline).
+4. Call `project_read` and tell the person anything it lists as a problem.
+
+## Letting the host edit the worktree folder
+
+Item worktrees are in the project's worktree folder (`project_read` gives it), outside the repositories, so the session can start in any folder. The agent host has to allow that folder, or workers can't edit there:
+
+- **Codex:** `eom install --agent codex --allow-worktree-folder` adds the folder to `sandbox_workspace_write.writable_roots` in the person's own Codex config.
+- **Claude Code:** `eom permissions` shows the rules, the folder among them as an extra folder (`permissions.additionalDirectories`). `eom permissions --write` adds them to `.claude/settings.local.json` in the folder the session starts in; `eom permissions --write --user` adds them to the person's own settings, which every session reads.
+
+Tell the person what the change lets workers do, and run it only on their yes. `eom doctor` then says whether each host it finds may edit the folder.
+
+## The scheduled tick
 
 EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app checks this repository every 10 minutes: it calls EO Mini's `poll` tool, and only when there's work does it drive the items, as the "watcher". It carries on items whose chat has ended and items a chat parked for it, without taking them over, and it never asks the person anything: a question goes at the end of its reply, in the app's Scheduled inbox, once.
 
-## Before you create it
+### Before you create it
 
 1. Check that EO Mini is set up here: call `project_status`. If it says EO Mini isn't set up, stop and tell the person to run `eom init` and `eom install --agent codex` first.
 2. Tell the person what the task does and what it costs, and ask for their go-ahead. Say it in your own words, with these facts:
@@ -17,7 +37,7 @@ EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app chec
    - They can pause or delete it in the app's Scheduled view at any time.
 3. Create it only on their yes.
 
-## Creating it
+### Creating it
 
 Create one scheduled task with these settings, or as close as the app allows:
 
@@ -32,6 +52,6 @@ Create one scheduled task with these settings, or as close as the app allows:
 
 If you can't create scheduled tasks from this chat, give the person the settings and the prompt above to create it themselves in the app.
 
-## Afterwards
+### Afterwards
 
 Tell the person it's set up, how often it runs, and that `eom doctor` in the repository shows when the last tick ran. Mention that the OS timer (`eom timer install`) can also send desktop notifications when the app is closed.

@@ -1,5 +1,6 @@
-//! Claude Code: EO Mini's plugin, the agents it ships, and the local
-//! permission rules `eom init` proposes (plan §9, §13).
+//! Claude Code: EO Mini's plugin, the agents it ships, and the permission
+//! rules `eom init` and `eom permissions` propose (plan §9, §13), including
+//! the project's worktree folder as an extra folder (phase 6).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,20 +38,23 @@ pub fn from_plugin() -> bool {
     std::env::var_os(PLUGIN_ENV).is_some_and(|v| !v.is_empty())
 }
 
-/// Permission rules for `.claude/settings.local.json`.
+/// Permission rules for a Claude Code settings file, and the folders it lets
+/// sessions work in besides their own (`permissions.additionalDirectories`).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Rules {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<String>,
 }
 
 impl Rules {
     pub fn is_empty(&self) -> bool {
-        self.allow.is_empty() && self.deny.is_empty()
+        self.allow.is_empty() && self.deny.is_empty() && self.additional_directories.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.allow.len() + self.deny.len()
+        self.allow.len() + self.deny.len() + self.additional_directories.len()
     }
 }
 
@@ -58,17 +62,82 @@ fn both(prefix: &str) -> [String; 2] {
     [format!("Bash({prefix})"), format!("Bash({prefix} *)")]
 }
 
+/// A folder as Claude Code's path rules write an absolute path: `//` and
+/// the path with forward slashes (on Windows, `C:\x` becomes `//c/x`).
+pub fn rule_path(dir: &Path) -> String {
+    let s = dir.to_string_lossy().replace('\\', "/");
+    let s = match s.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => {
+            format!("/{}{}", (*d as char).to_ascii_lowercase(), &s[2..])
+        }
+        _ => s,
+    };
+    format!("/{}", s.trim_end_matches('/'))
+}
+
+/// Where item worktrees are, for the rules: the project's worktree folder,
+/// with a folder per repository (`<folder>/<repo>/<KEY>`), or, for a
+/// project the registry can't be read for, `<repository>/.eom/worktrees`.
+#[derive(Debug, Clone)]
+pub struct Worktrees {
+    pub folder: PathBuf,
+    /// Whether each worktree is in a folder per repository.
+    pub per_repo: bool,
+}
+
+impl Worktrees {
+    /// The project's worktree folder and its repositories' test commands.
+    pub fn of(p: &crate::project::Project) -> (Worktrees, Vec<String>) {
+        let folder = p
+            .registered
+            .as_ref()
+            .and_then(|r| crate::projects::worktree_folder(&r.project).ok());
+        let wt = match folder {
+            Some(folder) => Worktrees {
+                folder,
+                per_repo: true,
+            },
+            None => Worktrees {
+                folder: p
+                    .repo
+                    .main_toplevel
+                    .clone()
+                    .unwrap_or_else(|| p.repo.toplevel.clone())
+                    .join(crate::project::WORKTREES_DIR)
+                    .join("worktrees"),
+                per_repo: false,
+            },
+        };
+        let mut tests: Vec<String> = Vec::new();
+        let mut add = |t: Option<&str>| {
+            if let Some(t) = t.map(str::trim).filter(|t| !t.is_empty())
+                && !tests.iter().any(|x| x == t)
+            {
+                tests.push(t.to_string());
+            }
+        };
+        add(p.config.test_cmd.as_deref());
+        for row in p.repo_rows().unwrap_or_default() {
+            if let Ok(ctx) = p.repo_ctx(Some(&row.name)) {
+                add(ctx.config.test_cmd.as_deref());
+            }
+        }
+        (wt, tests)
+    }
+}
+
 /// The rules that let the driver and its workers run without a prompt
-/// (plan §9): EO Mini's tools, edits in the item worktrees but never their
-/// `.git` file, the test command, read-only git, and the read-only `eom`
-/// commands the driver runs.
-pub fn proposed_rules(top: &Path, test_cmd: Option<&str>) -> Rules {
+/// (plan §9): EO Mini's tools, the worktree folder as an extra folder with
+/// edits under it but never a worktree's `.git` file, the test commands,
+/// read-only git, and the read-only `eom` commands the driver runs.
+pub fn proposed_rules(wt: &Worktrees, tests: &[String]) -> Rules {
+    let folder = rule_path(&wt.folder);
     let mut allow = vec![
         MCP_SERVER.to_string(),
-        "Edit(/.eom/worktrees/**)".to_string(),
-        format!("Bash(cd {}/.eom/worktrees/*)", top.display()),
+        format!("Edit({folder}/**)"),
+        format!("Bash(cd {}/*)", wt.folder.display()),
     ];
-    if let Some(t) = test_cmd.map(str::trim).filter(|t| !t.is_empty()) {
+    for t in tests {
         allow.extend(both(t));
     }
     for git in ["git status", "git diff", "git log", "git show"] {
@@ -78,9 +147,15 @@ pub fn proposed_rules(top: &Path, test_cmd: Option<&str>) -> Rules {
     for eom in ["eom status", "eom log"] {
         allow.extend(both(eom));
     }
+    let deny = if wt.per_repo {
+        format!("Edit({folder}/*/*/.git)")
+    } else {
+        format!("Edit({folder}/*/.git)")
+    };
     Rules {
         allow,
-        deny: vec!["Edit(/.eom/worktrees/*/.git)".to_string()],
+        deny: vec![deny],
+        additional_directories: vec![wt.folder.display().to_string()],
     }
 }
 
@@ -107,11 +182,53 @@ fn rule_list<'a>(settings: &'a Value, list: &str) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
-/// The proposed rules that aren't in the repository's local settings yet.
-pub fn missing_rules(top: &Path, rules: &Rules) -> Result<Rules> {
-    let settings = read_settings(&top.join(LOCAL_SETTINGS))?.unwrap_or_else(|| json!({}));
+/// Whether two folders are the same, by their real paths when they exist.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| crate::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    a == b || real(a) == real(b)
+}
+
+/// The settings file the rules go in.
+#[derive(Debug, Clone, Serialize)]
+pub struct Target {
+    pub file: PathBuf,
+    /// The repository to keep a local settings file out of, if it's in one.
+    #[serde(skip)]
+    pub repo: Option<Repo>,
+}
+
+impl Target {
+    /// `.claude/settings.local.json` in the folder sessions start in: the
+    /// top of the repository `dir` is in, or `dir` itself outside one.
+    pub fn local(dir: &Path) -> Target {
+        match Repo::discover(dir) {
+            Ok(repo) => Target {
+                file: repo.toplevel.join(LOCAL_SETTINGS),
+                repo: Some(repo),
+            },
+            Err(_) => Target {
+                file: dir.join(LOCAL_SETTINGS),
+                repo: None,
+            },
+        }
+    }
+
+    /// The person's own settings, which every session reads.
+    pub fn user() -> Result<Target> {
+        let dir = config_dir().ok_or_else(|| anyhow::anyhow!("can't find Claude Code's folder"))?;
+        Ok(Target {
+            file: dir.join("settings.json"),
+            repo: None,
+        })
+    }
+}
+
+/// The proposed rules that aren't in the settings file yet.
+pub fn missing_rules(file: &Path, rules: &Rules) -> Result<Rules> {
+    let settings = read_settings(file)?.unwrap_or_else(|| json!({}));
     let allow = rule_list(&settings, "allow");
     let deny = rule_list(&settings, "deny");
+    let dirs = rule_list(&settings, "additionalDirectories");
     Ok(Rules {
         allow: rules
             .allow
@@ -125,6 +242,28 @@ pub fn missing_rules(top: &Path, rules: &Rules) -> Result<Rules> {
             .filter(|r| !deny.contains(&r.as_str()))
             .cloned()
             .collect(),
+        additional_directories: rules
+            .additional_directories
+            .iter()
+            .filter(|r| !dirs.iter().any(|d| same_dir(Path::new(d), Path::new(r))))
+            .cloned()
+            .collect(),
+    })
+}
+
+/// The settings file that lets sessions started at `top` work in `folder`
+/// (`permissions.additionalDirectories`): the local, shared or user one.
+pub fn folder_allowed_in(top: &Path, folder: &Path) -> Option<PathBuf> {
+    let mut files = vec![top.join(LOCAL_SETTINGS), top.join(".claude/settings.json")];
+    if let Some(d) = config_dir() {
+        files.push(d.join("settings.json"));
+    }
+    files.into_iter().find(|f| {
+        read_settings(f).ok().flatten().is_some_and(|v| {
+            rule_list(&v, "additionalDirectories")
+                .iter()
+                .any(|d| folder.starts_with(d) || same_dir(Path::new(d), folder))
+        })
     })
 }
 
@@ -136,13 +275,13 @@ pub struct Written {
     pub excluded: bool,
 }
 
-/// Adds the rules that are missing to `.claude/settings.local.json`, keeping
-/// everything else in it, and keeps the file out of git. Only on the person's yes.
-pub fn write_rules(repo: &Repo, rules: &Rules) -> Result<Written> {
-    let top = &repo.toplevel;
-    let file = top.join(LOCAL_SETTINGS);
+/// Adds the rules that are missing to the settings file, keeping everything
+/// else in it, and keeps a local settings file out of git. Only on the
+/// person's yes.
+pub fn write_rules(target: &Target, rules: &Rules) -> Result<Written> {
+    let file = target.file.clone();
     let mut settings = read_settings(&file)?.unwrap_or_else(|| json!({}));
-    let added = missing_rules(top, rules)?;
+    let added = missing_rules(&file, rules)?;
     if !added.is_empty() {
         if !settings["permissions"].is_object() {
             if !settings["permissions"].is_null() {
@@ -153,7 +292,11 @@ pub fn write_rules(repo: &Repo, rules: &Rules) -> Result<Written> {
             }
             settings["permissions"] = json!({});
         }
-        for (list, new) in [("allow", &added.allow), ("deny", &added.deny)] {
+        for (list, new) in [
+            ("allow", &added.allow),
+            ("deny", &added.deny),
+            ("additionalDirectories", &added.additional_directories),
+        ] {
             if new.is_empty() {
                 continue;
             }
@@ -177,7 +320,10 @@ pub fn write_rules(repo: &Repo, rules: &Rules) -> Result<Written> {
         crate::paths::write_atomic(&file, &text)
             .with_context(|| format!("can't write {}", file.display()))?;
     }
-    let excluded = exclude_local_settings(repo)?;
+    let excluded = match &target.repo {
+        Some(repo) if file == repo.toplevel.join(LOCAL_SETTINGS) => exclude_local_settings(repo)?,
+        _ => false,
+    };
     Ok(Written {
         file,
         added,
@@ -283,17 +429,42 @@ mod tests {
 
     #[test]
     fn rules_cover_the_test_command_and_keep_git_files_out() {
-        let r = proposed_rules(Path::new("/w/app"), Some("npm test"));
+        let wt = Worktrees {
+            folder: PathBuf::from("/data/eom/worktrees/p_1"),
+            per_repo: true,
+        };
+        let r = proposed_rules(&wt, &["npm test".to_string()]);
         assert!(r.allow.contains(&"Bash(npm test)".to_string()));
         assert!(r.allow.contains(&"Bash(npm test *)".to_string()));
         assert!(r.allow.contains(&MCP_SERVER.to_string()));
         assert!(
             r.allow
-                .contains(&"Bash(cd /w/app/.eom/worktrees/*)".to_string())
+                .contains(&"Edit(//data/eom/worktrees/p_1/**)".to_string())
         );
-        assert_eq!(r.deny, vec!["Edit(/.eom/worktrees/*/.git)".to_string()]);
-        let none = proposed_rules(Path::new("/w/app"), Some("  "));
-        assert!(!none.allow.iter().any(|a| a.starts_with("Bash(  ")));
+        assert!(
+            r.allow
+                .contains(&"Bash(cd /data/eom/worktrees/p_1/*)".to_string())
+        );
+        assert_eq!(
+            r.deny,
+            vec!["Edit(//data/eom/worktrees/p_1/*/*/.git)".to_string()]
+        );
+        assert_eq!(r.additional_directories, vec!["/data/eom/worktrees/p_1"]);
+        let old = Worktrees {
+            folder: PathBuf::from("/w/app/.eom/worktrees"),
+            per_repo: false,
+        };
+        let r = proposed_rules(&old, &[]);
+        assert_eq!(
+            r.deny,
+            vec!["Edit(//w/app/.eom/worktrees/*/.git)".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_paths_become_rule_paths() {
+        assert_eq!(rule_path(Path::new("C:\\Users\\a\\eom")), "//c/Users/a/eom");
+        assert_eq!(rule_path(Path::new("/home/a/eom/")), "//home/a/eom");
     }
 
     #[test]

@@ -317,11 +317,31 @@ fn through_the_plugin_next_names_the_plugins_agents() {
 }
 
 #[test]
-fn a_session_started_in_a_subfolder_is_told_to_restart_at_the_top() {
+fn a_session_started_in_a_subfolder_drives_unless_old_worktrees_are_in_the_repository() {
     let repo = Repo::new(&[]);
     let sub = repo.dir.join("src");
     fs::create_dir_all(&sub).unwrap();
     let mut c = Client::start_as(&sub, "claude-code");
+    // Worktrees are in the project's worktree folder, outside the
+    // repository, so a subfolder is as good a start as the top.
+    let (v, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err, "{v}");
+    let engine = repo.engine();
+    let wt = repo.worktree("APP-1");
+    assert!(!wt.starts_with(&repo.dir), "{}", wt.display());
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_ne!(v["kind"], "wrong_folder", "{v}");
+
+    // An item made before slice 6.4 keeps its worktree in the repository,
+    // which a subfolder session's workers can't reach.
+    let old = repo.dir.join(".eom").join("worktrees").join("APP-1");
+    let conn = rusqlite::Connection::open(engine.data_dir.join("store.db")).unwrap();
+    conn.execute(
+        "UPDATE items SET worktree_path = ?1 WHERE key = 'APP-1'",
+        [old.to_string_lossy()],
+    )
+    .unwrap();
     let (v, err) = c.call("next", json!({}));
     assert!(!err, "{v}");
     assert_eq!(v["kind"], "wrong_folder", "{v}");
@@ -357,6 +377,18 @@ fn permission_rules_are_shown_and_written_only_when_asked() {
             .unwrap()
     };
     assert_eq!(rules_check(&checks)["level"], "warn", "{checks}");
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["level"] == "warn"
+                && c["what"]
+                    .as_str()
+                    .unwrap()
+                    .contains("can't edit the worktree folder")),
+        "{checks}"
+    );
 
     // The person's own settings stay as they were, in their order.
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -373,10 +405,32 @@ fn permission_rules_are_shown_and_written_only_when_asked() {
     let allow = written["permissions"]["allow"].as_array().unwrap();
     assert_eq!(allow[0], "Bash(make)");
     assert!(allow.contains(&json!("Bash(npm test *)")));
+    // The worktree folder, outside the repository, as an extra folder
+    // whose worktrees' .git files stay out of reach.
+    let folder = PathBuf::from(shown["worktree_folder"].as_str().unwrap());
+    assert!(!folder.starts_with(&repo.dir), "{}", folder.display());
+    let rule = eom::claude::rule_path(&folder);
     assert_eq!(
         written["permissions"]["deny"],
-        json!(["Edit(/.eom/worktrees/*/.git)"])
+        json!([format!("Edit({rule}/*/*/.git)")])
     );
+    assert!(
+        allow.contains(&json!(format!("Edit({rule}/**)"))),
+        "{written}"
+    );
+    assert_eq!(
+        written["permissions"]["additionalDirectories"],
+        json!([folder.display().to_string()])
+    );
+    let folder_check = |checks: &Value| {
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["what"].as_str().unwrap().contains("worktree folder"))
+            .cloned()
+            .unwrap()
+    };
     let raw = fs::read_to_string(&settings).unwrap();
     assert!(
         raw.find("zeta").unwrap() < raw.find("alpha").unwrap(),
@@ -395,6 +449,7 @@ fn permission_rules_are_shown_and_written_only_when_asked() {
     let out = eom(&repo.dir, &["doctor", "--json"]);
     let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rules_check(&checks)["level"], "ok", "{checks}");
+    assert_eq!(folder_check(&checks)["level"], "ok", "{checks}");
     assert!(
         checks.as_array().unwrap().iter().any(|c| c["what"]
             .as_str()
@@ -408,6 +463,47 @@ fn permission_rules_are_shown_and_written_only_when_asked() {
     let out = eom(&repo.dir, &["permissions", "--write"]);
     assert!(!out.status.success());
     assert_eq!(fs::read_to_string(&settings).unwrap(), "{ not json");
+}
+
+#[test]
+fn permission_rules_can_go_in_the_persons_own_settings() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(eom_bin())
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("CLAUDE_CONFIG_DIR", home.path())
+            .output()
+            .unwrap()
+    };
+    let out = run(&["permissions", "--write", "--user"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let user = read_json(&home.path().join("settings.json"));
+    assert_eq!(
+        user["permissions"]["additionalDirectories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{user}"
+    );
+    assert!(
+        !repo.dir.join(".claude/settings.local.json").exists(),
+        "the repository's own settings stay as they were"
+    );
+    // Doctor finds them there.
+    let out = run(&["doctor", "--json"]);
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for what in ["permission rules", "worktree folder"] {
+        let c = checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["what"].as_str().unwrap().contains(what))
+            .unwrap();
+        assert_eq!(c["level"], "ok", "{c}");
+    }
 }
 
 /// The `eom` commands a skill names in backticks, as their words before the
@@ -483,6 +579,116 @@ fn the_editing_skills_match_in_both_agents_and_name_only_real_commands() {
                 drive.display()
             );
         }
+    }
+}
+
+#[test]
+fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_commands() {
+    let codex = Path::new(env!("CARGO_MANIFEST_DIR")).join("codex");
+    let path = plugin_dir().join("skills/eom-projects/SKILL.md");
+    let (fm, body) = front_matter(&path);
+    assert_eq!(fm["name"].as_str(), Some("eom-projects"));
+    assert!(
+        fm["description"].as_str().is_some_and(|d| d.len() > 40),
+        "it says when to use it"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        fs::read_to_string(codex.join("skills/eom-projects/SKILL.md")).unwrap(),
+        "eom-projects is the same for Claude Code and Codex"
+    );
+
+    // Every tool it names is one the server offers, and it names the ones
+    // the plan gives it.
+    let repo = Repo::new(&[]);
+    let mut c = Client::start(&repo.dir);
+    let tools: Vec<String> = c
+        .tools()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    let not_tools = ["blocked_by", "default_pipeline", "no_project"];
+    for span in body.split('`').skip(1).step_by(2) {
+        let looks_like_a_tool =
+            span.contains('_') && span.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+        if looks_like_a_tool && !not_tools.contains(&span) {
+            assert!(
+                tools.iter().any(|t| t == span),
+                "it names `{span}`, which isn't a tool"
+            );
+        }
+    }
+    for tool in [
+        "project_read",
+        "project_list",
+        "project_use",
+        "item_create",
+        "project_create",
+        "project_update",
+        "repo_add",
+        "repo_update",
+        "repo_remove",
+    ] {
+        assert!(body.contains(&format!("`{tool}`")), "it names {tool}");
+    }
+    for words in commands_named(&body) {
+        let out = Command::new(eom_bin())
+            .args(&words)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "it names `eom {}`, which the binary doesn't have",
+            words.join(" ")
+        );
+    }
+
+    // What the plan asks of it: ask when two repositories could fit, one
+    // item per repository linked in merge order, how the work is delivered,
+    // and changes only on the person's words.
+    for words in [
+        "When two repositories could fit, or none does, ask the person",
+        "one item per repository",
+        "`blocked_by`",
+        "how it will end",
+        "pass their own words as `quote`",
+        "Never invent a description",
+    ] {
+        assert!(body.contains(words), "it says {words}");
+    }
+
+    for drive in [
+        plugin_dir().join("skills/eom-drive/SKILL.md"),
+        codex.join("skills/eom-drive/SKILL.md"),
+    ] {
+        let text = fs::read_to_string(&drive).unwrap();
+        assert!(
+            text.contains("`eom-projects`"),
+            "{} points to it",
+            drive.display()
+        );
+        assert!(!text.contains(".eom/worktrees"), "{}", drive.display());
+    }
+    let setup = fs::read_to_string(codex.join("skills/eom-setup/SKILL.md")).unwrap();
+    for words in commands_named(&setup) {
+        let out = Command::new(eom_bin())
+            .args(&words)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "eom-setup names `eom {}`",
+            words.join(" ")
+        );
+    }
+    for words in [
+        "--allow-worktree-folder",
+        "additionalDirectories",
+        "only on their yes",
+    ] {
+        assert!(setup.contains(words), "eom-setup says {words}");
     }
 }
 
