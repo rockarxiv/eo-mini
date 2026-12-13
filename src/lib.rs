@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod contract;
+pub mod custom;
 pub mod doctor;
 pub mod engine;
 pub mod gc;

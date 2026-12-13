@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::actions::{self, Action};
+use crate::custom;
 use crate::pipeline::{self, Kind, Pipeline, RETURN, Step};
 use crate::project::{self, ProjectConfig};
 use crate::scripts::{self, ScriptRef, Use};
@@ -84,6 +85,8 @@ pub struct Context<'a> {
     pub actions: &'a BTreeMap<String, Action>,
     /// The project's settings, when validating inside a project.
     pub project: Option<&'a ProjectConfig>,
+    /// The project's own scripts in `eom/scripts/`, by name.
+    pub scripts: &'a BTreeMap<String, custom::Manifest>,
 }
 
 struct Out {
@@ -252,7 +255,7 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
 
         let results = match kind {
             Kind::Agent => agent_results(s, ctx, out),
-            Kind::Script | Kind::Watch => script_results(s, kind, out),
+            Kind::Script | Kind::Watch => script_results(s, kind, ctx, out),
             Kind::Person => person_results(s, out),
             Kind::Done => {
                 check_done(s, out);
@@ -359,10 +362,10 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
 
         // Other people's comments reach a worker's plan before any person step.
         if kind == Kind::Watch
-            && let Some(m) = s.run.as_deref().and_then(manifest_for)
+            && let Some(outside) = s.run.as_deref().and_then(|r| outside_text_for(r, ctx))
         {
-            for r in m.outside_text_results {
-                let Some(t) = s.routes.get(*r) else { continue };
+            for r in &outside {
+                let Some(t) = s.routes.get(r) else { continue };
                 let to_person = t == RETURN || kind_of(t) == Some(Kind::Person);
                 if to_person {
                     out.error(
@@ -496,14 +499,33 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
     r
 }
 
-fn manifest_for(run: &str) -> Option<&'static scripts::Manifest> {
+/// The results of the script `run` names that carry other people's text.
+fn outside_text_for(run: &str, ctx: &Context) -> Option<Vec<String>> {
     match scripts::parse_run(run).ok()? {
-        ScriptRef::Shipped { name, version } => scripts::shipped(&name, version),
-        ScriptRef::Custom(_) => None,
+        ScriptRef::Shipped { name, version } => scripts::shipped(&name, version).map(|m| {
+            m.outside_text_results
+                .iter()
+                .map(|r| r.to_string())
+                .collect()
+        }),
+        ScriptRef::Custom(name) => ctx
+            .scripts
+            .get(&name)
+            .map(|m| m.outside_text_results.clone()),
     }
 }
 
-fn script_results(s: &Step, kind: Kind, out: &mut Out) -> Results {
+fn use_name(u: Use) -> &'static str {
+    match u {
+        Use::Step => "a script step",
+        Use::Watch => "a watch step",
+        Use::Cleanup => "a done step's cleanup",
+        Use::Verify => "EO Mini's commit job, on submit",
+        Use::Check => "EO Mini's PR check while the person decides",
+    }
+}
+
+fn script_results(s: &Step, kind: Kind, ctx: &Context, out: &mut Out) -> Results {
     let step = Some(s.id.as_str());
     let mut r = Results::new();
     let want = if kind == Kind::Watch {
@@ -519,13 +541,29 @@ fn script_results(s: &Step, kind: Kind, out: &mut Out) -> Results {
         ),
         Some(run) => match scripts::parse_run(run) {
             Err(e) => out.error(step, "bad-run", e),
-            Ok(ScriptRef::Custom(name)) => out.error(
-                step,
-                "unapproved-script",
-                format!(
-                    "`{name}` is a custom script; custom scripts run only once approved with `eom script approve`, which comes in phase 5"
+            Ok(ScriptRef::Custom(name)) => match ctx.scripts.get(&name) {
+                None => out.error(
+                    step,
+                    "unknown-script",
+                    format!(
+                        "there's no eom/scripts/{name}.yaml; a custom script is a manifest there beside the program it runs (docs/scripts.md)"
+                    ),
                 ),
-            ),
+                Some(m) if m.used_as.as_use() != want => out.error(
+                    step,
+                    "script-kind-mismatch",
+                    format!(
+                        "`{name}` runs as {} (its manifest's `use:`), not as a {} step",
+                        use_name(m.used_as.as_use()),
+                        kind.name()
+                    ),
+                ),
+                Some(m) => {
+                    for res in &m.results {
+                        r.require(res, format!("`{name}` can answer it"));
+                    }
+                }
+            },
             Ok(ScriptRef::Shipped { name, version }) => match scripts::shipped(&name, version) {
                 None => {
                     let versions = scripts::shipped_versions(&name);
@@ -544,13 +582,7 @@ fn script_results(s: &Step, kind: Kind, out: &mut Out) -> Results {
                     "script-kind-mismatch",
                     format!(
                         "`{run}` runs as {}, not as a {} step",
-                        match m.used_as {
-                            Use::Step => "a script step",
-                            Use::Watch => "a watch step",
-                            Use::Cleanup => "a done step's cleanup",
-                            Use::Verify => "EO Mini's commit job, on submit",
-                            Use::Check => "EO Mini's PR check while the person decides",
-                        },
+                        use_name(m.used_as),
                         kind.name()
                     ),
                 ),
@@ -1092,6 +1124,14 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         }
     }
 
+    let found = custom::find(eom_dir);
+    for f in found.values() {
+        let shown = show(&f.manifest_path);
+        let findings = validate_script_manifest(&f.manifest_path, &shown, &f.manifest_src);
+        report.extend(shown, findings);
+    }
+    let scripts = custom::manifests(&found);
+
     let pipelines = yaml_files(&eom_dir.join("pipelines"));
     if pipelines.is_empty() {
         let dir = show(&eom_dir.join("pipelines"));
@@ -1106,6 +1146,7 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
     let ctx = Context {
         actions: &available,
         project: config.as_ref(),
+        scripts: &scripts,
     };
     for file in &pipelines {
         match fs::read_to_string(file) {
@@ -1138,6 +1179,34 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
     report
 }
 
+/// Validates one script manifest, reading its program beside it.
+pub fn validate_script_manifest(path: &Path, shown: &str, src: &str) -> Vec<Finding> {
+    let mut out = Out::new(shown);
+    let name = stem(path);
+    match custom::Manifest::parse(src) {
+        Err(e) => out.error(
+            None,
+            "script-parse",
+            format!("can't read this script manifest: {e}"),
+        ),
+        Ok(m) => {
+            let program = path
+                .parent()
+                .map(|d| d.join(m.program_for(&name)))
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read(p).ok());
+            for p in custom::check(&name, &m, program.as_deref()) {
+                if p.warning {
+                    out.warn(None, p.code, p.message);
+                } else {
+                    out.error(None, p.code, p.message);
+                }
+            }
+        }
+    }
+    out.findings
+}
+
 /// Validates the pipelines and actions built into this binary.
 pub fn validate_builtin() -> Report {
     let mut report = Report::default();
@@ -1151,9 +1220,11 @@ pub fn validate_builtin() -> Report {
             available.insert(a.name.clone(), a);
         }
     }
+    let no_scripts = BTreeMap::new();
     let ctx = Context {
         actions: &available,
         project: None,
+        scripts: &no_scripts,
     };
     for (file, src) in templates::PIPELINES {
         let shown = format!("templates/pipelines/{file}");
@@ -1196,6 +1267,13 @@ pub fn validate_files(files: &[PathBuf], ctx: &Context) -> Report {
         };
         if path.file_name().is_some_and(|n| n == "project.yaml") {
             let (_, f) = validate_project_config(&shown, &src);
+            report.extend(shown, f);
+        } else if path
+            .parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|d| d == custom::DIR)
+        {
+            let f = validate_script_manifest(path, &shown, &src);
             report.extend(shown, f);
         } else if path
             .file_name()

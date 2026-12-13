@@ -237,11 +237,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The project's own scripts in eom/scripts/.
+    Script {
+        #[command(subcommand)]
+        command: ScriptCommand,
+    },
     /// Run one shipped script, reading its input on stdin (jobs use this).
     #[command(hide = true)]
     ScriptRun {
         /// The script and its version, like worktree@1.
         script: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScriptCommand {
+    /// List the project's scripts, with their hashes and whether items can run them yet.
+    List {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -637,9 +651,14 @@ fn main() -> ExitCode {
                         available.insert(name, a);
                     }
                 }
+                let scripts = project
+                    .as_ref()
+                    .map(|p| eom::custom::manifests(&eom::custom::find(&p.eom_dir)))
+                    .unwrap_or_default();
                 let ctx = validate::Context {
                     actions: &available,
                     project: project.as_ref().map(|p| &p.config),
+                    scripts: &scripts,
                 };
                 validate::validate_files(&files, &ctx)
             };
@@ -1129,6 +1148,36 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(e),
+            }
+        }
+
+        Command::Script { command } => {
+            let project = match commands::require_project(&cwd) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            match command {
+                ScriptCommand::List { json } => {
+                    let top = project
+                        .repo
+                        .main_toplevel
+                        .clone()
+                        .unwrap_or(project.repo.toplevel.clone());
+                    let listed =
+                        eom::custom::list(&top, &project.eom_dir, &project.config.base_branch);
+                    if json {
+                        print_json(&listed);
+                    } else if listed.is_empty() {
+                        println!(
+                            "This project has no scripts of its own. A script is a manifest in eom/scripts/ beside the program it runs; docs/scripts.md says how to write one."
+                        );
+                    } else {
+                        for l in &listed {
+                            println!("{}", l.line(&project.config.base_branch));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
             }
         }
 
