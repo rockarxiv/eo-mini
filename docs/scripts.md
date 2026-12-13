@@ -61,7 +61,7 @@ One JSON object on stdin:
   "step": "lint",
   "item": { "key": "APP-7", "title": "Add a dark theme", "body": "…" },
   "repo": "/home/you/app",
-  "worktree": "/home/you/app/.eom/worktrees/APP-7",
+  "worktree": "/home/you/.local/share/eom/worktrees/p_1a2b3c/app/APP-7",
   "branch": "eom/APP-7",
   "base_branch": "main",
   "base_commit": "4f1c…",

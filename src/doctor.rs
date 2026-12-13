@@ -257,8 +257,10 @@ fn sandbox_checks(checks: &mut Vec<Check>) {
     }
 }
 
-/// EO Mini's Codex setup in the repository at `top` (slice 3.2).
-fn codex_checks(top: &Path, checks: &mut Vec<Check>) {
+/// EO Mini's Codex setup in the project's repository (slice 3.2), and
+/// whether its sandbox may write in the worktree folder (slice 6.4).
+fn codex_checks(p: &Project, checks: &mut Vec<Check>) {
+    let top = &p.repo.toplevel;
     let s = crate::codex::setup(top);
     if !s.any() {
         if crate::codex::on_path("codex") {
@@ -326,6 +328,23 @@ fn codex_checks(top: &Path, checks: &mut Vec<Check>) {
             "Open the folder in Codex and trust it when asked.",
         ));
     }
+    let (worktrees, _) = claude::Worktrees::of(p);
+    if worktrees.per_repo {
+        match crate::codex::folder_allowed(top, &worktrees.folder) {
+            Some(f) => checks.push(ok(format!(
+                "Codex's sandbox may write in the worktree folder {} ({})",
+                worktrees.folder.display(),
+                f.display()
+            ))),
+            None => checks.push(warn(
+                format!(
+                    "Codex's sandbox can't write in the worktree folder {}, so its workers can't edit item worktrees",
+                    worktrees.folder.display()
+                ),
+                "With the person's yes, run `eom install --agent codex --allow-worktree-folder`, which adds it to writable_roots in their Codex config.",
+            )),
+        }
+    }
 }
 
 fn project_checks(p: &Project, checks: &mut Vec<Check>) {
@@ -374,7 +393,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 )));
                 job_checks(&path, checks);
                 order_checks(&path, checks);
-                codex_checks(&p.repo.toplevel, checks);
+                codex_checks(p, checks);
                 host_checks(&path, checks);
                 tick_checks(&path, &p.repo.toplevel, checks);
             }
@@ -816,25 +835,53 @@ fn permission_checks(p: &Project, checks: &mut Vec<Check>) {
             "No Claude Code settings file sets a permission mode here, so sessions start in Claude Code's default",
         )),
     }
-    let rules = claude::proposed_rules(top, p.config.test_cmd.as_deref());
-    match claude::missing_rules(top, &rules) {
+    let (worktrees, tests) = claude::Worktrees::of(p);
+    let rules = claude::proposed_rules(&worktrees, &tests);
+    let local = top.join(claude::LOCAL_SETTINGS);
+    let user = claude::Target::user().ok().map(|t| t.file);
+    // The rules may be in this folder's local settings or the person's own.
+    let mut missing = claude::missing_rules(&local, &rules);
+    if let (Ok(m), Some(u)) = (&missing, &user)
+        && !m.is_empty()
+        && let Ok(in_user) = claude::missing_rules(u, m)
+    {
+        missing = Ok(in_user);
+    }
+    match missing {
         Ok(m) if m.is_empty() => checks.push(ok(format!(
-            "The Claude Code permission rules are in {}",
-            claude::LOCAL_SETTINGS
+            "The Claude Code permission rules are in {}{}",
+            claude::LOCAL_SETTINGS,
+            if user.is_some() { " or your own settings" } else { "" }
         ))),
         Ok(m) => checks.push(warn(
             format!(
-                "{} of EO Mini's {} Claude Code permission rules aren't in {}, so workers may stop to ask",
+                "{} of EO Mini's {} Claude Code permission rules aren't in {} or your own settings, so workers may stop to ask",
                 m.len(),
                 rules.len(),
                 claude::LOCAL_SETTINGS
             ),
-            "Show the person `eom permissions`, and run `eom permissions --write` only if they say yes.",
+            "Show the person `eom permissions`, and run `eom permissions --write` (or `--write --user`, for every session) only if they say yes.",
         )),
         Err(e) => checks.push(warn(
             format!("{e:#}"),
             "Fix the file so Claude Code and EO Mini can read it.",
         )),
+    }
+    if worktrees.per_repo {
+        match claude::folder_allowed_in(top, &worktrees.folder) {
+            Some(f) => checks.push(ok(format!(
+                "Claude Code may work in the worktree folder {} ({})",
+                worktrees.folder.display(),
+                f.display()
+            ))),
+            None => checks.push(warn(
+                format!(
+                    "Claude Code sessions started here can't edit the worktree folder {}, so workers will stop to ask or fail",
+                    worktrees.folder.display()
+                ),
+                "Show the person `eom permissions`; it adds the folder to permissions.additionalDirectories with `--write` (or `--write --user`, for every session), only if they say yes.",
+            )),
+        }
     }
 }
 

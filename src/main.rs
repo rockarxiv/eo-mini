@@ -48,6 +48,11 @@ enum Command {
         /// project's .codex/config.toml entry, agent files and skills.
         #[arg(long, value_enum, value_name = "HOST")]
         agent: Option<AgentHost>,
+        /// With `--agent codex`: let Codex's sandbox write in the project's
+        /// worktree folder (writable_roots in your Codex config). Only with
+        /// the person's yes.
+        #[arg(long, requires = "agent")]
+        allow_worktree_folder: bool,
         #[arg(long)]
         json: bool,
     },
@@ -160,11 +165,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the Claude Code permission rules EO Mini proposes for this repository.
+    /// Show the Claude Code permission rules EO Mini proposes here, the
+    /// project's worktree folder among them.
     Permissions {
-        /// Add the missing rules to .claude/settings.local.json. Only with the person's yes.
+        /// Add the missing rules to the settings file. Only with the person's yes.
         #[arg(long)]
         write: bool,
+        /// Use your own Claude Code settings (~/.claude/settings.json), which
+        /// every session reads, rather than .claude/settings.local.json in
+        /// this folder (the repository's top inside one).
+        #[arg(long)]
+        user: bool,
         #[arg(long)]
         json: bool,
     },
@@ -173,7 +184,7 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    /// Add a repository to a project.
+    /// A project's repositories: add, change or remove one.
     Repo {
         #[command(subcommand)]
         command: RepoCommand,
@@ -590,10 +601,16 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Command::Install { agent, json } => {
+        Command::Install {
+            agent,
+            allow_worktree_folder,
+            json,
+        } => {
             let r = commands::install().and_then(|r| {
                 let codex = match agent {
-                    Some(AgentHost::Codex) => Some(eom::codex::install(&cwd)?),
+                    Some(AgentHost::Codex) => {
+                        Some(eom::codex::install(&cwd, allow_worktree_folder)?)
+                    }
                     None => None,
                 };
                 Ok((r, codex))
@@ -622,6 +639,16 @@ fn main() -> ExitCode {
                             println!("  {} ({})", c.config.path.display(), c.config.status);
                             for f in &c.files {
                                 println!("  {} ({})", f.path.display(), f.status);
+                            }
+                            if let Some(w) = &c.worktree_folder
+                                && let Some(file) = &w.allowed_in
+                            {
+                                println!(
+                                    "  Codex may write in the worktree folder {} ({}{})",
+                                    w.folder.display(),
+                                    file.display(),
+                                    if w.added { ", added now" } else { "" }
+                                );
                             }
                             for n in &c.notes {
                                 println!("{n}");
@@ -910,20 +937,28 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Permissions { write, json } => {
+        Command::Permissions { write, user, json } => {
             let p = match commands::require_project(&cwd) {
                 Ok(p) => p,
                 Err(e) => return fail(e),
             };
-            let top = &p.repo.toplevel;
-            let rules = claude::proposed_rules(top, p.config.test_cmd.as_deref());
-            let missing = match claude::missing_rules(top, &rules) {
+            let (worktrees, tests) = claude::Worktrees::of(&p);
+            let rules = claude::proposed_rules(&worktrees, &tests);
+            let target = if user {
+                match claude::Target::user() {
+                    Ok(t) => t,
+                    Err(e) => return fail(e),
+                }
+            } else {
+                claude::Target::local(&cwd)
+            };
+            let missing = match claude::missing_rules(&target.file, &rules) {
                 Ok(m) => m,
                 Err(e) => return fail(e),
             };
-            let file = top.join(claude::LOCAL_SETTINGS);
+            let file = target.file.clone();
             if write {
-                match claude::write_rules(&p.repo, &missing) {
+                match claude::write_rules(&target, &missing) {
                     Ok(w) => {
                         if json {
                             print_json(&w);
@@ -931,7 +966,7 @@ fn main() -> ExitCode {
                             println!("{} already has every rule.", file.display());
                         } else {
                             println!(
-                                "Added {} rule(s) to {}. Restart any Claude Code session open in this repository.",
+                                "Added {} rule(s) to {}. Restart any Claude Code session that reads it.",
                                 w.added.len(),
                                 file.display()
                             );
@@ -949,36 +984,42 @@ fn main() -> ExitCode {
                 if json {
                     print_json(&serde_json::json!({
                         "file": file,
+                        "worktree_folder": worktrees.folder,
                         "rules": rules,
                         "missing": missing,
                     }));
                     return ExitCode::SUCCESS;
                 }
-                println!("Claude Code permission rules for {}:", top.display());
-                for r in &rules.allow {
-                    let mark = if missing.allow.contains(r) {
+                println!("Claude Code permission rules for {}:", file.display());
+                let mark = |missing: &[String], r: &String| {
+                    if missing.contains(r) {
                         "missing"
                     } else {
                         "present"
-                    };
-                    println!("  {mark}  allow {r}");
+                    }
+                };
+                for r in &rules.allow {
+                    println!("  {}  allow {r}", mark(&missing.allow, r));
                 }
                 for r in &rules.deny {
-                    let mark = if missing.deny.contains(r) {
-                        "missing"
-                    } else {
-                        "present"
-                    };
-                    println!("  {mark}  deny  {r}");
+                    println!("  {}  deny  {r}", mark(&missing.deny, r));
+                }
+                for d in &rules.additional_directories {
+                    println!(
+                        "  {}  extra folder {d}",
+                        mark(&missing.additional_directories, d)
+                    );
                 }
                 println!();
                 if missing.is_empty() {
                     println!("{} has them all.", file.display());
                 } else {
                     println!(
-                        "They let EO Mini's tools run, workers edit the item worktrees (never their .git file) and run the tests and read-only git, without asking each time. Add the {} missing rule(s) to {} with `eom permissions --write`, only if the person says yes.",
+                        "They let EO Mini's tools run, workers edit the item worktrees in {} (never their .git file) and run the tests and read-only git, without asking each time. Add the {} missing rule(s) to {} with `eom permissions --write{}`, only if the person says yes.",
+                        worktrees.folder.display(),
                         missing.len(),
-                        file.display()
+                        file.display(),
+                        if user { " --user" } else { "" }
                     );
                 }
                 ExitCode::SUCCESS

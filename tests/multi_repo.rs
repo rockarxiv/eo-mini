@@ -63,6 +63,10 @@ fn to_watch(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, file: &str
     wait_for_step(engine, key, "mark-ready");
     decide(engine, key, "ready");
     wait_for_step(engine, key, "watch-pr");
+    // The first watch may still be running. Every fake `gh` call writes the
+    // fake GitHub's state back, so a test that changes it now can be undone
+    // by that watch's last call (seen on Windows, where it's slower).
+    run_now(engine, key, "watch");
 }
 
 #[test]
@@ -103,18 +107,29 @@ fn each_item_is_worked_in_its_own_repository() {
     gh_api.merge(1);
     run_now(&engine, &a.key, "watch");
     wait_for_jobs(&engine, &a.key);
-    assert_eq!(engine.item(&a.key).unwrap().state, "done");
+    assert_eq!(
+        engine.item(&a.key).unwrap().state,
+        "done",
+        "{}",
+        serde_json::to_string_pretty(&engine.detail(&a.key).unwrap()).unwrap()
+    );
 
     // The second starts once the first is merged, in the web repository,
     // on the shipped `delivery` with the registry's test command.
     to_watch(&engine, &driver, &web, &b.key, "greeting.html");
     let item = engine.item(&b.key).unwrap();
     let wt = std::path::PathBuf::from(item.worktree.clone().unwrap());
+    // In the project's worktree folder, in a folder for its repository.
     assert!(
-        wt.starts_with(eom::paths::canonical(&web.dir).unwrap_or(web.dir.clone()))
-            || wt.starts_with(&web.dir),
+        wt.ends_with(std::path::Path::new("web").join(&b.key)),
         "{}",
         wt.display()
+    );
+    assert!(!wt.starts_with(&web.dir), "{}", wt.display());
+    let first = std::path::PathBuf::from(engine.item(&a.key).unwrap().worktree.unwrap());
+    assert_eq!(
+        first.parent().unwrap().parent(),
+        wt.parent().unwrap().parent()
     );
     assert_eq!(gh_api.prs().len(), 1, "nothing more on the API's GitHub");
     let pr = gh_web.pr(1);

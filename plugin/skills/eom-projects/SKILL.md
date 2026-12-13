@@ -1,0 +1,42 @@
+---
+name: eom-projects
+description: Read an EO Mini project and its repositories, pick the repository a piece of work belongs in, say how the work will be delivered, and add or change projects and repositories when the person asks. Use before filing work in a project with more than one repository, and when the person asks about or wants to change their EO Mini projects ("which repo would this go in?", "add the web client to the Shop project").
+---
+
+# EO Mini projects
+
+An EO Mini project is a set of repositories with one item list. Each repository has a name and a description that says what lives in it. The session can start in any folder; the project's items are worked in worktrees in the project's worktree folder, one folder per repository.
+
+## Reading the project
+
+- Call `project_read` before you file work, and decide from what it says, not from folder names. It gives the project's description, each repository's description, path, GitHub repository, base branch, pipelines and anything that's wrong with it.
+- When the session has no project yet (`next` answers `no_project`), call `project_list`, ask the person which project they mean, and call `project_use` with it. Never pick one for them.
+- If `project_read` lists problems (a repository with no description, a missing path, a remote that doesn't match), tell the person in a line before you file work there.
+
+## Picking the repository
+
+- Match the person's request against each repository's description.
+- When one repository plainly fits, use it as `repo` in `item_create` and tell the person which in one line ("This goes in `web`, the browser client.").
+- When two repositories could fit, or none does, ask the person which one before you call `item_create`. Never guess between them.
+- Work that spans repositories is one item per repository. File them in the order they should merge, and pass the earlier item's key in `blocked_by`, so the later one starts once the earlier one is merged. Say so to the person: "Two items: `api` first, then `web` once that's merged."
+
+## Saying how the work is delivered
+
+Before or right after you file an item, tell the person in a line how it will end, using `project_read`'s line for the pipeline the item runs (`default_pipeline` unless you pass another):
+
+- `minimal` ends in a local branch; nothing is pushed.
+- `delivery` ends in a draft pull request on the repository's GitHub repository, which the person marks ready, then the PR watch; it may ask before each push.
+- Any other pipeline: say what `project_read`'s line says.
+
+## Changing projects
+
+- Add or change a project or repository (`project_create`, `project_update`, `repo_add`, `repo_update`, `repo_remove`) only when the person asks.
+- Show them the change first: the project or repository, each setting and its new value. Make it only on their yes, and pass their own words as `quote`.
+- Never invent a description. If one is missing, ask the person for it, in their words.
+- A repository that keeps its settings in `eom/repo.yaml` or `eom/project.yaml` takes them from that file, so `repo_update` refuses them; the file is changed like any other committed file, on the person's yes.
+- `repo_remove` is refused while the repository has items open; tell the person which ones.
+- From a terminal, the person can do the same with `eom project create`, `eom project update`, `eom repo add`, `eom repo update` and `eom repo remove`, and see everything with `eom project list` and `eom project show`.
+
+## The worktree folder
+
+Workers edit item worktrees in the project's worktree folder (`project_read` gives it), outside the repositories. The agent host has to allow that folder. If a worker can't edit there, tell the person to run `eom doctor`, which says what's missing: for Claude Code, `eom permissions` shows the rules and adds them with `--write` on their yes; for Codex, `eom install --agent codex --allow-worktree-folder` adds the folder to its sandbox on their yes.

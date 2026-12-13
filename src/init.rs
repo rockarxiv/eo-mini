@@ -547,7 +547,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
     }
     // Registers the project (phase 6), so `eom project show` lists it at
     // once. Best effort: the next command registers it otherwise.
-    let _ = crate::project::Project::find(&repo.toplevel);
+    let found = crate::project::Project::find(&repo.toplevel);
 
     if kept.contains(&"eom/project.yaml".to_string()) {
         // An existing project.yaml isn't rewritten; say what it lacks.
@@ -597,8 +597,19 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
     }
 
     // The Claude Code permission rules: shown, and written only on a yes (plan §9).
-    let rules = crate::claude::proposed_rules(&top, config.test_cmd.as_deref());
-    let permission_rules = crate::claude::missing_rules(&top, &rules).unwrap_or(rules);
+    let (worktrees, tests) = match &found {
+        crate::project::Found::Project(p) => crate::claude::Worktrees::of(p),
+        _ => (
+            crate::claude::Worktrees {
+                folder: top.join(crate::project::WORKTREES_DIR).join("worktrees"),
+                per_repo: false,
+            },
+            config.test_cmd.iter().cloned().collect(),
+        ),
+    };
+    let rules = crate::claude::proposed_rules(&worktrees, &tests);
+    let target = crate::claude::Target::local(&top);
+    let permission_rules = crate::claude::missing_rules(&target.file, &rules).unwrap_or(rules);
     let mut permissions_written = false;
     if !permission_rules.is_empty() && interactive {
         println!(
@@ -610,11 +621,14 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         for r in &permission_rules.deny {
             println!("  deny  {r}");
         }
+        for d in &permission_rules.additional_directories {
+            println!("  extra folder {d} (where item worktrees are)");
+        }
         if prompt.yes_no(&format!(
             "Add them to {}? It stays on this computer.",
             crate::claude::LOCAL_SETTINGS
         ))? {
-            crate::claude::write_rules(&repo, &permission_rules)?;
+            crate::claude::write_rules(&target, &permission_rules)?;
             permissions_written = true;
         }
     }

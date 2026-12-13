@@ -398,7 +398,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts or setup. Leave it out for the list.
+    /// drive, pipelines, scripts, projects or setup. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -421,8 +421,13 @@ const GUIDES: &[(&str, &str, &str)] = &[
         include_str!("../plugin/skills/eom-scripts/SKILL.md"),
     ),
     (
+        "projects",
+        "Reading a project, picking the repository, saying how work is delivered, changing projects.",
+        include_str!("../plugin/skills/eom-projects/SKILL.md"),
+    ),
+    (
         "setup",
-        "Setting EO Mini up in a repository.",
+        "Setting EO Mini up: a project with several repositories, the worktree folder, Codex's scheduled tick.",
         include_str!("../codex/skills/eom-setup/SKILL.md"),
     ),
 ];
@@ -710,13 +715,25 @@ impl Server {
         }
         self.with_engine("next", Some(meta), move |me, engine| {
             let place = me.place();
+            // From slice 6.4 worktrees are in the project's worktree folder,
+            // which the host is told to allow, so a session may start
+            // anywhere. Only items made before that still have theirs inside
+            // the repository, out of reach from a subfolder.
+            let mut wrong = false;
             if let Some(top) = &place.wrong_folder {
+                let real = crate::paths::canonical(top).unwrap_or_else(|_| top.clone());
+                for t in [top, &real] {
+                    let dir = t.join(crate::project::WORKTREES_DIR).join("worktrees");
+                    wrong = wrong || engine.open_worktrees_under(&dir)?;
+                }
+            }
+            if let (true, Some(top)) = (wrong, &place.wrong_folder) {
                 return Ok(json!({
                     "kind": "wrong_folder",
                     "contract": crate::contract::CONTRACT,
                     "top": top,
                     "rule": format!(
-                        "This session started in {}, a folder inside the repository, so workers can't reach the item worktrees in {}/.eom/worktrees. Tell the person to restart the session in {}. Don't drive items from here.",
+                        "This session started in {}, a folder inside the repository, so workers can't reach the worktrees of items made before EO Mini moved them out of the repository, in {}/.eom/worktrees. Tell the person to restart the session in {} until those items end. Don't drive items from here.",
                         me.start.display(),
                         top.display(),
                         top.display()
@@ -1235,7 +1252,7 @@ impl Server {
 
     #[tool(
         name = "guide",
-        description = "EO Mini's guides, for an agent without its skills: drive, pipelines, scripts or setup. Leave topic out for the list.",
+        description = "EO Mini's guides, for an agent without its skills: drive, pipelines, scripts, projects or setup. Leave topic out for the list.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn guide(
@@ -1251,7 +1268,7 @@ impl Server {
             Some(t) => match GUIDES.iter().find(|(name, _, _)| *name == t) {
                 Some((name, _, text)) => result(Ok(json!({ "topic": name, "text": text }))),
                 None => result(Err(anyhow::anyhow!(
-                    "there's no guide {t}; the guides are drive, pipelines, scripts and setup"
+                    "there's no guide {t}; the guides are drive, pipelines, scripts, projects and setup"
                 ))),
             },
         }

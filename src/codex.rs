@@ -58,6 +58,14 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!("../codex/skills/eom-pipelines/agents/openai.yaml"),
     ),
     (
+        ".agents/skills/eom-projects/SKILL.md",
+        include_str!("../codex/skills/eom-projects/SKILL.md"),
+    ),
+    (
+        ".agents/skills/eom-projects/agents/openai.yaml",
+        include_str!("../codex/skills/eom-projects/agents/openai.yaml"),
+    ),
+    (
         ".agents/skills/eom-scripts/SKILL.md",
         include_str!("../codex/skills/eom-scripts/SKILL.md"),
     ),
@@ -104,13 +112,27 @@ pub struct InstallReport {
     pub trusted: bool,
     /// Whether a bare `eom` is on this process's `PATH`.
     pub eom_on_path: bool,
+    /// The project's worktree folder, and whether Codex may write there.
+    pub worktree_folder: Option<FolderLine>,
     /// Plain sentences on what's left for the person.
     pub notes: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct FolderLine {
+    pub folder: PathBuf,
+    /// The config that lets Codex's sandbox write there, if one does.
+    pub allowed_in: Option<PathBuf>,
+    /// Whether this run added it to the user's Codex config.
+    pub added: bool,
+}
+
 /// Writes the project's Codex config entry, agent files and skills in the
 /// repository containing `dir`. Running it again changes only what differs.
-pub fn install(dir: &Path) -> Result<InstallReport> {
+/// With `allow_folder`, which needs the person's yes, it also adds the
+/// project's worktree folder to `sandbox_workspace_write.writable_roots` in
+/// the user's Codex config, so workers may edit item worktrees (phase 6).
+pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
     let repo = Repo::discover(dir)?;
     let top = repo.toplevel;
     let mut files = Vec::new();
@@ -167,6 +189,37 @@ pub fn install(dir: &Path) -> Result<InstallReport> {
     let trusted = trusted(&user_config, &top);
     let eom_on_path = on_path("eom");
     let mut notes = Vec::new();
+    let folder = match crate::project::Project::find(&top) {
+        crate::project::Found::Project(p) => p
+            .registered
+            .as_ref()
+            .and_then(|r| crate::projects::worktree_folder(&r.project).ok()),
+        _ => None,
+    };
+    let worktree_folder = match folder {
+        Some(folder) => {
+            let mut allowed_in = folder_allowed(&top, &folder);
+            let mut added = false;
+            if allowed_in.is_none() && allow_folder {
+                add_writable_root(&user_config, &folder)?;
+                allowed_in = Some(user_config.clone());
+                added = true;
+            }
+            if allowed_in.is_none() {
+                notes.push(format!(
+                    "Codex's workers edit item worktrees in {}, outside the repository, which the sandbox doesn't let them write yet. With the person's yes, run `eom install --agent codex --allow-worktree-folder` to add it to sandbox_workspace_write.writable_roots in {}.",
+                    folder.display(),
+                    user_config.display()
+                ));
+            }
+            Some(FolderLine {
+                folder,
+                allowed_in,
+                added,
+            })
+        }
+        None => None,
+    };
     if !trusted {
         notes.push(format!(
             "Codex reads {CONFIG} only in a project it trusts. Open {} in Codex and trust it when asked.",
@@ -189,8 +242,75 @@ pub fn install(dir: &Path) -> Result<InstallReport> {
         user_config,
         trusted,
         eom_on_path,
+        worktree_folder,
         notes,
     })
+}
+
+fn writable_roots(doc: &DocumentMut) -> Vec<String> {
+    doc.get("sandbox_workspace_write")
+        .and_then(|t| t.get("writable_roots"))
+        .and_then(Item::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The Codex config whose `sandbox_workspace_write.writable_roots` lets
+/// workers write in `folder`: the repository's or the user's.
+pub fn folder_allowed(top: &Path, folder: &Path) -> Option<PathBuf> {
+    let real = |p: &Path| crate::paths::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    [top.join(CONFIG), user_config()].into_iter().find(|f| {
+        fs::read_to_string(f)
+            .ok()
+            .and_then(|s| s.parse::<DocumentMut>().ok())
+            .is_some_and(|doc| {
+                writable_roots(&doc).iter().any(|r| {
+                    let r = Path::new(r);
+                    folder.starts_with(r) || real(folder).starts_with(real(r))
+                })
+            })
+    })
+}
+
+/// Adds `folder` to `sandbox_workspace_write.writable_roots` in a Codex
+/// config, keeping everything else in it. Only on the person's yes.
+pub fn add_writable_root(config: &Path, folder: &Path) -> Result<()> {
+    let old = fs::read_to_string(config).unwrap_or_default();
+    let mut doc: DocumentMut = old
+        .parse()
+        .with_context(|| format!("can't read {} as TOML", config.display()))?;
+    let table = doc
+        .entry("sandbox_workspace_write")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "sandbox_workspace_write in {} isn't a table, so EO Mini leaves the file alone",
+                config.display()
+            )
+        })?;
+    let roots = table
+        .entry("writable_roots")
+        .or_insert_with(|| value(toml_edit::Array::new()));
+    let Some(arr) = roots.as_array_mut() else {
+        anyhow::bail!(
+            "writable_roots in {} isn't a list, so EO Mini leaves the file alone",
+            config.display()
+        );
+    };
+    let s = folder.to_string_lossy().into_owned();
+    if !arr.iter().any(|v| v.as_str() == Some(s.as_str())) {
+        arr.push(s);
+    }
+    if let Some(parent) = config.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("can't create {}", parent.display()))?;
+    }
+    paths::write_atomic(config, &doc.to_string())
+        .with_context(|| format!("can't write {}", config.display()))
 }
 
 /// Adds the `eom` server to a Codex config, keeping everything else in it.

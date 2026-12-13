@@ -132,7 +132,7 @@ Check: `eom validate` says there are no problems.
 
 ## 5. Things the person decides
 
-- **Permission rules.** `eom permissions` lists the rules that let EO Mini's tools run and its workers edit the item worktrees and run the tests without asking each time. Show them to the person. Only if they say yes, run `eom permissions --write`, which adds them to `.claude/settings.local.json` (which stays on this computer).
+- **Permission rules.** `eom permissions` lists the rules that let EO Mini's tools run and its workers edit the item worktrees and run the tests without asking each time. The worktrees are in the project's worktree folder, outside the repository, so the rules add that folder as an extra folder (`permissions.additionalDirectories`). Show them to the person. Only if they say yes, run `eom permissions --write`, which adds them to `.claude/settings.local.json` in the folder the session starts in (which stays on this computer), or `eom permissions --write --user` for their own settings, which every session reads. For Codex, `eom install --agent codex --allow-worktree-folder` lets its sandbox write in the folder, again only on their yes.
 
 - **The background timer.** `eom timer install`, run in the repository, adds an OS timer (a launchd agent on macOS, a systemd user timer on Linux) that runs `eom poll --once --notify` every 10 minutes, so pull request checks carry on and a desktop notification arrives when an item needs an agent or the person, with every session closed. Tell the person about it, and run it only if they say yes. On Windows, `eom timer` isn't available yet; the session's monitor still picks up work while Claude Code is open.
 

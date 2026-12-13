@@ -354,6 +354,62 @@ impl Engine {
         self.project.repo_ctx(item.repo.as_deref())
     }
 
+    /// The folder a new item's worktree goes in: `<worktree folder>/<repo>`
+    /// (plan §3, "Where worktrees go"). A project the registry can't be read
+    /// for keeps them in `<repository>/.eom/worktrees`, as before phase 6.
+    pub fn worktree_root(&self, ctx: &crate::repos::RepoCtx) -> PathBuf {
+        let folder = self
+            .project
+            .registered
+            .as_ref()
+            .and_then(|r| crate::projects::worktree_folder(&r.project).ok());
+        match folder {
+            Some(f) => {
+                let name = if ctx.name.is_empty() {
+                    ctx.top()
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "repo".into())
+                } else {
+                    ctx.name.clone()
+                };
+                f.join(name)
+            }
+            None => ctx.top().join(WORKTREES_DIR).join("worktrees"),
+        }
+    }
+
+    /// The folders an item's worktree may be in: its repository's
+    /// `.eom/worktrees` (items made before slice 6.4) and the project's
+    /// worktree folder for that repository.
+    fn worktree_roots(&self, ctx: &crate::repos::RepoCtx) -> Vec<PathBuf> {
+        let old = ctx.top().join(WORKTREES_DIR).join("worktrees");
+        let new = self.worktree_root(ctx);
+        if new == old {
+            vec![old]
+        } else {
+            vec![new, old]
+        }
+    }
+
+    /// Whether an item that hasn't ended has its worktree under `dir`.
+    pub fn open_worktrees_under(&self, dir: &Path) -> Result<bool> {
+        let mut stmt = self.conn().prepare(
+            "SELECT worktree_path FROM items WHERE state != 'done' AND worktree_path IS NOT NULL",
+        )?;
+        let paths = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Compare canonical forms, since the path recorded for an item and
+        // the folder a session names can spell one place two ways (a
+        // symlinked temp folder on macOS, for one).
+        let dir = crate::paths::canonical_lenient(dir);
+        Ok(paths.iter().any(|p| {
+            let p = Path::new(p);
+            p.starts_with(&dir) || crate::paths::canonical_lenient(p).starts_with(&dir)
+        }))
+    }
+
     /// The repository a new item goes in: the one named, or the project's
     /// only one. A project with several needs the name.
     fn repo_for_new_item(&self, name: Option<&str>) -> Result<crate::repos::RepoCtx> {
@@ -643,7 +699,7 @@ impl Engine {
             }
             self.store
                 .set_meta("next_item_number", &(n + 1).to_string())?;
-            let worktree = top.join(WORKTREES_DIR).join("worktrees").join(&key);
+            let worktree = self.worktree_root(&ctx).join(&key);
             let branch = format!("eom/{key}");
             let now = self.now();
             self.conn().execute(
@@ -1341,6 +1397,7 @@ impl Engine {
                 common_dir: ctx.repo.common_dir.clone(),
             },
             worktree: item.worktree.clone().map(PathBuf::from).unwrap_or_default(),
+            worktree_roots: self.worktree_roots(&ctx),
             branch: item.branch.clone().unwrap_or_default(),
             base_commit: item.base_commit.clone(),
             setup_cmd: config.setup_cmd.clone(),

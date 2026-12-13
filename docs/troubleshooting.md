@@ -56,7 +56,7 @@ At a `done` step, the branch has to end at the last reviewed and verified commit
 
 ## An item ended but its worktree is still there
 
-Its cleanup didn't finish; `eom doctor` lists these and `eom log <KEY>` says why. Look at the archive first (above), then remove the worktree with `git worktree remove --force .eom/worktrees/<KEY>`.
+Its cleanup didn't finish; `eom doctor` lists these and `eom log <KEY>` says why. Look at the archive first (above), then remove the worktree with `git worktree remove --force <path>`, the path doctor names.
 
 ## Claude Code: the eom tools don't show up
 
@@ -66,9 +66,9 @@ Its cleanup didn't finish; `eom doctor` lists these and `eom log <KEY>` says why
 
 ## Claude Code: workers keep asking for permission
 
-Each edit, command and EO Mini tool call asks you unless a rule allows it. `eom permissions` lists the rules EO Mini proposes and which are missing from `.claude/settings.local.json`; `eom permissions --write` adds them. Start a new session afterwards. A worker that asks while it runs in the background raises the prompt in the main session, so a missing rule makes the driver wait for you rather than fail.
+Each edit, command and EO Mini tool call asks you unless a rule allows it. `eom permissions` lists the rules EO Mini proposes, the project's worktree folder among them as an extra folder, and which are missing from `.claude/settings.local.json`; `eom permissions --write` adds them (`--write --user` puts them in your own settings, for every session). Start a new session afterwards. A worker that asks while it runs in the background raises the prompt in the main session, so a missing rule makes the driver wait for you rather than fail.
 
-If `next` answers `wrong_folder`, the session started in a folder inside the repository; start it again in the repository's top folder, where the item worktrees under `.eom/worktrees/` are in reach.
+Item worktrees are in the project's worktree folder, outside the repository, so a session may start in any folder once the host allows that folder (`eom doctor` checks it for Claude Code and Codex). If `next` answers `wrong_folder`, the session started in a folder inside the repository while items made by an EO Mini before slice 6.4 still have their worktrees under `.eom/worktrees/`; start it again in the repository's top folder until those items end.
 
 ## Claude Code: no line wakes the session
 

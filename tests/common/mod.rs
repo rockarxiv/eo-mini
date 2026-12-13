@@ -39,6 +39,9 @@ pub fn shared() -> &'static Path {
             std::env::set_var("EOM_NETWORK_PROBE", "not probed in tests");
             // Codex's user config, where trust is recorded (tests/codex.rs).
             std::env::set_var("CODEX_HOME", dir.join("codex-home"));
+            // Claude Code's own folder, where the person's own settings are
+            // (`eom permissions --user`).
+            std::env::set_var("CLAUDE_CONFIG_DIR", dir.join("claude-home"));
             for m in eom::hosts::SANDBOX_MARKERS {
                 std::env::remove_var(m);
             }
@@ -298,8 +301,11 @@ impl Repo {
         Engine::open(*p, eom_bin()).unwrap()
     }
 
+    /// The item's worktree, where the item records it: from slice 6.4 in
+    /// the project's worktree folder, outside the repository.
     pub fn worktree(&self, key: &str) -> PathBuf {
-        self.dir.join(".eom").join("worktrees").join(key)
+        let item = self.engine().item(key).unwrap();
+        PathBuf::from(item.worktree.expect("the item has a worktree path"))
     }
 }
 

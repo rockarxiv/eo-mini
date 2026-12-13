@@ -88,6 +88,14 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
             "skills/eom-pipelines/agents/openai.yaml",
         ),
         (
+            ".agents/skills/eom-projects/SKILL.md",
+            "skills/eom-projects/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-projects/agents/openai.yaml",
+            "skills/eom-projects/agents/openai.yaml",
+        ),
+        (
             ".agents/skills/eom-scripts/SKILL.md",
             "skills/eom-scripts/SKILL.md",
         ),
@@ -187,6 +195,62 @@ fn doctor_checks_the_codex_setup() {
     let t = doctor(home.path());
     assert!(
         t.contains("Codex starts `/opt/eom` as the eom MCP server"),
+        "{t}"
+    );
+
+    // The worktree folder is outside the repository: writable only once
+    // the person says yes to adding it to their own Codex config.
+    assert!(
+        t.contains("Codex's sandbox can't write in the worktree folder"),
+        "{t}"
+    );
+    let out = Command::new(eom_bin())
+        .args(["install", "--agent", "codex", "--json"])
+        .current_dir(&repo.dir)
+        .env("CODEX_HOME", home.path())
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(r["codex"]["worktree_folder"]["allowed_in"].is_null(), "{r}");
+    assert!(
+        r["codex"]["notes"]
+            .to_string()
+            .contains("--allow-worktree-folder"),
+        "{r}"
+    );
+    let before = fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let out = Command::new(eom_bin())
+        .args([
+            "install",
+            "--agent",
+            "codex",
+            "--allow-worktree-folder",
+            "--json",
+        ])
+        .current_dir(&repo.dir)
+        .env("CODEX_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["codex"]["worktree_folder"]["added"], true, "{r}");
+    let folder = r["codex"]["worktree_folder"]["folder"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let user = fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(
+        user.starts_with(before.trim_end()),
+        "the trust entry stays: {user}"
+    );
+    let doc: toml_edit::DocumentMut = user.parse().unwrap();
+    assert_eq!(
+        doc["sandbox_workspace_write"]["writable_roots"][0].as_str(),
+        Some(folder.as_str())
+    );
+    let t = doctor(home.path());
+    assert!(
+        t.contains("Codex's sandbox may write in the worktree folder"),
         "{t}"
     );
 }
