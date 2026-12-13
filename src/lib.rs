@@ -28,6 +28,7 @@ pub mod pipeline;
 pub mod poll;
 pub mod proc;
 pub mod project;
+pub mod projects;
 pub mod registry;
 pub mod repos;
 pub mod sandbox;

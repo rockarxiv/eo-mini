@@ -243,6 +243,17 @@ impl Project {
     /// or home-folder project is used through its repository while it has
     /// just one; with several, the session has no project yet.
     pub fn find_for_session(dir: &Path, flag: Option<&str>) -> (Found, Option<Via>) {
+        Project::find_for_session_bound(dir, flag, None)
+    }
+
+    /// As `find_for_session`, with the project this session chose with
+    /// `project_use` last: `bound` where the server holds it, else the
+    /// registry's binding for the host session.
+    pub fn find_for_session_bound(
+        dir: &Path,
+        flag: Option<&str>,
+        bound: Option<&str>,
+    ) -> (Found, Option<Via>) {
         let named = match flag.filter(|f| !f.trim().is_empty()) {
             Some(f) => Some((f.trim().to_string(), Via::Flag)),
             None => std::env::var("EOM_PROJECT")
@@ -271,6 +282,16 @@ impl Project {
                 with_via(Project::find(&path), Via::HomeFolder),
                 Some(Via::HomeFolder),
             );
+        }
+        let bound = match bound {
+            Some(id) => Some(id.to_string()),
+            None => bound_project().map(|p| p.id),
+        };
+        if let Some(id) = bound {
+            return match first_repo_of(&id) {
+                Ok(path) => (with_via(Project::find(&path), Via::Bound), Some(Via::Bound)),
+                Err(e) => (Found::NotARepo(format!("{e:#}")), Some(Via::Bound)),
+            };
         }
         (found, None)
     }
@@ -352,6 +373,14 @@ fn register(
         None if config.project_id.is_empty() => Ok(None),
         None => Ok(Some((config, None))),
     }
+}
+
+/// The project the host session this process runs under chose with
+/// `project_use`, as the registry keeps it.
+pub fn bound_project() -> Option<crate::registry::ProjectRow> {
+    let host = crate::proc::host_session()?;
+    let reg = Registry::open_read_only().ok().flatten()?;
+    reg.bound_project(host.pid, host.start).ok().flatten()
 }
 
 /// The path of a project's first repository, which a session that named

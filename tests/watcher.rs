@@ -59,7 +59,7 @@ fn call(c: &mut Client, tool: &str, args: Value) -> Value {
 
 fn watcher_next(c: &mut Client) -> Value {
     let v = call(c, "next", json!({ "driver": "watcher" }));
-    assert_eq!(v["contract"], 1, "{v}");
+    assert_eq!(v["contract"], eom::contract::CONTRACT, "{v}");
     v
 }
 

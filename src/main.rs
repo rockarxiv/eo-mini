@@ -298,6 +298,46 @@ enum ProjectCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Add a project with no repositories yet; add them with `eom repo add`.
+    Create {
+        /// The project's name: letters, digits, spaces, - and _.
+        name: String,
+        /// What the project is, so an agent can tell it from the others.
+        #[arg(long)]
+        description: String,
+        /// Item keys start with it, like API for API-12.
+        #[arg(long)]
+        key_prefix: String,
+        /// Where new items' worktrees go (default: in EO Mini's data folder).
+        #[arg(long)]
+        worktree_folder: Option<PathBuf>,
+        /// A folder that isn't a repository but means this project, such as
+        /// the parent of its checkouts. Repeat for more.
+        #[arg(long = "home-folder")]
+        home_folders: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a project's name, description, worktree folder or home folders.
+    Update {
+        /// The project's name or id (default: the project this folder is in).
+        project: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// Applies to new items; "" goes back to the default.
+        #[arg(long)]
+        worktree_folder: Option<PathBuf>,
+        /// Replaces the home folders. Repeat for more.
+        #[arg(long = "home-folder")]
+        home_folders: Vec<PathBuf>,
+        /// Clears the home folders.
+        #[arg(long, conflicts_with = "home_folders")]
+        no_home_folders: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -343,6 +383,48 @@ enum RepoCommand {
         no_sandbox: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Change a repository's description, path or settings. A repository
+    /// with an eom/ settings file keeps its settings there.
+    Update {
+        /// The repository's name in the project.
+        repo: String,
+        /// The project, by name or id (default: this folder's).
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// Where its checkout is now.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        base_branch: Option<String>,
+        #[arg(long)]
+        github_repo: Option<String>,
+        /// "" clears it.
+        #[arg(long)]
+        default_pipeline: Option<String>,
+        /// "" clears it.
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// "" clears it.
+        #[arg(long)]
+        setup_cmd: Option<String>,
+        #[arg(long)]
+        push_without_asking: Option<bool>,
+        #[arg(long)]
+        no_sandbox: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a repository out of its project. Refused while it has open
+    /// items; its checkout and branches stay as they are.
+    Remove {
+        /// The repository's name in the project.
+        repo: String,
+        /// The project, by name or id (default: this folder's).
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -919,6 +1001,77 @@ fn main() -> ExitCode {
                 }
                 Err(e) => fail(e),
             },
+            ProjectCommand::Create {
+                name,
+                description,
+                key_prefix,
+                worktree_folder,
+                home_folders,
+                json,
+            } => {
+                let new = eom::registry::NewProject {
+                    name,
+                    description,
+                    key_prefix,
+                    worktree_folder: worktree_folder.map(|w| cwd.join(w)),
+                    home_folders: home_folders.iter().map(|h| cwd.join(h)).collect(),
+                };
+                match eom::projects::create(&new, None, eom::projects::Channel::Cli) {
+                    Ok(p) => {
+                        if json {
+                            print_json(&p);
+                        } else {
+                            println!(
+                                "Added the project {} ({}); items will be {}-1, {}-2, …. Add its repositories with `eom repo add PATH --project \"{}\" --name NAME --description TEXT`.",
+                                p.name, p.id, p.key_prefix, p.key_prefix, p.name
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            ProjectCommand::Update {
+                project,
+                name,
+                description,
+                worktree_folder,
+                home_folders,
+                no_home_folders,
+                json,
+            } => {
+                let c = eom::registry::ProjectChanges {
+                    name,
+                    description,
+                    worktree_folder: worktree_folder.map(|w| {
+                        if w.as_os_str().is_empty() {
+                            w
+                        } else {
+                            cwd.join(w)
+                        }
+                    }),
+                    home_folders: if no_home_folders {
+                        Some(Vec::new())
+                    } else if home_folders.is_empty() {
+                        None
+                    } else {
+                        Some(home_folders.iter().map(|h| cwd.join(h)).collect())
+                    },
+                };
+                match commands::project_here(&cwd, project.as_deref()).and_then(|id| {
+                    eom::projects::update(&id, &c, None, eom::projects::Channel::Cli)
+                }) {
+                    Ok(p) => {
+                        if json {
+                            print_json(&p);
+                        } else {
+                            println!("Changed the project {}.", p.name);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
             ProjectCommand::Show { name, json } => {
                 match commands::project_show(&cwd, name.as_deref()) {
                     Ok(v) => {
@@ -983,6 +1136,63 @@ fn main() -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+
+        Command::Repo {
+            command:
+                RepoCommand::Update {
+                    repo,
+                    project,
+                    description,
+                    path,
+                    base_branch,
+                    github_repo,
+                    default_pipeline,
+                    test_cmd,
+                    setup_cmd,
+                    push_without_asking,
+                    no_sandbox,
+                    json,
+                },
+        } => {
+            let c = eom::registry::RepoChanges {
+                description,
+                path: path.map(|p| cwd.join(p)),
+                base_branch,
+                github_repo,
+                default_pipeline,
+                test_cmd,
+                setup_cmd,
+                push_without_asking,
+                no_sandbox,
+            };
+            match commands::project_here(&cwd, project.as_deref()).and_then(|id| {
+                eom::projects::update_repo(&id, &repo, &c, None, eom::projects::Channel::Cli)
+            }) {
+                Ok(r) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        println!("Changed the repository {}.", r.name);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Repo {
+            command: RepoCommand::Remove { repo, project },
+        } => match commands::project_here(&cwd, project.as_deref()).and_then(|id| {
+            eom::projects::remove_repo(&id, &repo, None, eom::projects::Channel::Cli)
+        }) {
+            Ok(()) => {
+                println!(
+                    "Took the repository {repo} out of the project. Its checkout and branches are as they were."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
 
         Command::Mcp { project } => {
             match current_exe().and_then(|bin| mcp::serve(cwd, bin, project)) {

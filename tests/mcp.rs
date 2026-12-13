@@ -24,6 +24,7 @@ fn tools_and_their_annotations() {
             "ask",
             "brief",
             "decide",
+            "guide",
             "heartbeat",
             "item_cancel",
             "item_create",
@@ -31,8 +32,16 @@ fn tools_and_their_annotations() {
             "item_park",
             "next",
             "poll",
+            "project_create",
+            "project_list",
+            "project_read",
             "project_status",
+            "project_update",
+            "project_use",
             "release",
+            "repo_add",
+            "repo_remove",
+            "repo_update",
             "submit",
         ]
     );
@@ -45,6 +54,19 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("brief")["readOnlyHint"], true);
     assert_eq!(ann("submit")["idempotentHint"], true);
     assert_eq!(ann("release")["idempotentHint"], true);
+    for t in ["project_list", "project_read", "guide"] {
+        assert_eq!(ann(t)["readOnlyHint"], true, "{t}");
+    }
+    for t in [
+        "project_use",
+        "project_create",
+        "project_update",
+        "repo_add",
+        "repo_update",
+        "repo_remove",
+    ] {
+        assert_eq!(ann(t)["destructiveHint"], false, "{t}");
+    }
     for t in [
         "next",
         "submit",
@@ -63,17 +85,47 @@ fn tools_and_their_annotations() {
 }
 
 #[test]
-fn outside_a_project_only_status_is_offered() {
+fn outside_a_project_only_the_project_tools_are_offered() {
     let tmp = tempfile::tempdir().unwrap();
     git(tmp.path(), &["init", "-q", "-b", "main"]);
     let mut c = Client::start(tmp.path());
-    let tools = c.tools();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "project_status");
+    let mut names: Vec<String> = c
+        .tools()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "guide",
+            "next",
+            "project_create",
+            "project_list",
+            "project_read",
+            "project_status",
+            "project_update",
+            "project_use",
+            "repo_add",
+            "repo_remove",
+            "repo_update",
+        ]
+    );
     let (v, err) = c.call("project_status", json!({}));
     assert!(!err);
     assert_eq!(v["set_up"], false);
     assert!(v["message"].as_str().unwrap().contains("eom init"));
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_eq!(v["kind"], "no_project");
+    assert!(v["rule"].as_str().unwrap().contains("project_use"));
+    // A tool that needs a project isn't there to call.
+    let (v, err) = c.call("item_create", json!({ "title": "x" }));
+    assert!(err);
+    assert!(
+        v["error"].as_str().unwrap().contains("needs a project"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -195,7 +247,7 @@ fn the_minimal_pipeline_runs_through_next_brief_and_submit() {
     assert_eq!(v["kind"], "spawn_subagent", "{v}");
     assert_eq!(v["role"], "implementer");
     assert_eq!(v["agent"], "general-purpose");
-    assert_eq!(v["contract"], 1);
+    assert_eq!(v["contract"], eom::contract::CONTRACT);
     assert!(
         v["rule"]
             .as_str()

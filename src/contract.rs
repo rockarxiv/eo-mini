@@ -7,7 +7,7 @@
 use std::fmt;
 
 /// The contract this binary speaks. Every MCP answer carries it.
-pub const CONTRACT: u32 = 1;
+pub const CONTRACT: u32 = 2;
 
 /// The environment variable a caller uses to pass the contracts it supports.
 pub const CONTRACT_ENV: &str = "EOM_CONTRACT_RANGE";
