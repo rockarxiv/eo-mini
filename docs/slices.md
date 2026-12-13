@@ -177,7 +177,7 @@ Settle the open points listed in §16 before slice 2.3. Six slices:
 
 ## Phases 5 and 6
 
-One slice each, as in §16: custom scripts and the pipeline-editing skills, and the optional minimal UI.
+One slice each, as in §16: custom scripts and the pipeline-editing skills, and the optional minimal UI. Custom scripts have no approval command: the agent asks the person before adding or changing one and writes it on their yes, as for a pipeline edit, and an item runs the script committed on the base branch (plan §4, §10).
 
 ## Backlog
 
