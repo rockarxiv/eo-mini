@@ -221,11 +221,35 @@ fn dead_jobs_are_told_by_pid_and_start_time() {
     insert_running_job(&engine, "j_reused", Some(me as i64), Some(start + 7), now);
     // No process recorded yet: given a grace period, then taken as gone.
     insert_running_job(&engine, "j_unrecorded", None, None, now);
+    // What the runner printed before it went comes with the failure.
+    fs::create_dir_all(
+        jobs::log_path(&engine.data_dir, "j_reused")
+            .parent()
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        jobs::log_path(&engine.data_dir, "j_reused"),
+        "eom: the runner's last words\n",
+    )
+    .unwrap();
 
     engine.tick_at(now).unwrap();
     assert_eq!(job_state(&engine, "j_alive"), "running");
     assert_eq!(job_state(&engine, "j_reused"), "dead");
     assert_eq!(job_state(&engine, "j_unrecorded"), "running");
+    let said = engine
+        .store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "job_finished" && e.data["job"] == "j_reused")
+        .map(|e| e.data["comment"].to_string())
+        .unwrap();
+    assert!(
+        said.contains("left no result: eom: the runner's last words"),
+        "{said}"
+    );
 
     engine
         .tick_at(now + eom::engine::UNRECORDED_GRACE_MS + 1000)

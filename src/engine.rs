@@ -3020,9 +3020,18 @@ impl Engine {
             })?;
             return Ok((changed > 0).then_some(true));
         }
+        // What the runner itself printed before it went says why, when it
+        // printed anything (a script's own output is captured, not logged).
+        let said = fs::read_to_string(jobs::log_path(&self.data_dir, &job.id))
+            .ok()
+            .map(|l| crate::shipped::tail(l.trim(), 500))
+            .filter(|l| !l.is_empty());
         let res = JobResult::failure(
             &job.id,
-            "the job's process is gone and it left no result".to_string(),
+            match said {
+                Some(l) => format!("the job's process is gone and it left no result: {l}"),
+                None => "the job's process is gone and it left no result".to_string(),
+            },
         );
         let finished = self.finish_job(job, &res)?;
         if finished {
