@@ -15,9 +15,15 @@ Phase 1, slices 1 to 7 of [`docs/slices.md`](docs/slices.md), is built: the `eom
 
 Phase 2, pull requests, is built too. `delivery.yaml` takes an item from your tests, run in a sandbox without the network, to a draft pull request on GitHub: EO Mini merges the base branch in (never a rebase), scans what it would push for secrets and oversized files, pushes, and opens the PR (asking first when the repository is public). It then watches the PR every 10 minutes: a failing CI run goes back to the implementer, and a collaborator's comment goes to a read-only planner whose plan you approve before anything changes or any reply is posted. `eom poll --notify` and `eom timer install` keep this going while no session is open, with a desktop notification when an item needs an agent or you. New items use `minimal` unless they ask for `delivery` or `default_pipeline` in `eom/project.yaml` names it.
 
+Phase 3, Codex, is built. `eom install --agent codex`, run in a repository, sets Codex up there: the `eom` MCP server in `.codex/config.toml` with its tools approved, the worker agents in `.codex/agents/`, and the `eom-drive`, `eom-setup` and editing skills in `.agents/skills/`. In the Codex app, `$eom-setup` creates a scheduled task that checks the repository every 10 minutes and carries items on with no chat open, through the `poll` and `item_park` tools. Every `eom mcp` records what it saw of its host, which `eom hosts` lists, for the experiment in [`docs/watches.md`](docs/watches.md).
+
+Phase 5, custom scripts and pipeline editing, is built. A project's own scripts live in `eom/scripts/`, each with a small manifest, and a pipeline step can run one or use it as a watch. An item runs the copy committed on the base branch, never your working tree's. `eom script list` shows them with their hashes, and `eom script test <name>` runs one once on a sample input. The `eom-pipelines` and `eom-scripts` skills let the agent change a pipeline or write a script: it shows you the change, writes it only on your yes in chat, and runs `eom validate`. There is no approval command for scripts; your yes in chat is the approval.
+
+Phase 4, sealed reviewer runs, is now an optional backlog item, and phase 6, an optional minimal UI, isn't built. The builds cover Linux, macOS and Windows; Windows has no test sandbox yet and no `eom timer`, and `eom doctor` says so. Three parts haven't been tried in a real setting yet: Codex in the real app, the editing skills in a live session, and Windows on a real machine.
+
 ### Try it
 
-[`INSTALL.md`](INSTALL.md) walks an agent (or you) through installing a release build with its checksum, connecting Claude Code and setting up a project, with a check after each step. In short: `gh release download --repo rockarxiv/eo-mini --pattern "eom-<target>.tar.gz*"`, check it with `shasum -a 256 -c`, put `eom` in `~/.local/bin`, then:
+[`INSTALL.md`](INSTALL.md) walks an agent (or you) through installing a release build with its checksum, connecting Claude Code and setting up a project, with a check after each step. In short: `gh release download --repo rockarxiv/eo-mini --pattern "eom-<target>.tar.gz*"`, check it with `shasum -a 256 -c` (on Windows the file is a `.zip`), put `eom` in `~/.local/bin`, then:
 
 ```sh
 eom install                 # records where eom lives and brings every store up to date
@@ -30,14 +36,14 @@ eom doctor                  # checks the setup
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
-Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors):
+Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` editing skills, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors):
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini
 claude plugin install eom@eo-mini
 ```
 
-The repository is private for now, so Claude Code needs your GitHub access to fetch it (`gh auth login` is enough). Then let EO Mini's workers run without a prompt for each edit:
+Then let EO Mini's workers run without a prompt for each edit:
 
 ```sh
 eom permissions             # lists the rules for .claude/settings.local.json
@@ -53,6 +59,9 @@ eom permissions --write     # adds them; only if you agree with them
 5. Answer a `needs-attention` question in the session, or from a terminal with `eom decide <decision id> retry|rework|abandon`, as `eom status` shows; the monitor wakes the session either way. A line nobody acts on comes back after half an hour, then after an hour, then every 4 hours. Interrupt a worker, or end the session mid-item, then call `next` again (from a new session too): EO Mini says the worker is running or picks the item up. `eom release <order token>` gives an order back from a terminal.
 6. Abandon an item, and bring its work back with the recipe in [`docs/troubleshooting.md`](docs/troubleshooting.md). `eom gc` prunes archives older than 30 days.
 7. For a pull request, create an item with the `delivery` pipeline in a repository whose `origin` is on GitHub, with `gh` signed in. After the review, a draft PR opens; say `ready` at `mark-ready` and EO Mini watches it. Leave a comment as a collaborator: the planner's plan comes to you, and after `approved` the change is made and the reply posted. Run `eom timer install` so the watch carries on with every session closed.
+8. Ask the session to add a lint step to `minimal.yaml`. The `eom-pipelines` skill shows you the change and writes it on your yes; for a step that runs your own script, `eom-scripts` writes the script and its manifest the same way. Commit `eom/`, since items take their rules from the base branch.
+
+On Codex, run `eom install --agent codex` in the repository in place of the plugin, then `$eom-drive` in a new Codex chat. [`INSTALL.md`](INSTALL.md) has the details.
 
 Break `eom/pipelines/minimal.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
@@ -61,6 +70,8 @@ The rest of the design:
 - [`docs/pipelines.md`](docs/pipelines.md): the pipeline file format and every rule `eom validate` checks.
 - [`docs/plan.md`](docs/plan.md): the design, the MCP tools, the step loop, scripts, subagent isolation, how pull request review reaches the agent, the repository layout, what EO Mini guarantees and what it only guides, failure handling, the agent install guide, the skills that ship, the build order, testing, and the decisions still open.
 - [`docs/slices.md`](docs/slices.md): the build order cut into small slices, each with something to try and the test that proves it.
+- [`docs/scripts.md`](docs/scripts.md): project scripts: the manifest, what a script reads and answers, and how an item keeps its copy.
+- [`docs/watches.md`](docs/watches.md): the Codex experiment: what EO Mini records about its host, what the Codex documentation says, and the results so far.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md): restoring an item's work from its archive, and what to do when a job or a setup fails.
 - [`docs/eo-today.md`](docs/eo-today.md): how EO runs agents and scripts today, with file references, for the parts EO Mini borrows.
 
