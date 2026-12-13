@@ -226,7 +226,15 @@ impl Project {
                 };
             }
         }
-        Found::NotSetUp(repo)
+        // A repository added to a project without `eom/` (phase 6).
+        match without_eom(&repo) {
+            Ok(Some(p)) => Found::Project(Box::new(p)),
+            Ok(None) => Found::NotSetUp(repo),
+            Err(e) => {
+                let file = crate::registry::path().unwrap_or_default();
+                Found::Broken(repo, file, format!("{e:#}"))
+            }
+        }
     }
 
     /// Finds the project a session works in (plan §3): the project
@@ -243,7 +251,7 @@ impl Project {
                 .map(|v| (v.trim().to_string(), Via::Env)),
         };
         if let Some((name, via)) = named {
-            return match single_repo_of(&name) {
+            return match first_repo_of(&name) {
                 Ok(path) => (with_via(Project::find(&path), via), Some(via)),
                 Err(e) => (Found::NotARepo(format!("{e:#}")), Some(via)),
             };
@@ -257,7 +265,7 @@ impl Project {
             .flatten()
             .and_then(|r| r.project_by_home_folder(dir).ok().flatten());
         if let Some(p) = home
-            && let Ok(path) = single_repo_of(&p.id)
+            && let Ok(path) = first_repo_of(&p.id)
         {
             return (
                 with_via(Project::find(&path), Via::HomeFolder),
@@ -346,23 +354,50 @@ fn register(
     }
 }
 
-/// The path of a project's one repository.
-fn single_repo_of(name: &str) -> Result<PathBuf> {
+/// The path of a project's first repository, which a session that named
+/// the project works through; each item still runs in its own.
+pub fn first_repo_of(name: &str) -> Result<PathBuf> {
     let reg = Registry::open_read_only()?
         .ok_or_else(|| anyhow::anyhow!("no EO Mini project is registered yet"))?;
     let p = reg
         .project(name)?
         .ok_or_else(|| anyhow::anyhow!("there's no EO Mini project named {name}"))?;
     let repos = reg.repos(&p.id)?;
-    match repos.as_slice() {
-        [one] => Ok(one.path.clone()),
-        [] => anyhow::bail!("the project {} has no repositories yet", p.name),
-        _ => anyhow::bail!(
-            "the project {} has {} repositories; start the session in one of them",
-            p.name,
-            repos.len()
+    match repos.first() {
+        Some(r) => Ok(r.path.clone()),
+        None => anyhow::bail!(
+            "the project {} has no repositories yet; add one with repo_add or `eom repo add`",
+            p.name
         ),
     }
+}
+
+/// A registered repository with no settings file: its project, with the
+/// settings the registry keeps for it.
+fn without_eom(repo: &Repo) -> Result<Option<Project>> {
+    let Some(reg) = Registry::open_read_only()? else {
+        return Ok(None);
+    };
+    let Some((project, row)) = reg.repo_by_common_dir(&repo.common_dir)? else {
+        return Ok(None);
+    };
+    let mut config = crate::repos::settings_config(&row)?;
+    config.project_id = project.store_project_id.clone();
+    config.key_prefix = project.key_prefix.clone();
+    let top = repo
+        .main_toplevel
+        .clone()
+        .unwrap_or_else(|| repo.toplevel.clone());
+    Ok(Some(Project {
+        repo: repo.clone(),
+        eom_dir: top.join(EOM_DIR),
+        config,
+        registered: Some(Registered {
+            project,
+            repo: row,
+            via: Via::Repository,
+        }),
+    }))
 }
 
 fn with_via(found: Found, via: Via) -> Found {

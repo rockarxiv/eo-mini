@@ -74,7 +74,9 @@ impl Project {
             repo: self.repo.clone(),
             eom_dir: self.eom_dir.clone(),
             config: self.config.clone(),
-            has_eom: true,
+            has_eom: SETTINGS_FILES
+                .iter()
+                .any(|f| self.eom_dir.join(f).is_file()),
             row: self.registered.as_ref().map(|r| r.repo.clone()),
             first: true,
         }

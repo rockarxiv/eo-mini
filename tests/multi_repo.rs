@@ -178,3 +178,17 @@ fn a_single_repository_project_needs_no_repo() {
     assert_eq!(engine.item_repo(&item).unwrap().name, "app");
     let _ = github::SLUG;
 }
+
+#[test]
+fn a_repository_without_eom_finds_its_project() {
+    let (api, _gh_api, web, _gh_web) = two_repos(&[]);
+    let out = eom(&web.dir, &["status", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let st: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let from_api: serde_json::Value =
+        serde_json::from_slice(&eom(&api.dir, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(st["project"]["name"], from_api["project"]["name"], "{st}");
+    assert_eq!(st["project"]["repo"], "web", "{st}");
+    assert_eq!(st["store"], from_api["store"], "one store: {st}");
+    assert_eq!(st["project_id"], from_api["project_id"], "{st}");
+}
