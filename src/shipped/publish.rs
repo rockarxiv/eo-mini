@@ -160,12 +160,14 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             (result, pr)
         }
         None => {
-            let nonce = remote
+            // The id in the PR's hidden marker, by which a retry finds the
+            // PR it opened. Stored as `nonce`; it is no secret.
+            let marker_id = remote
                 .nonce
                 .clone()
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
-            let body = pr_body(input, remote, &nonce, true);
-            let regular = pr_body(input, remote, &nonce, false);
+            let body = pr_body(input, remote, &marker_id, true);
+            let regular = pr_body(input, remote, &marker_id, false);
             let fallback = match version {
                 1 => Some(body.as_str()),
                 _ => remote.regular_pr.then_some(regular.as_str()),
@@ -191,7 +193,7 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                     "This repository doesn't allow draft PRs, so EO Mini opened a regular one."
                 );
             }
-            entry["nonce"] = json!(nonce);
+            entry["nonce"] = json!(marker_id);
             (
                 if version >= 2 && !draft {
                     "opened_regular"
@@ -220,7 +222,7 @@ fn pr_entry(pr: &Pr, verified: &str) -> Value {
     })
 }
 
-fn pr_body(input: &Input, remote: &RemoteInput, nonce: &str, draft: bool) -> String {
+fn pr_body(input: &Input, remote: &RemoteInput, marker_id: &str, draft: bool) -> String {
     let mut body = input.item.title.clone();
     if !remote.body.trim().is_empty() {
         body = remote.body.trim().to_string();
@@ -248,7 +250,7 @@ fn pr_body(input: &Input, remote: &RemoteInput, nonce: &str, draft: bool) -> Str
         ));
     }
     body.push_str("\n\n");
-    body.push_str(&marker(&remote.project_id, &input.item.key, nonce));
+    body.push_str(&marker(&remote.project_id, &input.item.key, marker_id));
     body
 }
 

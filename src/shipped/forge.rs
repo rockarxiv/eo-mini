@@ -340,8 +340,8 @@ fn parse_pr(v: Value) -> Result<Pr> {
 }
 
 /// The hidden marker on what EO Mini posts (plan §7).
-pub fn marker(project_id: &str, key: &str, nonce: &str) -> String {
-    format!("<!-- eom:{project_id}:{key}:{nonce} -->")
+pub fn marker(project_id: &str, key: &str, marker_id: &str) -> String {
+    format!("<!-- eom:{project_id}:{key}:{marker_id} -->")
 }
 
 /// Keeps the newest run of each check (by name, and by the app that ran it
