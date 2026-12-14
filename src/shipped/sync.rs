@@ -323,8 +323,10 @@ fn rebuild(
 /// change. (A hash of the diff text can't see where in a file an edit lands
 /// once line numbers are taken out, and `git patch-id --stable` ignores
 /// whitespace too.) A base change in a file the commit doesn't touch leaves
-/// the answer the same; one in a file it does touch changes it. A commit that
-/// changes nothing gives an empty string. When the base can't be found, the
+/// the answer the same; one in a file it does touch changes it. A submodule's
+/// pointer counts like a file, even where the repository hides submodule
+/// changes from its diffs. A commit that changes nothing gives an empty
+/// string. When the base can't be found, the
 /// commit itself stands in, so any difference counts as a change.
 fn effective_diff(wt: &Safe, commit: &str, base_ref: &str) -> Result<String> {
     let Some(base) = wt.try_run(&["merge-base", commit, base_ref]) else {
@@ -338,6 +340,9 @@ fn effective_diff(wt: &Safe, commit: &str, base_ref: &str) -> Result<String> {
             "--no-renames",
             "--no-ext-diff",
             "--no-abbrev",
+            // A submodule's committed pointer always counts, whatever the
+            // repository's `diff.ignoreSubmodules` or `.gitmodules` say.
+            "--ignore-submodules=none",
             &base,
             commit,
         ])
@@ -377,4 +382,70 @@ fn fetch(wt: &Safe, remote: &str, branch: &str, into: &str) -> Result<()> {
     ])
     .with_context(|| format!("can't fetch {branch} from {remote}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_diff;
+    use crate::git::Safe;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Points `sub` at `sha` and commits, without needing the submodule.
+    fn commit_gitlink(dir: &Path, sha: &str, message: &str) -> String {
+        git(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},sub"),
+            ],
+        );
+        git(dir, &["commit", "-q", "-m", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn a_submodule_pointer_change_counts_even_when_the_repo_hides_submodules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        std::fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n\tignore = all\n",
+        )
+        .unwrap();
+        git(dir, &["add", "README.md", ".gitmodules"]);
+        git(dir, &["commit", "-q", "-m", "Start"]);
+        git(dir, &["branch", "base"]);
+        // The repository asks diffs to hide submodule changes.
+        git(dir, &["config", "diff.ignoreSubmodules", "all"]);
+
+        let first = commit_gitlink(dir, &"1".repeat(40), "Point sub at one commit");
+        let second = commit_gitlink(dir, &"2".repeat(40), "Point sub at another");
+        let wt = Safe::worktree(&dir.join(".git"), dir);
+        let a = effective_diff(&wt, &first, "base").unwrap();
+        let b = effective_diff(&wt, &second, "base").unwrap();
+        assert_ne!(a, "", "the pointer change is part of the diff");
+        assert_ne!(a, b, "a different pointer is a different change");
+    }
 }
