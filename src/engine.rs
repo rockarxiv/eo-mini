@@ -3742,6 +3742,24 @@ impl Engine {
         Ok(finished.then_some(false))
     }
 
+    /// Moves a queued job to running, in one statement that also checks its
+    /// item isn't paused, so a pause recorded after `start_due` read its list
+    /// still stops the job. A cleanup job is the exception: a cancelled item
+    /// cleans up even while paused. False when the job wasn't claimed (it is
+    /// no longer queued, or its item is paused).
+    pub fn claim_job(&self, job_id: &str, now: i64) -> Result<bool> {
+        let claimed = self.conn().execute(
+            "UPDATE jobs SET state = 'running', attempt = attempt + 1, started_at = ?1,
+                pid = NULL, pid_start_time = NULL
+             WHERE id = ?2 AND state = 'queued'
+               AND (kind = 'cleanup' OR item_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM items WHERE items.id = jobs.item_id
+                      AND items.paused_at IS NOT NULL))",
+            params![now, job_id],
+        )?;
+        Ok(claimed > 0)
+    }
+
     /// Starts queued jobs whose time has come.
     fn start_due(&self, now: i64) -> Result<Vec<String>> {
         let due: Vec<Job> = self
@@ -3773,13 +3791,7 @@ impl Engine {
         jobs::probe_writable(&dir)?;
         let mut started = Vec::new();
         for job in due {
-            let claimed = self.conn().execute(
-                "UPDATE jobs SET state = 'running', attempt = attempt + 1, started_at = ?1,
-                    pid = NULL, pid_start_time = NULL
-                 WHERE id = ?2 AND state = 'queued'",
-                params![now, job.id],
-            )?;
-            if claimed == 0 {
+            if !self.claim_job(&job.id, now)? {
                 continue;
             }
             jobs::clear_files(&self.data_dir, &job.id);
