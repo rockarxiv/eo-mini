@@ -49,6 +49,7 @@ When the person wants something told to whoever works an item next, call item_no
 To stop an item for now without ending it, call item_pause with the person's words, and item_resume when they say to carry on. \
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
+To check what an item would start from before making it, call item_preview with the same repo and pipeline. \
 Add or change projects and repositories only on the person's yes, with their words as quote. guide has the full guides.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -136,6 +137,16 @@ pub struct ItemListParams {
     pub cursor: Option<String>,
     /// Items on one page: 20 unless you say, 100 at most.
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreviewParams {
+    /// The repository, by its name in the project; as for item_create.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// The pipeline's file name without .yaml; as for item_create.
+    #[serde(default)]
+    pub pipeline: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -904,6 +915,21 @@ impl Server {
             .min(jobs::TOOL_WAIT_MAX);
         self.read_engine("job_wait", None, move |_, engine| {
             engine.job_wait(&p.job, wait)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_preview",
+        description = "What item_create would start from, without making anything: the repository, its base branch and commit, where the rules come from, the pipeline's steps, any problem that would stop the item, and whether its pushes can happen. It resolves exactly as item_create does. Only reads.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn item_preview(
+        &self,
+        Parameters(p): Parameters<PreviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_preview", None, move |_, engine| {
+            engine.item_preview(p.repo.as_deref(), p.pipeline.as_deref())
         })
         .await
     }
