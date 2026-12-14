@@ -423,7 +423,7 @@ impl Engine {
 
     /// The repository a new item goes in: the one named, or the project's
     /// only one. A project with several needs the name.
-    fn repo_for_new_item(&self, name: Option<&str>) -> Result<crate::repos::RepoCtx> {
+    pub(crate) fn repo_for_new_item(&self, name: Option<&str>) -> Result<crate::repos::RepoCtx> {
         let name = name.map(str::trim).filter(|n| !n.is_empty());
         let rows = self.project.repo_rows()?;
         if name.is_none() && rows.len() > 1 {
@@ -547,6 +547,100 @@ impl Engine {
         Ok(ItemRules { rules, pipeline })
     }
 
+    /// Resolves a new item's rules the way `item_create` does, without
+    /// making anything. Errors are the ones `item_create` gives for a missing
+    /// base branch or pipeline; validation problems and scripts that can't
+    /// run come back in the result.
+    pub(crate) fn resolve_new(
+        &self,
+        ctx: crate::repos::RepoCtx,
+        pipeline: Option<&str>,
+    ) -> Result<NewRules> {
+        let base = ctx.config.base_branch.clone();
+        let top = ctx.top();
+        let in_repo = if ctx.name.is_empty() {
+            String::new()
+        } else {
+            format!(" in the repository {}", ctx.name)
+        };
+        let settings_file = if ctx.has_eom {
+            "eom/repo.yaml"
+        } else {
+            "the repository's settings (repo_update)"
+        };
+        let base_commit = git::try_run(
+            &top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{base}^{{commit}}"),
+            ],
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "the base branch {base} doesn't exist{in_repo}; create it, or change base_branch in {settings_file}"
+            )
+        })?;
+        let rules = snapshot::take_for(&ctx, Some(&base_commit))?;
+        let config = rules.config()?;
+        let name = pipeline
+            .map(str::to_string)
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(config.default_pipeline.clone());
+        let Some(src) = rules.pipelines.get(&name).cloned() else {
+            let in_tree = ctx
+                .eom_dir
+                .join("pipelines")
+                .join(format!("{name}.yaml"))
+                .is_file();
+            if in_tree && rules.source == snapshot::Source::Commit {
+                bail!(
+                    "{EOM_DIR}/pipelines/{name}.yaml isn't committed on {base}. Items take their rules from the base branch: commit it there, then try again"
+                );
+            }
+            let known: Vec<&String> = rules.pipelines.keys().collect();
+            bail!(
+                "there's no pipeline `{name}`; the pipelines are: {}",
+                known
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        let actions = rules.actions();
+        let custom = rules.custom_manifests();
+        let vctx = validate::Context {
+            actions: &actions,
+            project: Some(&config),
+            scripts: &custom,
+        };
+        let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
+        let findings = validate::validate_pipeline(&file, &src, &vctx);
+        let pipeline = Pipeline::parse(&src).map_err(anyhow::Error::from);
+        let runnable = match &pipeline {
+            Ok(p) => check_runnable(&name, p, &rules, &ctx.eom_dir),
+            Err(_) => Ok(()),
+        };
+        let mut notes = Vec::new();
+        if rules.source == snapshot::Source::WorkingTree {
+            notes.push(format!(
+                "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
+            ));
+        }
+        Ok(NewRules {
+            ctx,
+            base_commit,
+            rules,
+            name,
+            pipeline,
+            findings,
+            runnable,
+            notes,
+        })
+    }
+
     /// Creates an item and sends it into its pipeline's first step.
     pub fn create_item(&self, new: &NewItem) -> Result<Created> {
         let title = new.title.trim();
@@ -595,86 +689,33 @@ impl Engine {
         }
 
         let ctx = self.repo_for_new_item(new.repo.as_deref())?;
-        let base = ctx.config.base_branch.clone();
-        let top = ctx.top();
         // A repository added to the project without `eom init` hasn't
         // excluded the worktrees folder yet.
         if !crate::init::exclude_present(&ctx.repo) {
             crate::init::add_exclude(&ctx.repo)?;
         }
-        let in_repo = if ctx.name.is_empty() {
-            String::new()
-        } else {
-            format!(" in the repository {}", ctx.name)
-        };
-        let settings_file = if ctx.has_eom {
-            "eom/repo.yaml"
-        } else {
-            "the repository's settings (repo_update)"
-        };
-        let base_commit = git::try_run(
-            &top,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{base}^{{commit}}"),
-            ],
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "the base branch {base} doesn't exist{in_repo}; create it, or change base_branch in {settings_file}"
-            )
-        })?;
-        let mut rules = snapshot::take_for(&ctx, Some(&base_commit))?;
-        let config = rules.config()?;
-        let name = new
-            .pipeline
-            .clone()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or(config.default_pipeline.clone());
-        let Some(src) = rules.pipelines.get(&name).cloned() else {
-            let in_tree = ctx
-                .eom_dir
-                .join("pipelines")
-                .join(format!("{name}.yaml"))
-                .is_file();
-            if in_tree && rules.source == snapshot::Source::Commit {
-                bail!(
-                    "{EOM_DIR}/pipelines/{name}.yaml isn't committed on {base}. Items take their rules from the base branch: commit it there, then try again"
-                );
-            }
-            let known: Vec<&String> = rules.pipelines.keys().collect();
-            bail!(
-                "there's no pipeline `{name}`; the pipelines are: {}",
-                known
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        };
-        let actions = rules.actions();
-        let custom = rules.custom_manifests();
-        let vctx = validate::Context {
-            actions: &actions,
-            project: Some(&config),
-            scripts: &custom,
-        };
+        let NewRules {
+            ctx,
+            base_commit,
+            mut rules,
+            name,
+            pipeline,
+            findings,
+            runnable,
+            notes,
+            ..
+        } = self.resolve_new(ctx, new.pipeline.as_deref())?;
         let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
-        let findings = validate::validate_pipeline(&file, &src, &vctx);
         // A script that's only in the working tree gets the clearer message
-        // from check_runnable, so it goes first when the pipeline parses.
-        if let Ok(pipeline) = Pipeline::parse(&src) {
-            check_runnable(&name, &pipeline, &rules, &ctx.eom_dir)?;
-        }
+        // from check_runnable, so it goes first.
+        runnable?;
         if let Some(f) = findings
             .into_iter()
             .find(|f| f.severity == validate::Severity::Error)
         {
             bail!("{file} has problems, so no item was made; run `eom validate`. First: {f}");
         }
-        let pipeline = Pipeline::parse(&src)?;
+        let pipeline = pipeline?;
         rules.record_scripts(&pipeline);
         let first = pipeline
             .steps
@@ -682,17 +723,8 @@ impl Engine {
             .ok_or_else(|| anyhow!("{file} has no steps"))?
             .id
             .clone();
-        let mut notes = Vec::new();
-        if rules.source == snapshot::Source::WorkingTree {
-            notes.push(format!(
-                "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
-            ));
-        }
-        let rules_from = match rules.source {
-            snapshot::Source::Commit => "commit",
-            snapshot::Source::WorkingTree => "working_tree",
-            snapshot::Source::Shipped => "shipped",
-        };
+        let mut notes = notes;
+        let rules_from = rules_from(&rules);
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
         let key = self.tx(|| {
@@ -3734,6 +3766,31 @@ impl Engine {
         });
         Ok((pid, start))
     }
+}
+
+/// Where an item's rules came from, as `item_create` and `item_preview` say.
+pub(crate) fn rules_from(rules: &Rules) -> &'static str {
+    match rules.source {
+        snapshot::Source::Commit => "commit",
+        snapshot::Source::WorkingTree => "working_tree",
+        snapshot::Source::Shipped => "shipped",
+    }
+}
+
+/// What a new item would start from: the repository, its base commit, the
+/// rules taken there and the pipeline in them, checked (review finding 8).
+/// `item_create` and `item_preview` both resolve through this, so a preview
+/// can't say yes to what creating would refuse.
+pub(crate) struct NewRules {
+    pub ctx: crate::repos::RepoCtx,
+    pub base_commit: String,
+    pub rules: Rules,
+    pub name: String,
+    pub pipeline: Result<Pipeline>,
+    pub findings: Vec<validate::Finding>,
+    /// Whether every script the pipeline runs is there to run.
+    pub runnable: Result<()>,
+    pub notes: Vec<String>,
 }
 
 /// Refuses pipelines with steps this version can't run yet.

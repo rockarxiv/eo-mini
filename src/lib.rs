@@ -28,6 +28,7 @@ pub mod paths;
 pub mod pause;
 pub mod pipeline;
 pub mod poll;
+pub mod preview;
 pub mod proc;
 pub mod project;
 pub mod projects;

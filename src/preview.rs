@@ -1,0 +1,134 @@
+//! `item_preview`: what `item_create` would start from, without making
+//! anything (review finding 8). It resolves the repository, the base commit,
+//! the rules and the pipeline through the same code as `item_create`
+//! (`Engine::resolve_new`), so a preview that says `ok` is one `item_create`
+//! accepts, and a problem it lists is the one `item_create` would refuse with.
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::engine::{Engine, rules_from};
+use crate::project::EOM_DIR;
+use crate::validate::Severity;
+
+impl Engine {
+    pub fn item_preview(&self, repo: Option<&str>, pipeline: Option<&str>) -> Result<Value> {
+        let refused = |why: String, mut v: Value| {
+            v["ok"] = json!(false);
+            v["problems"] = json!([why]);
+            v["rule"] = json!(
+                "item_create would refuse this. Tell the person the problem in plain words; fix nothing on your own."
+            );
+            v
+        };
+        let ctx = match self.repo_for_new_item(repo) {
+            Ok(c) => c,
+            Err(e) => return Ok(refused(format!("{e:#}"), json!({}))),
+        };
+        let mut out = json!({
+            "repo": (!ctx.name.is_empty()).then(|| ctx.name.clone()),
+            "base_branch": ctx.config.base_branch,
+        });
+        let has_origin = ctx.repo.config("remote.origin.url").is_some();
+        let new = match self.resolve_new(ctx, pipeline) {
+            Ok(n) => n,
+            Err(e) => return Ok(refused(format!("{e:#}"), out)),
+        };
+        let file = format!("{EOM_DIR}/pipelines/{}.yaml", new.name);
+        out["base_commit"] = json!(new.base_commit);
+        out["rules_from"] = json!(rules_from(&new.rules));
+        out["pipeline"] = json!(new.name);
+
+        let mut problems: Vec<String> = Vec::new();
+        if let Err(e) = &new.runnable {
+            problems.push(format!("{e:#}"));
+        }
+        let warnings: Vec<String> = new
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .map(|f| f.to_string())
+            .collect();
+        problems.extend(
+            new.findings
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .map(|f| format!("{file} has problems, so no item would be made. {f}")),
+        );
+        match &new.pipeline {
+            Ok(p) => {
+                out["delivers"] = json!(crate::projects::delivery_line(&new.name, p));
+                out["steps"] = json!(
+                    p.steps
+                        .iter()
+                        .map(|s| json!({ "id": s.id, "kind": s.kind, "run": s.run }))
+                        .collect::<Vec<_>>()
+                );
+                let runs = |prefix: &str| {
+                    p.steps
+                        .iter()
+                        .any(|s| s.run.as_deref().is_some_and(|r| r.starts_with(prefix)))
+                };
+                let pushes = runs("eom:sync") || runs("eom:publish");
+                let config = new.rules.config()?;
+                let github_repo = config
+                    .github_repo
+                    .clone()
+                    .or_else(|| crate::github::origin_slug(&new.ctx.repo));
+                let (can_push, why) = if !pushes {
+                    (true, "This pipeline pushes nothing.".to_string())
+                } else if !has_origin {
+                    (
+                        false,
+                        "This pipeline pushes, but the repository has no `origin` remote.".into(),
+                    )
+                } else if github_repo.is_none() {
+                    (
+                        false,
+                        "This pipeline opens a pull request, but `origin` isn't on GitHub and github_repo isn't set.".into(),
+                    )
+                } else {
+                    (
+                        true,
+                        "Checked here: `origin` and the GitHub repository. Whether `gh` is signed in and may push is checked when the push runs.".into(),
+                    )
+                };
+                if !can_push {
+                    problems.push(format!(
+                        "{why} Items would make it as far as the first push, then stop."
+                    ));
+                }
+                out["push"] = json!({
+                    "pushes": pushes,
+                    "origin": has_origin,
+                    "github_repo": github_repo,
+                    "can_push": can_push,
+                    "why": why,
+                });
+            }
+            Err(e) => {
+                if problems.is_empty() {
+                    problems.push(format!("{file} doesn't read: {e:#}"));
+                }
+            }
+        }
+        // Only problems that would stop item_create make it refuse; a push
+        // that can't happen is reported but doesn't stop the item being made.
+        let refuses = new.runnable.is_err()
+            || new.pipeline.is_err()
+            || new.findings.iter().any(|f| f.severity == Severity::Error);
+        out["ok"] = json!(problems.is_empty());
+        out["item_create_accepts"] = json!(!refuses);
+        out["problems"] = json!(problems);
+        out["warnings"] = json!(warnings);
+        out["notes"] = json!(new.notes);
+        out["rule"] = json!(if problems.is_empty() {
+            "item_create would make this item from these rules."
+        } else if refuses {
+            "item_create would refuse this. Tell the person the problem in plain words; fix nothing on your own."
+        } else {
+            "item_create would make this item, but it would stop where the problem says. Tell the person before you create it."
+        });
+        Ok(out)
+    }
+}
