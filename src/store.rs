@@ -79,6 +79,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V12,
     },
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V13,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -277,6 +281,13 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// An item the person paused: nothing new starts for it until they resume it.
+const SCHEMA_V13: &str = r#"
+-- When the person paused the item, and their words. NULL while it isn't paused.
+ALTER TABLE items ADD COLUMN paused_at INTEGER;
+ALTER TABLE items ADD COLUMN paused_quote TEXT;
 "#;
 
 /// A decision a scheduled tick put in its reply is offered again while it's
@@ -744,7 +755,8 @@ impl Store {
                     (SELECT j.kind FROM jobs j WHERE j.item_id = i.id AND j.state IN ('queued', 'running') ORDER BY j.created_at LIMIT 1),
                     (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
                     (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done'),
-                    i.watcher_parked_at IS NOT NULL
+                    i.watcher_parked_at IS NOT NULL,
+                    i.paused_at IS NOT NULL
              FROM items i
              WHERE i.state IN ('open', 'blocked')
              ORDER BY i.id",
@@ -756,7 +768,10 @@ impl Store {
             let order: Option<String> = r.get(7)?;
             let blockers: i64 = r.get(8)?;
             let parked: bool = r.get(9)?;
-            let waiting_on = if state == "blocked" {
+            let paused: bool = r.get(10)?;
+            let waiting_on = if paused {
+                "you: it's paused; resume it to carry on".to_string()
+            } else if state == "blocked" {
                 format!("{blockers} other item(s) to finish")
             } else if let Some(d) = decision {
                 format!("you (decision {d})")

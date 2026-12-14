@@ -24,6 +24,7 @@ pub mod listen;
 pub mod mcp;
 pub mod orders;
 pub mod paths;
+pub mod pause;
 pub mod pipeline;
 pub mod poll;
 pub mod proc;

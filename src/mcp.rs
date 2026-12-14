@@ -43,6 +43,7 @@ Workers use brief, submit, ask and heartbeat with the order token in their promp
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
 Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote. \
+To stop an item for now without ending it, call item_pause with the person's words, and item_resume when they say to carry on. \
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
 Add or change projects and repositories only on the person's yes, with their words as quote. guide has the full guides.";
@@ -102,6 +103,14 @@ pub struct NextParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ParkParams {
     /// The item to park, like EOM-12.
+    pub item: String,
+    /// The person's own words asking for it, quoted.
+    pub quote: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PauseParams {
+    /// The item, like EOM-12.
     pub item: String,
     /// The person's own words asking for it, quoted.
     pub quote: String,
@@ -827,6 +836,46 @@ impl Server {
         self.with_engine("item_park", Some(meta), move |me, engine| {
             let driver = me.driver_id(engine).ok();
             engine.park_for_watcher(driver.as_deref(), &p.item, &p.quote)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_pause",
+        description = "Pause an item on the person's words (\"hold EOM-12 for now\"). Nothing new starts for it, from any chat or scheduled tick, until item_resume: no worker, no job, no push. What is already running finishes. It stays open; cancel it with item_cancel instead if it should end.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn item_pause(
+        &self,
+        Parameters(p): Parameters<PauseParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("item_pause", Some(meta), move |_, engine| {
+            engine.pause_item(&p.item, &p.quote, "mcp")
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_resume",
+        description = "Let a paused item go on, on the person's words (\"carry on with EOM-12\"). Then call next.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn item_resume(
+        &self,
+        Parameters(p): Parameters<PauseParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("item_resume", Some(meta), move |_, engine| {
+            engine.resume_item(&p.item, &p.quote, "mcp")
         })
         .await
     }

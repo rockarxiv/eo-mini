@@ -109,12 +109,16 @@ pub struct Item {
     /// first repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// When the person paused the item; nothing new starts for it until
+    /// they resume it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<String>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit";
+    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -148,6 +152,7 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         pr_branch: r.get(27)?,
         repo: r.get(28)?,
         approved_commit: r.get(29)?,
+        paused_at: r.get::<_, Option<i64>>(30)?.map(ids::format_ms),
     })
 }
 
@@ -2577,6 +2582,9 @@ impl Engine {
                 None => "nothing; it ended".to_string(),
             });
         }
+        if item.paused_at.is_some() {
+            return Ok("you: it's paused; resume it to carry on".to_string());
+        }
         if item.parked {
             return Ok("you: it has no route for its last result; see `eom log`".to_string());
         }
@@ -3602,9 +3610,13 @@ impl Engine {
             .into_iter()
             .filter_map(|j| j.item_id)
             .collect();
+        // A paused item's jobs wait for its resume; its cleanup doesn't, so
+        // a cancelled item still cleans up.
+        let paused = self.paused_items()?;
         let due: Vec<Job> = due
             .into_iter()
             .filter(|j| !(j.kind == "cleanup" && j.item_id.is_some_and(|i| busy.contains(&i))))
+            .filter(|j| j.kind == "cleanup" || j.item_id.is_none_or(|i| !paused.contains(&i)))
             .collect();
         if due.is_empty() {
             return Ok(Vec::new());

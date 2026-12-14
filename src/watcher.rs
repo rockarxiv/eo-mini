@@ -279,6 +279,7 @@ impl Engine {
             return Ok(out);
         }
         let mut items = Vec::new();
+        let paused = self.paused_items()?;
         for id in self.watcher_scope()? {
             let key: String =
                 self.conn()
@@ -292,7 +293,7 @@ impl Engine {
                 .open_decisions_of(id, now)?
                 .iter()
                 .any(|d| d["offer_now"] == true);
-            if open > 0 {
+            if open > 0 && !paused.contains(&id) {
                 items.push(json!({ "item": key, "why": "a worker to spawn" }));
             } else if due {
                 items.push(json!({ "item": key, "why": "a question for the person" }));

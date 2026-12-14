@@ -30,6 +30,8 @@ fn tools_and_their_annotations() {
             "item_create",
             "item_detail",
             "item_park",
+            "item_pause",
+            "item_resume",
             "next",
             "poll",
             "project_create",
@@ -76,6 +78,8 @@ fn tools_and_their_annotations() {
         "decide",
         "poll",
         "item_park",
+        "item_pause",
+        "item_resume",
         "agent_decide",
     ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
