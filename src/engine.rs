@@ -3445,10 +3445,15 @@ impl Engine {
                     params![n, entry["pr_url"].as_str(), now, item.id],
                 )?;
             }
-            if matches!(
-                result,
-                "opened" | "pushed" | "pushed_draft" | "unchanged" | "unchanged_draft"
-            ) {
+            // A regular PR opened where drafts aren't allowed is a successful
+            // open like `opened`; only its route differs.
+            let opened = matches!(result, "opened" | "opened_regular");
+            if opened
+                || matches!(
+                    result,
+                    "pushed" | "pushed_draft" | "unchanged" | "unchanged_draft"
+                )
+            {
                 self.conn().execute(
                     "UPDATE items SET pushed_commit = ?1, updated_at = ?2 WHERE id = ?3",
                     params![entry["commit"].as_str(), now, item.id],
@@ -3465,13 +3470,21 @@ impl Engine {
                         json!({ "commit": entry["commit"], "branch": entry["branch"], "pr": entry["pr_number"] }),
                     )?;
                 }
-                if result == "opened" {
+                if opened {
                     self.event(
                         Some(item.id),
                         "pr_opened",
                         json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] }),
                     )?;
                 }
+            } else if result == "drafts_unsupported" && entry["pushed"].as_bool() == Some(true) {
+                // The branch went out though no PR opened yet; the history
+                // says so. The publish stays pending until the person decides.
+                self.event(
+                    Some(item.id),
+                    "pushed",
+                    json!({ "commit": entry["commit"], "branch": entry["branch"], "pr": null }),
+                )?;
             }
         }
         if script == "reply-pr" {

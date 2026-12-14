@@ -867,6 +867,44 @@ fn create_item_on(engine: &Engine, driver: &Driver, pipeline: &str, title: &str)
         .key
 }
 
+/// A regular PR is recorded like any other open: the item holds the pushed
+/// commit and the PR, the publish outbox row is settled, and the history says
+/// a PR opened.
+fn assert_recorded_open(engine: &Engine, gh: &Github, key: &str) {
+    let item = engine.item(key).unwrap();
+    let branch = format!("eom/{key}");
+    assert_eq!(
+        item.pushed_commit.as_deref(),
+        gh.tip(&branch).as_deref(),
+        "the pushed commit is recorded"
+    );
+    assert_eq!(item.pushed_commit, item.last_verified_commit);
+    assert_eq!(item.pr_number, Some(1));
+    let pending: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM outbox WHERE kind = 'publish' AND state = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 0, "the publish is settled");
+    let sent: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM outbox WHERE kind = 'publish' AND state = 'sent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent, 1);
+    let ev = events(engine, key);
+    assert_eq!(ev.iter().filter(|k| *k == "pr_opened").count(), 1, "{ev:?}");
+    assert!(ev.contains(&"pushed".to_string()), "{ev:?}");
+}
+
 #[test]
 fn without_draft_support_publish2_asks_before_a_regular_pr() {
     let (repo, gh) = project();
@@ -901,6 +939,7 @@ fn without_draft_support_publish2_asks_before_a_regular_pr() {
         "{pr}"
     );
     assert_eq!(gh.prs().len(), 1);
+    assert_recorded_open(&engine, &gh, &key);
 }
 
 #[test]
@@ -932,4 +971,5 @@ fn a_project_that_opted_in_gets_a_regular_pr_without_asking() {
     let (_, result, payload) = latest(&engine, &key);
     assert_eq!(result, "opened_regular", "{payload}");
     assert_eq!(gh.pr(1)["draft"], false);
+    assert_recorded_open(&engine, &gh, &key);
 }
