@@ -821,6 +821,39 @@ fn an_unrelated_base_change_after_approval_needs_no_second_review() {
     assert_eq!(gh.tip(&branch).as_deref(), Some(verified.as_str()));
 }
 
+#[test]
+fn a_whitespace_only_change_after_approval_goes_back_to_review() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr2_item(&engine, &driver, "Add a greeting");
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("greet.py", "def greet():\n    return \"hello there\"\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    let approved = approved_commit(&engine, &key).unwrap();
+
+    // A colleague's push changes only whitespace inside the string. That is
+    // a real change to what goes out, so the reviewer sees it again.
+    gh.push_commit(
+        &branch,
+        &[("greet.py", "def greet():\n    return \"hello  there\"\n")],
+        "Space it out",
+    );
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "review");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "review_changed", "{payload}");
+    assert_eq!(payload["entry"]["approved"], json!(approved), "{payload}");
+}
+
 fn create_item_on(engine: &Engine, driver: &Driver, pipeline: &str, title: &str) -> String {
     engine
         .create_item(&NewItem {
