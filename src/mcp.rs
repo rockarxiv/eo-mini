@@ -1026,8 +1026,12 @@ impl Server {
         Parameters(p): Parameters<PauseParams>,
         meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine("item_pause", Some(meta), move |_, engine| {
-            engine.pause_item(&p.item, &p.quote, "mcp")
+        // The pause is recorded before this call ticks, so the tick can't
+        // start a job the person is trying to stop.
+        self.run_engine("item_pause", Some(meta), false, move |_, engine| {
+            let out = engine.pause_item(&p.item, &p.quote, "mcp")?;
+            let _ = engine.tick();
+            Ok(out)
         })
         .await
     }

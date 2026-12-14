@@ -167,3 +167,84 @@ fn a_paused_items_jobs_wait_and_its_cancel_still_cleans_up() {
     assert_eq!(engine.item(&second).unwrap().state, "done");
     assert!(!repo.worktree(&second).exists());
 }
+
+/// An item blocked on another that ended just now: the next tick unblocks
+/// it and queues its first job.
+fn about_to_queue(engine: &eom::engine::Engine) -> String {
+    let new = |title: &str, blocked_by: Vec<String>| {
+        engine
+            .create_item(&eom::engine::NewItem {
+                title: title.into(),
+                blocked_by,
+                ..eom::engine::NewItem::default()
+            })
+            .unwrap()
+            .key
+    };
+    let first = new("Add a greeting", vec![]);
+    let second = new("Add a farewell", vec![first.clone()]);
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET state = 'done', outcome = 'success', step = NULL WHERE key = ?1",
+            [&first],
+        )
+        .unwrap();
+    assert!(job_states(engine, &second).is_empty());
+    second
+}
+
+#[test]
+fn item_pause_over_mcp_lands_before_its_tick_starts_a_job() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    // The chat's server is up (and has done any tick of its own) before the
+    // item's blocker ends.
+    let mut chat = Chat::open(&repo.dir);
+    chat.call("project_status", json!({}));
+    let key = about_to_queue(&engine);
+
+    // The call's own tick unblocks the item and queues its job, but the
+    // pause is already recorded, so the job doesn't start.
+    let v = chat.call(
+        "item_pause",
+        json!({ "item": key, "quote": "hold the farewell for now" }),
+    );
+    assert_eq!(v["status"], "paused", "{v}");
+    assert_eq!(engine.item(&key).unwrap().state, "open");
+    assert_eq!(
+        job_states(&engine, &key),
+        vec![("script".to_string(), "queued".to_string())],
+        "nothing started for the paused item"
+    );
+}
+
+#[test]
+fn a_tick_that_read_the_paused_list_before_the_pause_still_cannot_claim_the_job() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let key = about_to_queue(&engine);
+    engine
+        .pause_item(&key, "hold the farewell for now", "terminal")
+        .unwrap();
+    engine.tick().unwrap();
+    let job: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT j.id FROM jobs j JOIN items i ON i.id = j.item_id
+             WHERE i.key = ?1 AND j.state = 'queued'",
+            [&key],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Another process's tick chose this job before the pause landed; its
+    // claim checks the pause itself, so the job stays queued.
+    assert!(!engine.claim_job(&job, engine.now()).unwrap());
+    assert_eq!(
+        job_states(&engine, &key),
+        vec![("script".to_string(), "queued".to_string())]
+    );
+}
