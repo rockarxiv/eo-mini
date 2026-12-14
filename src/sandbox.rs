@@ -471,7 +471,7 @@ pub fn blocked_by(output: &str, network: bool) -> Option<&'static str> {
         "module lookup disabled by GOPROXY=off",
         "ENOTCACHED",
     ];
-    if !network && NETWORK.iter().any(|m| output.contains(m)) {
+    if !network && (NETWORK.iter().any(|m| output.contains(m)) || curl_unreachable(output)) {
         return Some(
             "the command seems to need the network, which the verify sandbox turns off for tests. If the tests need it, set `verify.network: true` in eom/project.yaml",
         );
@@ -482,6 +482,32 @@ pub fn blocked_by(output: &str, network: bool) -> Option<&'static str> {
         );
     }
     None
+}
+
+/// Whether curl couldn't reach a host off this machine. Where the host's
+/// name still resolves inside the sandbox (through a resolver reached over
+/// a local socket), newer curl reports only "Could not connect to server",
+/// without the system's reason. A loopback host is left out: the network
+/// being off doesn't stop that, so its refusal is the test's own failure.
+fn curl_unreachable(output: &str) -> bool {
+    output.lines().any(|line| {
+        let Some((_, rest)) = line.split_once("Failed to connect to ") else {
+            return false;
+        };
+        if !(rest.contains("Could not connect to server")
+            || rest.contains("Couldn't connect to server"))
+        {
+            return false;
+        }
+        // "Failed to connect to github.com port 443 after 5 ms: …"
+        let host = rest.split(' ').next().unwrap_or("");
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        !(host == "localhost"
+            || host.ends_with(".localhost")
+            || host.starts_with("127.")
+            || host == "::1"
+            || host == "0.0.0.0")
+    })
 }
 
 #[cfg(test)]
@@ -559,6 +585,15 @@ mod tests {
     fn sandbox_blocks_are_recognised() {
         assert!(blocked_by("curl: (6) Could not resolve host: example.com", false).is_some());
         assert!(blocked_by("curl: (6) Could not resolve host: example.com", true).is_none());
+        let unreachable = "curl: (7) Failed to connect to github.com port 443 after 5 ms: Could not connect to server";
+        assert!(blocked_by(unreachable, false).is_some());
+        assert!(blocked_by(unreachable, true).is_none());
+        for local in ["localhost", "127.0.0.1", "::1", "[::1]", "api.localhost"] {
+            let refused = format!(
+                "curl: (7) Failed to connect to {local} port 8080 after 0 ms: Could not connect to server"
+            );
+            assert!(blocked_by(&refused, false).is_none(), "{refused}");
+        }
         assert!(blocked_by("cannot touch '/etc/x': Read-only file system", true).is_some());
         assert!(blocked_by("assertion failed: 1 == 2", false).is_none());
     }
