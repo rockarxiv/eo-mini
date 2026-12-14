@@ -21,7 +21,15 @@ If `gh` is missing, or not logged in, stop and ask the person to install it or r
 
 ## 2. Install `eom`
 
-### 2a. From a release (the usual way)
+First see whether there is a release to download:
+
+```sh
+gh release list --repo rockarxiv/eo-mini --limit 1
+```
+
+If it prints a release, use 2a. If it prints nothing, no release has been published yet: build from source with 2b, and tell the person that's why. Don't try 2a first, because `gh release download` fails without a release.
+
+### 2a. From a release
 
 Pick the target for this machine from `uname -sm`:
 
@@ -62,7 +70,7 @@ cp "eom-$T/eom.exe" ~/.local/bin/eom.exe
 
 The builds aren't signed. If macOS refuses to run `eom` because it can't check the developer, run `xattr -d com.apple.quarantine ~/.local/bin/eom` and try again.
 
-### 2b. From source (any other machine, or if the person prefers)
+### 2b. From source (no release yet, any other machine, or if the person prefers)
 
 With Rust installed (`cargo --version`):
 
@@ -163,7 +171,7 @@ claude plugin marketplace update eo-mini
 claude plugin update eom@eo-mini
 ```
 
-`eom self-update` downloads the newest release with `gh`, checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. In each repository driven from Codex, run `eom install --agent codex` again, which updates the agents and skills, and start a new chat.
+`eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing; a source build updates with `git pull` and the build steps of 2b), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. In each repository driven from Codex, run `eom install --agent codex` again, which updates the agents and skills, and start a new chat.
 
 ## Uninstalling
 

@@ -31,9 +31,11 @@ Any step that can move back may also route `cycles_exhausted`. A route's target 
 
 `verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
 
-Shipped scripts: `worktree@1`, `sync@1`, `sync@2`, `publish@1`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
+Shipped scripts: `worktree@1`, `sync@1`, `sync@2`, `publish@1`, `publish@2`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
 
 `sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only unrelated base branch changes keeps the same diff (compared with `git patch-id`), so it answers `synced`. Items started on `sync@1` keep it and its two results.
+
+`publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and `delivery.yaml` routes that to the `no-drafts` person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`; `rework` and `abandon` work as elsewhere. A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
 
 ## Failed jobs the driver judges
 

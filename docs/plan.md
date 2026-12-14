@@ -149,7 +149,7 @@ EO Mini is an **instructor, not an enforcer**. It can't control which tools an a
 - **EO Mini's own git commands** name the repository explicitly (`--git-dir` and `--work-tree`), not through the worktree's `.git` pointer file, which a worker could rewrite to point git at a config it controls. Before each job, EO Mini checks that the pointer file still says what it wrote. Git runs with `core.hooksPath=/dev/null`, `core.fsmonitor=false` and no filter drivers or custom transports, unless `project.yaml` opts in. In the verify sandbox, the repository's `.git` folder is read-only. Turning hooks off would silently skip the project's own checks (a `gitleaks` or lint pre-commit hook, say), so `eom init` lists the hooks it finds and asks whether to run them as a verify check inside the sandbox. It also detects commit signing (`commit.gpgsign`): if a signed commit can't be made from a detached process without a prompt, it says so and, on the person's yes, turns signing off for EO Mini's commits only, and it warns when the base branch requires signed commits.
 - **Agent-written host settings.** A worker can write `.claude/`, `.mcp.json`, `CLAUDE.md`, `.codex/`, `.agents/` or `AGENTS.md` in its worktree. The `agent-config-edits` verify check doesn't fail the commit, but puts those changes in the entry and in the PR's description for the person to see. EO Mini never starts a run (a sealed review, §9) with project settings loaded from agent-written content.
 
-**Publishing is careful by default.** Pull requests open as drafts, and the person marks them ready (§5). The commit job scans for secrets and unusually large files (the `secret-scan` and `staged-files` verify checks, §7), so a worker gets `verify_failed` before a secret reaches history. A secret finding has its own entry kind, and the implementer's brief for it says: remove it if it's a real secret; if you think it isn't (a fixture, a documented example), don't change it, call `ask` and say why, so the person can choose `allow_finding`. `publish` scans again before any push, and `reply-pr` scans its reply text. Every scan covers **only what the item introduces**: its own commits and its conflict resolutions, never content that came from the base branch, which other people wrote and the item can't change. The size limit (configurable, 5 MB by default) applies to new and binary files; lockfiles are exempt by default.
+**Publishing is careful by default.** Pull requests open as drafts, and the person marks them ready (§5). Where the repository doesn't allow drafts, the person decides before a regular PR opens, unless the project set `regular_pr_without_drafts: true`. The commit job scans for secrets and unusually large files (the `secret-scan` and `staged-files` verify checks, §7), so a worker gets `verify_failed` before a secret reaches history. A secret finding has its own entry kind, and the implementer's brief for it says: remove it if it's a real secret; if you think it isn't (a fixture, a documented example), don't change it, call `ask` and say why, so the person can choose `allow_finding`. `publish` scans again before any push, and `reply-pr` scans its reply text. Every scan covers **only what the item introduces**: its own commits and its conflict resolutions, never content that came from the base branch, which other people wrote and the item can't change. The size limit (configurable, 5 MB by default) applies to new and binary files; lockfiles are exempt by default.
 
 **False positives.** A finding that isn't a real secret (a test fixture, an example key in the docs) can be allowed by the person with the `allow_finding` result (at commit time, EO Mini then re-verifies the leftover commit itself, with no new worker), at `needs-attention` or `approve-reply`, with their words quoted. EO Mini records its fingerprint against the item in its own database, and every later scan of that item (at commit, in `publish` and in `reply-pr`) consults it. Because `eom/` is snapshotted per item, a file change wouldn't reach the item's own scans; instead the decision offers, as a separate yes, to add the fingerprint to `eom/allowed-findings.yaml` in the main checkout for future items, which `no-rule-edits` then protects. If `publish` finds a real secret, the person can choose `rework`, and because nothing has been pushed, the commit job may rebuild the item's unpushed commits on the last pushed commit (or the base branch) as one commit from the fixed tree, then `sync` runs again, so a merge isn't flattened. A blocked reply goes back to the person to edit, drop or allow. An optional `approve-push` person step can sit in front of `publish`; `eom init` adds it when the remote repository is public.
 
@@ -245,9 +245,11 @@ steps:
 
   - id: publish
     kind: script
-    run: eom:publish@1                   # scan; push the verified commit; open a draft PR if the branch never had one
+    run: eom:publish@2                   # scan; push the verified commit; open a draft PR if the branch never had one
     routes:
       opened: mark-ready
+      opened_regular: reply-pr           # no drafts here, and you said a regular PR is fine; it's open for review
+      drafts_unsupported: no-drafts      # no drafts here: you decide before a regular PR opens
       pushed_draft: mark-ready           # the PR is still a draft
       unchanged_draft: mark-ready        # nothing new, and the PR is still a draft
       pushed: reply-pr
@@ -259,6 +261,12 @@ steps:
       blocked: needs-attention           # secret or large file found
       failed: needs-attention
       cycles_exhausted: needs-attention
+
+  - id: no-drafts
+    kind: person
+    question: "This repository doesn't allow draft pull requests, and the branch is pushed. Open a regular PR, which asks for review straight away?"
+    results: [regular_pr, rework, abandon]
+    routes: { regular_pr: publish, rework: implement, abandon: abandoned }
 
   - id: mark-ready
     kind: person

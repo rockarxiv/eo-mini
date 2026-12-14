@@ -80,6 +80,28 @@ fn pr2() -> String {
         )
 }
 
+/// The PR pipeline on `publish@2`, which asks before a regular PR when the
+/// repository doesn't allow drafts.
+fn pr3() -> String {
+    pr2()
+        .replacen("name: PR2", "name: PR3", 1)
+        .replacen("run: eom:publish@1", "run: eom:publish@2", 1)
+        .replacen(
+            "routes: { opened: look,",
+            "routes: { opened: look, opened_regular: look, drafts_unsupported: no-drafts,",
+            1,
+        )
+        .replacen(
+            "  - id: look\n",
+            "  - id: no-drafts
+    kind: person
+    results: [regular_pr, abandon]
+    routes: { regular_pr: publish, abandon: abandoned }
+  - id: look\n",
+            1,
+        )
+}
+
 fn token() -> String {
     format!("ghp_{}{}", "Zx81QmTr5Lk2Wv9Pn4Hs7", "Gd3Jb6Yc0Fa1Ue8Ri2Ko")
 }
@@ -92,6 +114,7 @@ fn project() -> (Repo, Github) {
     std::fs::write(repo.dir.join("eom/pipelines/pr.yaml"), PR).unwrap();
     std::fs::write(repo.dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
     std::fs::write(repo.dir.join("eom/pipelines/pr2.yaml"), pr2()).unwrap();
+    std::fs::write(repo.dir.join("eom/pipelines/pr3.yaml"), pr3()).unwrap();
     git(&repo.dir, &["add", "eom"]);
     git(&repo.dir, &["commit", "-q", "-m", "PR pipeline"]);
     let gh = Github::attach(&repo);
@@ -796,4 +819,84 @@ fn an_unrelated_base_change_after_approval_needs_no_second_review() {
         &["merge-base", "--is-ancestor", &base, &verified],
     );
     assert_eq!(gh.tip(&branch).as_deref(), Some(verified.as_str()));
+}
+
+fn create_item_on(engine: &Engine, driver: &Driver, pipeline: &str, title: &str) -> String {
+    engine
+        .create_item(&NewItem {
+            title: title.into(),
+            body: format!("{title}, please."),
+            pipeline: Some(pipeline.into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key
+}
+
+#[test]
+fn without_draft_support_publish2_asks_before_a_regular_pr() {
+    let (repo, gh) = project();
+    gh.set("drafts", json!(false));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_item_on(&engine, &driver, "pr3", "Add a greeting");
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "no-drafts");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "drafts_unsupported", "{payload}");
+    assert!(gh.prs().is_empty(), "no PR opens without the person");
+    assert!(engine.item(&key).unwrap().pr_number.is_none());
+
+    // The person's regular_pr opens one, regular, without the draft line.
+    decide(&engine, &key, "regular_pr");
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "opened_regular", "{payload}");
+    let pr = gh.pr(1);
+    assert_eq!(pr["draft"], false);
+    assert!(
+        !pr["body"].as_str().unwrap().contains("stays a draft"),
+        "{pr}"
+    );
+    assert_eq!(gh.prs().len(), 1);
+}
+
+#[test]
+fn a_project_that_opted_in_gets_a_regular_pr_without_asking() {
+    let (repo, gh) = project();
+    gh.set("drafts", json!(false));
+    let yaml = repo.dir.join("eom/project.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap().replace(
+        "regular_pr_without_drafts: false",
+        "regular_pr_without_drafts: true",
+    );
+    assert!(text.contains("regular_pr_without_drafts: true"));
+    std::fs::write(&yaml, text).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "opt in"]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_item_on(&engine, &driver, "pr3", "Add a greeting");
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "opened_regular", "{payload}");
+    assert_eq!(gh.pr(1)["draft"], false);
 }

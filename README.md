@@ -23,7 +23,7 @@ Phase 4, sealed reviewer runs, is now an optional backlog item. Phase 6, project
 
 ### Try it
 
-[`INSTALL.md`](INSTALL.md) walks an agent (or you) through installing a release build with its checksum, connecting Claude Code and setting up a project, with a check after each step. In short: `gh release download --repo rockarxiv/eo-mini --pattern "eom-<target>.tar.gz*"`, check it with `shasum -a 256 -c` (on Windows the file is a `.zip`), put `eom` in `~/.local/bin`, then:
+[`INSTALL.md`](INSTALL.md) walks an agent (or you) through installing EO Mini, connecting Claude Code and setting up a project, with a check after each step. No release has been published yet, so for now build it from source: `gh repo clone rockarxiv/eo-mini`, then `cargo build --release --locked`, and put `target/release/eom` in `~/.local/bin`. Once releases exist: `gh release download --repo rockarxiv/eo-mini --pattern "eom-<target>.tar.gz*"`, check it with `shasum -a 256 -c` (on Windows the file is a `.zip`), put `eom` in `~/.local/bin`, then:
 
 ```sh
 eom install                 # records where eom lives and brings every store up to date

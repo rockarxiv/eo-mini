@@ -48,9 +48,11 @@ steps:
 
   - id: publish
     kind: script
-    run: eom:publish@1                   # scan; push the verified commit; open a draft PR if the branch never had one
+    run: eom:publish@2                   # scan; push the verified commit; open a draft PR if the branch never had one
     routes:
       opened: mark-ready
+      opened_regular: reply-pr           # no drafts here, and you said a regular PR is fine; it's open for review
+      drafts_unsupported: no-drafts      # no drafts here: you decide before a regular PR opens
       pushed_draft: mark-ready           # the PR is still a draft
       unchanged_draft: mark-ready        # nothing new, and the PR is still a draft
       pushed: reply-pr
@@ -62,6 +64,12 @@ steps:
       blocked: needs-attention           # secret or large file found
       failed: needs-attention
       cycles_exhausted: needs-attention
+
+  - id: no-drafts
+    kind: person
+    question: "This repository doesn't allow draft pull requests, and the branch is pushed. Open a regular PR, which asks for review straight away?"
+    results: [regular_pr, rework, abandon]
+    routes: { regular_pr: publish, rework: implement, abandon: abandoned }
 
   - id: mark-ready
     kind: person

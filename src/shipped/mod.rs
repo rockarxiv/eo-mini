@@ -101,6 +101,11 @@ pub struct RemoteInput {
     /// The last verified commit EO Mini pushed.
     #[serde(default)]
     pub pushed: Option<String>,
+    /// For `publish@2`: open a regular PR when the repository doesn't allow
+    /// drafts. Set by `regular_pr_without_drafts` in the project's settings,
+    /// or by the person's `regular_pr` decision that led to this step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regular_pr: bool,
     /// The item's pull request, once there is one.
     #[serde(default)]
     pub pr_number: Option<i64>,
@@ -268,6 +273,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("verify", 1) => verify::run(input),
         ("sync", 1) => sync::run(input),
         ("sync", 2) => sync::run_v2(input),
+        ("publish", 2) => publish::run_v2(input),
         ("ready-pr", 1) => pr::ready(input),
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
@@ -291,6 +297,7 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("sync", 1),
     ("sync", 2),
     ("publish", 1),
+    ("publish", 2),
     ("ready-pr", 1),
     ("reopen-pr", 1),
     ("pr-state", 1),

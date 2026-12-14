@@ -1510,6 +1510,7 @@ impl Engine {
             last_verified: item.last_verified_commit.clone(),
             approved: item.approved_commit.clone(),
             pushed: item.pushed_commit.clone(),
+            regular_pr: config.regular_pr_without_drafts || self.entered_by(item, "regular_pr")?,
             pr_number: item.pr_number,
             body: item.body.clone(),
             // The project's id, which the registry keeps, whatever a
@@ -1525,6 +1526,22 @@ impl Engine {
             last_decision_at: self.last_decision_at(item.id)?,
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// Whether the entry that brought the item to its current step came
+    /// from `result`, such as the person's `regular_pr`.
+    fn entered_by(&self, item: &Item, result: &str) -> Result<bool> {
+        let last: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT step, result FROM entries WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                [item.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        // The newest entry is the one whose result routed the item into its
+        // current step, so it belongs to the step before this one.
+        Ok(last.is_some_and(|(step, r)| Some(step) != item.step && r == result))
     }
 
     /// Runs the watch step's check script at `at`.
