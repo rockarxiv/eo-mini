@@ -2,7 +2,13 @@
 //! calls `poll` every 10 minutes and, when there's work, `next` with
 //! `driver: "watcher"`. It carries on items whose owner's chat is gone, and
 //! items a chat parked for it, without taking them over; it never asks the
-//! person, but puts a pending decision at the end of its reply, once.
+//! person, but puts a pending decision at the end of its reply.
+//!
+//! EO Mini can't see whether a tick's reply reached the person: the tick may
+//! stop before it writes it. So a decision a tick took is only *offered*,
+//! never counted as delivered, and while it's unanswered a later tick offers
+//! it again: an hour after the first offer, then after twice as long each
+//! time, at most a day apart. The person's answer is what settles it.
 
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
@@ -21,6 +27,27 @@ pub const BUSY_RULE: &str = "Another scheduled tick is working on this project. 
 pub const NO_WORK_RULE: &str = "No work for the scheduled tick. Stop here.";
 pub const WAITING_RULE: &str = "Nothing for the scheduled tick on this item now. Stop here.";
 pub const IDLE_RULE: &str = "Nothing for the scheduled tick. Stop here.";
+
+/// How long after a tick offered a decision a later tick offers it again,
+/// when it's still unanswered; doubled after each offer, up to `REOFFER_MAX_MS`.
+pub const REOFFER_FIRST_MS: i64 = 60 * 60 * 1000;
+pub const REOFFER_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// When a decision offered `offers` times, last at `last`, is due again.
+/// Never offered: now.
+pub fn next_offer_at(last: Option<i64>, offers: i64) -> Option<i64> {
+    let last = last?;
+    let doublings = (offers.max(1) - 1).min(16) as u32;
+    let wait = REOFFER_FIRST_MS
+        .saturating_mul(1_i64 << doublings)
+        .min(REOFFER_MAX_MS);
+    Some(last + wait)
+}
+
+/// Whether a decision is due to be put in a tick's reply now.
+pub fn offer_due(last: Option<i64>, offers: i64, now: i64) -> bool {
+    next_offer_at(last, offers).is_none_or(|at| at <= now)
+}
 
 impl Engine {
     /// The watcher driver of this `eom mcp` process: one per process, ending
@@ -231,21 +258,20 @@ impl Engine {
                 [id],
                 |r| r.get(0),
             )?;
-            let unreported: i64 = self.conn().query_row(
-                "SELECT count(*) FROM decisions WHERE item_id = ?1
-                    AND state IN ('pending', 'relayed') AND watcher_reported_at IS NULL",
-                [id],
-                |r| r.get(0),
-            )?;
+            let due = self
+                .open_decisions_of(id, now)?
+                .iter()
+                .any(|d| d["offer_now"] == true);
             if open > 0 {
                 items.push(json!({ "item": key, "why": "a worker to spawn" }));
-            } else if unreported > 0 {
+            } else if due {
                 items.push(json!({ "item": key, "why": "a question for the person" }));
             }
         }
         let work = !items.is_empty();
         out["work"] = json!(work);
         out["items"] = Value::Array(items);
+        out["open_decisions"] = json!(self.watcher_open_decisions(now)?);
         out["rule"] = json!(if work {
             "Call next with driver watcher and follow its answer."
         } else {
@@ -264,12 +290,95 @@ impl Engine {
             .is_ok_and(|pid| pid == proc::me() as i64)
     }
 
-    /// Marks a decision as put in a tick's reply. True the first time.
-    pub(crate) fn report_to_watcher(&self, decision: &str, now: i64) -> Result<bool> {
-        Ok(self.conn().execute(
-            "UPDATE decisions SET watcher_reported_at = ?1 WHERE id = ?2 AND watcher_reported_at IS NULL",
-            params![now, decision],
-        )? > 0)
+    /// Offers a decision to a tick for its reply, when it's due: never
+    /// offered, or last offered long enough ago (`next_offer_at`). True when
+    /// the tick should put it in its reply now. This records the offer, not
+    /// a delivery: the decision stays open, and is offered again later,
+    /// until the person answers it.
+    pub(crate) fn offer_to_watcher(&self, decision: &str, now: i64) -> Result<bool> {
+        let (last, offers): (Option<i64>, i64) = self.conn().query_row(
+            "SELECT watcher_reported_at, watcher_offers FROM decisions WHERE id = ?1",
+            [decision],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !offer_due(last, offers, now) {
+            return Ok(false);
+        }
+        let changed = self.conn().execute(
+            "UPDATE decisions SET watcher_reported_at = ?1, watcher_offers = watcher_offers + 1
+             WHERE id = ?2 AND watcher_reported_at IS ?3 AND state IN ('pending', 'relayed')",
+            params![now, decision, last],
+        )?;
+        if changed > 0 {
+            let item: Option<i64> = self
+                .conn()
+                .query_row(
+                    "SELECT item_id FROM decisions WHERE id = ?1",
+                    [decision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            self.event(
+                item,
+                "decision_offered_to_watcher",
+                json!({ "decision": decision, "offer": offers + 1, "next_offer_at": next_offer_at(Some(now), offers + 1).map(ids::format_ms) }),
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    /// Every unanswered decision on one item, as the scheduled tick sees it.
+    pub(crate) fn open_decisions_of(&self, item_id: i64, now: i64) -> Result<Vec<Value>> {
+        self.open_decisions_where("d.item_id = ?1", item_id, now)
+    }
+
+    /// Every unanswered decision on the items the scheduled tick may work
+    /// on: the authoritative list, whether or not a tick offered it yet.
+    pub fn watcher_open_decisions(&self, now: i64) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for id in self.watcher_scope()? {
+            out.extend(self.open_decisions_of(id, now)?);
+        }
+        Ok(out)
+    }
+
+    fn open_decisions_where(&self, cond: &str, arg: i64, now: i64) -> Result<Vec<Value>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT d.id, i.key, d.question, d.results, d.worker_question,
+                    d.watcher_reported_at, d.watcher_offers
+             FROM decisions d JOIN items i ON i.id = d.item_id
+             WHERE d.state IN ('pending', 'relayed') AND {cond}
+             ORDER BY d.created_at"
+        ))?;
+        let rows = stmt.query_map([arg], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, key, question, results, worker_question, last, offers) = row?;
+            let results = serde_json::from_str::<Value>(&results).unwrap_or(Value::Null);
+            let command = decide_command(&id, &results, worker_question.is_some());
+            out.push(json!({
+                "decision_id": id,
+                "item": key,
+                "question": question,
+                "results": results,
+                "command": command,
+                "offers": offers,
+                "last_offered_at": last.map(ids::format_ms),
+                "next_offer_at": next_offer_at(last, offers).map(ids::format_ms),
+                "offer_now": offer_due(last, offers, now),
+            }));
+        }
+        Ok(out)
     }
 }
 

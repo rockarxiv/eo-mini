@@ -75,6 +75,10 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V11,
     },
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V12,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -273,6 +277,14 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// A decision a scheduled tick put in its reply is offered again while it's
+/// unanswered: EO Mini can't see whether the reply reached the person.
+const SCHEMA_V12: &str = r#"
+-- How many times scheduled ticks have offered this decision in their reply.
+-- `watcher_reported_at` is when the last of them did.
+ALTER TABLE decisions ADD COLUMN watcher_offers INTEGER NOT NULL DEFAULT 0;
 "#;
 
 /// The commit a reviewer approved, kept apart from the last one reviewed,
