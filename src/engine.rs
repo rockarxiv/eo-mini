@@ -20,7 +20,7 @@ use crate::ids;
 use crate::jobs::{self, JobResult};
 use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
-use crate::project::{EOM_DIR, Project, WORKTREES_DIR};
+use crate::project::{EOM_DIR, Project, ProjectConfig, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
 use crate::shipped::{self, Input, ItemRef, RemoteInput, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
@@ -609,20 +609,7 @@ impl Engine {
                     .join(", ")
             );
         };
-        let actions = rules.actions();
-        let custom = rules.custom_manifests();
-        let vctx = validate::Context {
-            actions: &actions,
-            project: Some(&config),
-            scripts: &custom,
-        };
-        let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
-        let findings = validate::validate_pipeline(&file, &src, &vctx);
-        let pipeline = Pipeline::parse(&src).map_err(anyhow::Error::from);
-        let runnable = match &pipeline {
-            Ok(p) => check_runnable(&name, p, &rules, &ctx.eom_dir),
-            Err(_) => Ok(()),
-        };
+        let (pipeline, findings, runnable) = check_pipeline(&rules, &config, &name, &src, &ctx)?;
         let mut notes = Vec::new();
         if rules.source == snapshot::Source::WorkingTree {
             notes.push(format!(
@@ -638,6 +625,37 @@ impl Engine {
             findings,
             runnable,
             notes,
+        })
+    }
+
+    /// The item an earlier call made with `request_id`, if any.
+    fn by_request_id(&self, request_id: Option<&str>) -> Result<Option<String>> {
+        let Some(rid) = request_id.filter(|r| !r.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn()
+            .query_row("SELECT key FROM items WHERE request_id = ?1", [rid], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// `item_create`'s answer when its request_id made an item already.
+    fn already_created(&self, key: &str) -> Result<Created> {
+        let item = self.item(key)?;
+        Ok(Created {
+            waiting_on: self.waiting_on(&item)?,
+            repo: item.repo.clone(),
+            key: key.to_string(),
+            created: false,
+            pipeline: item.pipeline,
+            step: item.step,
+            base_commit: item.base_commit,
+            rules_from: "commit".into(),
+            notes: vec![
+                "An item with this request_id exists already; nothing new was made.".into(),
+            ],
         })
     }
 
@@ -663,29 +681,8 @@ impl Engine {
                 blockers.push(b);
             }
         }
-        if let Some(rid) = new.request_id.as_deref().filter(|r| !r.is_empty()) {
-            let found: Option<String> = self
-                .conn()
-                .query_row("SELECT key FROM items WHERE request_id = ?1", [rid], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(key) = found {
-                let item = self.item(&key)?;
-                return Ok(Created {
-                    waiting_on: self.waiting_on(&item)?,
-                    repo: item.repo.clone(),
-                    key,
-                    created: false,
-                    pipeline: item.pipeline,
-                    step: item.step,
-                    base_commit: item.base_commit,
-                    rules_from: "commit".into(),
-                    notes: vec![
-                        "An item with this request_id exists already; nothing new was made.".into(),
-                    ],
-                });
-            }
+        if let Some(found) = self.by_request_id(new.request_id.as_deref())? {
+            return self.already_created(&found);
         }
 
         let ctx = self.repo_for_new_item(new.repo.as_deref())?;
@@ -727,7 +724,12 @@ impl Engine {
         let rules_from = rules_from(&rules);
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
-        let key = self.tx(|| {
+        let made = self.tx(|| {
+            // Checked again under the write lock, so two calls racing with
+            // one request_id both get the one item (review finding 9).
+            if let Some(found) = self.by_request_id(new.request_id.as_deref())? {
+                return Ok(Err(found));
+            }
             let snapshot_id = snapshot::save(self.conn(), &rules)?;
             let prefix = &self.project.config.key_prefix;
             let mut n: i64 = self
@@ -800,8 +802,12 @@ impl Engine {
                     json!({ "blocked_by": waiting.iter().map(|b| b.key.clone()).collect::<Vec<_>>() }),
                 )?;
             }
-            Ok(key)
+            Ok(Ok(key))
         })?;
+        let key = match made {
+            Ok(key) => key,
+            Err(found) => return self.already_created(&found),
+        };
 
         if let Err(e) = self.tick() {
             notes.push(format!("The item's first job didn't start: {e:#}"));
@@ -2882,74 +2888,107 @@ impl Engine {
                     let rows = stmt.query_map([id], |r| r.get(0))?;
                     rows.collect::<rusqlite::Result<_>>()?
                 };
-                // The rules come from the base branch as it is now.
-                let note = match self.item_repo(&item) {
-                    Err(e) => Some(format!("{e:#}")),
-                    Ok(ctx) => {
-                        let base = ctx.config.base_branch.clone();
-                        match git::try_run(
-                            &ctx.top(),
-                            &[
-                                "rev-parse",
-                                "--verify",
-                                "--quiet",
-                                &format!("refs/heads/{base}^{{commit}}"),
-                            ],
-                        ) {
-                            Some(commit) => match self.retake_rules(&item, &ctx, &commit) {
-                                Ok(()) => None,
-                                Err(e) => Some(format!("{e:#}")),
-                            },
-                            None => Some(format!("the base branch {base} is gone")),
+                // A blocker that ended without success needs the person's
+                // word to go on: the pipeline's person step asks them, and a
+                // pipeline without one holds the item until item_unblock
+                // (review finding 9).
+                if !abandoned.is_empty() {
+                    let ir = self.item_rules(&item)?;
+                    if person_step(&ir.pipeline).is_none() {
+                        let held: bool = self.conn().query_row(
+                            "SELECT EXISTS (SELECT 1 FROM events WHERE item_id = ?1 AND kind = 'blocker_failed')",
+                            [id],
+                            |r| r.get(0),
+                        )?;
+                        if !held {
+                            self.event(
+                                Some(id),
+                                "blocker_failed",
+                                json!({ "abandoned_blockers": abandoned }),
+                            )?;
                         }
-                    }
-                };
-                self.conn().execute(
-                    "UPDATE items SET state = 'open', updated_at = ?1 WHERE id = ?2",
-                    params![self.now(), id],
-                )?;
-                let ir = self.item_rules(&self.item_by_id(id)?)?;
-                self.event(
-                    Some(id),
-                    "item_unblocked",
-                    json!({ "abandoned_blockers": abandoned, "rules_note": note }),
-                )?;
-                if abandoned.is_empty() {
-                    let first = ir.pipeline.steps[0].id.clone();
-                    self.enter(id, None, &first, "unblocked", "first_run", json!({}))
-                } else {
-                    let person = ir
-                        .pipeline
-                        .step("needs-attention")
-                        .filter(|s| s.kind() == Some(Kind::Person))
-                        .or_else(|| {
-                            ir.pipeline
-                                .steps
-                                .iter()
-                                .find(|s| s.kind() == Some(Kind::Person))
-                        })
-                        .map(|s| s.id.clone());
-                    match person {
-                        Some(p) => self.enter(
-                            id,
-                            None,
-                            &p,
-                            "blocker_abandoned",
-                            "handoff",
-                            json!({ "why": format!(
-                                "it was waiting on {}, which ended without success; retry starts it anyway",
-                                abandoned.join(", ")
-                            ) }),
-                        ),
-                        None => {
-                            let first = ir.pipeline.steps[0].id.clone();
-                            self.enter(id, None, &first, "unblocked", "first_run", json!({}))
-                        }
+                        return Ok(());
                     }
                 }
+                self.start_blocked(&item, &abandoned, None)
             })?;
         }
         Ok(())
+    }
+
+    /// Starts a blocked item whose blockers have all ended: its rules come
+    /// again from the base branch as it is now, and it enters its first step,
+    /// or its person step when a blocker ended without success and nobody
+    /// has said to start it anyway (`override_by`). Runs inside a transaction.
+    pub(crate) fn start_blocked(
+        &self,
+        item: &Item,
+        abandoned: &[String],
+        override_by: Option<Value>,
+    ) -> Result<()> {
+        let id = item.id;
+        // The rules come from the base branch as it is now.
+        let note = match self.item_repo(item) {
+            Err(e) => Some(format!("{e:#}")),
+            Ok(ctx) => {
+                let base = ctx.config.base_branch.clone();
+                match git::try_run(
+                    &ctx.top(),
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{base}^{{commit}}"),
+                    ],
+                ) {
+                    Some(commit) => match self.retake_rules(item, &ctx, &commit) {
+                        Ok(()) => None,
+                        Err(e) => Some(format!("{e:#}")),
+                    },
+                    None => Some(format!("the base branch {base} is gone")),
+                }
+            }
+        };
+        self.conn().execute(
+            "UPDATE items SET state = 'open', updated_at = ?1 WHERE id = ?2",
+            params![self.now(), id],
+        )?;
+        let ir = self.item_rules(&self.item_by_id(id)?)?;
+        let mut data = json!({ "abandoned_blockers": abandoned, "rules_note": note });
+        if let Some(o) = &override_by {
+            data["override"] = o.clone();
+        }
+        self.event(Some(id), "item_unblocked", data)?;
+        if abandoned.is_empty() || override_by.is_some() {
+            let first = ir.pipeline.steps[0].id.clone();
+            self.enter(id, None, &first, "unblocked", "first_run", json!({}))
+        } else {
+            let person = person_step(&ir.pipeline);
+            match person {
+                Some(p) => self.enter(
+                    id,
+                    None,
+                    &p,
+                    "blocker_abandoned",
+                    "handoff",
+                    json!({ "why": format!(
+                        "it was waiting on {}, which ended without success; retry starts it anyway",
+                        abandoned.join(", ")
+                    ) }),
+                ),
+                // The new rules have no person step: held, as in
+                // unblock, until the person's override.
+                None => {
+                    self.conn()
+                        .execute("UPDATE items SET state = 'blocked' WHERE id = ?1", [id])?;
+                    self.event(
+                        Some(id),
+                        "blocker_failed",
+                        json!({ "abandoned_blockers": abandoned }),
+                    )
+                }
+            }
+        }
     }
 
     /// Takes a blocked item's rules again from `commit`, the base branch as
@@ -2962,8 +3001,21 @@ impl Engine {
                 item.pipeline
             );
         };
-        let pipeline = Pipeline::parse(&src)?;
-        check_runnable(&item.pipeline, &pipeline, &rules, &ctx.eom_dir)?;
+        let config = rules.config()?;
+        let (pipeline, findings, runnable) =
+            check_pipeline(&rules, &config, &item.pipeline, &src, ctx)?;
+        let keeps = "so the item keeps the rules it was made with";
+        runnable.map_err(|e| anyhow!("{e:#}; {keeps}"))?;
+        if let Some(f) = findings
+            .into_iter()
+            .find(|f| f.severity == validate::Severity::Error)
+        {
+            bail!(
+                "{EOM_DIR}/pipelines/{}.yaml on the base branch has problems, {keeps}. First: {f}",
+                item.pipeline
+            );
+        }
+        let pipeline = pipeline.map_err(|e| anyhow!("{e:#}; {keeps}"))?;
         rules.record_scripts(&pipeline);
         let snapshot_id = snapshot::save(self.conn(), &rules)?;
         self.conn().execute(
@@ -3766,6 +3818,44 @@ impl Engine {
         });
         Ok((pid, start))
     }
+}
+
+/// The step a pipeline asks the person at: `needs-attention`, or else its
+/// first person step.
+fn person_step(p: &Pipeline) -> Option<String> {
+    p.step("needs-attention")
+        .filter(|s| s.kind() == Some(Kind::Person))
+        .or_else(|| p.steps.iter().find(|s| s.kind() == Some(Kind::Person)))
+        .map(|s| s.id.clone())
+}
+
+/// Checks a pipeline in `rules` the way every item's rules are checked:
+/// it parses, validates against the rules' actions and scripts, and each
+/// script it runs is there to run. `item_create`, `item_preview` and a
+/// blocked item's new snapshot all check through this.
+#[allow(clippy::type_complexity)]
+fn check_pipeline(
+    rules: &Rules,
+    config: &ProjectConfig,
+    name: &str,
+    src: &str,
+    ctx: &crate::repos::RepoCtx,
+) -> Result<(Result<Pipeline>, Vec<validate::Finding>, Result<()>)> {
+    let actions = rules.actions();
+    let custom = rules.custom_manifests();
+    let vctx = validate::Context {
+        actions: &actions,
+        project: Some(config),
+        scripts: &custom,
+    };
+    let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
+    let findings = validate::validate_pipeline(&file, src, &vctx);
+    let pipeline = Pipeline::parse(src).map_err(anyhow::Error::from);
+    let runnable = match &pipeline {
+        Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
+        Err(_) => Ok(()),
+    };
+    Ok((pipeline, findings, runnable))
 }
 
 /// Where an item's rules came from, as `item_create` and `item_preview` say.

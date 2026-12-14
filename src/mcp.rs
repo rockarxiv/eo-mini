@@ -47,6 +47,7 @@ Follow items with item_detail or project_status, find older ones with item_list 
 Cancel an item with item_cancel, passing the person's words as quote. \
 When the person wants something told to whoever works an item next, call item_note with their words. \
 To stop an item for now without ending it, call item_pause with the person's words, and item_resume when they say to carry on. \
+An item held because an item it waited on ended without success starts only with item_unblock and the person's words. \
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
 To check what an item would start from before making it, call item_preview with the same repo and pipeline. \
@@ -987,6 +988,26 @@ impl Server {
     ) -> Result<CallToolResult, McpError> {
         self.read_engine("item_note", Some(meta), move |_, engine| {
             engine.add_note(&p.item, &p.quote, "mcp")
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_unblock",
+        description = "Start an item anyway, on the person's words, when an item it was waiting on ended without success (\"start EOM-14 anyway\"). Its rules are taken again from the base branch and checked first. Only for an item that next or project_status says is held that way; an item still waiting on open items starts by itself.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn item_unblock(
+        &self,
+        Parameters(p): Parameters<PauseParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("item_unblock", Some(meta), move |_, engine| {
+            engine.unblock_item(&p.item, &p.quote, "mcp")
         })
         .await
     }
