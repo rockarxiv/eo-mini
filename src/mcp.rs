@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::engine::{Engine, NewItem};
 use crate::hosts;
+use crate::jobs;
 use crate::orders::{Host, NextOpts};
 use crate::proc;
 use crate::project::{Found, Project};
@@ -106,6 +107,15 @@ pub struct ParkParams {
     pub item: String,
     /// The person's own words asking for it, quoted.
     pub quote: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobWaitParams {
+    /// The job's id, like j_ab12cd34ef56, as next or item_detail gives it.
+    pub job: String,
+    /// How long to wait, in seconds: 30 if left out, 45 at most.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -836,6 +846,26 @@ impl Server {
         self.with_engine("item_park", Some(meta), move |me, engine| {
             let driver = me.driver_id(engine).ok();
             engine.park_for_watcher(driver.as_deref(), &p.item, &p.quote)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "job_wait",
+        description = "Wait for one of EO Mini's jobs to end, up to 30 seconds (45 at most), and say how it stands: ended (with its result), stopped, queued or still running. Only reads: it never starts, finishes or routes anything. Use it where next says to wait on a job; call it again while it says running, then call next.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn job_wait(
+        &self,
+        Parameters(p): Parameters<JobWaitParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let wait = p
+            .wait_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(jobs::TOOL_WAIT_DEFAULT)
+            .min(jobs::TOOL_WAIT_MAX);
+        self.read_engine("job_wait", None, move |_, engine| {
+            engine.job_wait(&p.job, wait)
         })
         .await
     }

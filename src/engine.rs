@@ -2699,6 +2699,53 @@ impl Engine {
 
     // ---- jobs ------------------------------------------------------------
 
+    /// `job_wait`: waits up to `wait` for one of this project's jobs to end,
+    /// and says how it stands. It only reads: the job's runner records its
+    /// own result, so waiting here never starts or routes anything.
+    pub fn job_wait(&self, id: &str, wait: std::time::Duration) -> Result<Value> {
+        let job = self.job(id)?.ok_or_else(|| {
+            anyhow!("there's no job {id} in this project; next and item_detail name its jobs")
+        })?;
+        let mut v = match job.state.as_str() {
+            "queued" => json!({
+                "state": "queued",
+                "job": id,
+                "message": format!(
+                    "Job {id} hasn't started: it waits for its turn, its time, or its item to be resumed."
+                ),
+            }),
+            "running" => {
+                let w = jobs::wait(&self.data_dir, id, wait)?;
+                let mut v = serde_json::to_value(&w)?;
+                v["message"] = json!(w.message().replace(
+                    &format!("Call `eom job wait {id}` again."),
+                    "Call job_wait again."
+                ));
+                v
+            }
+            ended => {
+                let result: Option<String> =
+                    self.conn()
+                        .query_row("SELECT result FROM jobs WHERE id = ?1", [id], |r| r.get(0))?;
+                json!({
+                    "state": "ended",
+                    "job": id,
+                    "result": result,
+                    "message": format!(
+                        "Job {id} ended ({ended}){}.",
+                        result.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
+                    ),
+                })
+            }
+        };
+        v["rule"] = json!(if v["state"] == "running" {
+            "Call job_wait again with this job while it says it's running; call next once it has ended."
+        } else {
+            "Call next."
+        });
+        Ok(v)
+    }
+
     pub fn job(&self, id: &str) -> Result<Option<Job>> {
         Ok(self
             .conn()

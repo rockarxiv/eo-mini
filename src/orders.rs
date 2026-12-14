@@ -202,7 +202,9 @@ fn span(ms: i64) -> String {
 }
 
 fn job_wait_rule(job: &str) -> String {
-    format!("Run `eom job wait {job}` in the shell. If it says to call again, do. Then call next.")
+    format!(
+        "Call job_wait with job {job}; it waits up to 30 seconds and changes nothing. Call it again while it says the job is running, then call next. Only if job_wait isn't available, run `eom job wait {job}` in the shell instead."
+    )
 }
 
 /// What to do while EO Mini works on its own: wait for a wake line when this
