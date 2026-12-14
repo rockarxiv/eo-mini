@@ -168,6 +168,21 @@ fn a_paused_items_jobs_wait_and_its_cancel_still_cleans_up() {
     assert!(!repo.worktree(&second).exists());
 }
 
+/// The runner processes recorded for the item's jobs.
+fn runners(engine: &eom::engine::Engine, key: &str) -> Vec<(u32, Option<i64>)> {
+    let conn = engine.store.conn();
+    let mut stmt = conn
+        .prepare(
+            "SELECT j.pid, j.pid_start_time FROM jobs j JOIN items i ON i.id = j.item_id
+             WHERE i.key = ?1 AND j.pid IS NOT NULL",
+        )
+        .unwrap();
+    stmt.query_map([key], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
 /// An item blocked on another that ended just now: the next tick unblocks
 /// it and queues its first job.
 fn about_to_queue(engine: &eom::engine::Engine) -> String {
@@ -183,6 +198,16 @@ fn about_to_queue(engine: &eom::engine::Engine) -> String {
     };
     let first = new("Add a greeting", vec![]);
     let second = new("Add a farewell", vec![first.clone()]);
+    // The first item's own jobs run in `eom job run` processes, each of which
+    // ticks once more on its way out. Let them all exit first: a late tick
+    // after the blocker ends would start the second item's job before the
+    // test gets to pause it.
+    wait_for_jobs(engine, &first);
+    eventually("the first item's job runners to exit", || {
+        runners(engine, &first)
+            .into_iter()
+            .all(|(pid, start)| !eom::proc::alive(pid, start))
+    });
     engine
         .store
         .conn()
