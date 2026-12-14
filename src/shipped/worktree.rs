@@ -121,6 +121,8 @@ fn create(input: &Input) -> Result<Output> {
             .current_dir(path)
             .env("EOM_ITEM", &input.item.key)
             .env("EOM_WORKTREE", path)
+            // Not a verify run, even when this eom was started inside one.
+            .env_remove("EOM_VERIFY")
             .output()
             .with_context(|| format!("can't run the setup command `{cmd}`"))?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
