@@ -275,6 +275,18 @@ fn undeclared_answers_crashes_and_timeouts_are_failed() {
             "results: [clean, dirty]\ntime_limit: 1s\n",
             "limit",
         ),
+        // A declared answer from a script that then fails doesn't count.
+        (
+            "#!/bin/sh\necho '{\"result\": \"clean\"}'\nexit 2\n",
+            LINT_YAML,
+            "exited with status 2 after answering `clean`",
+        ),
+        // Nor does more output than an answer can be.
+        (
+            "#!/bin/sh\nyes x | head -c 3000000\n",
+            LINT_YAML,
+            "more than 1 MiB on stdout",
+        ),
     ] {
         let repo = linted(manifest, program);
         let engine = repo.engine();
@@ -286,6 +298,51 @@ fn undeclared_answers_crashes_and_timeouts_are_failed() {
             f["comment"].as_str().unwrap_or_default().contains(want),
             "{want}: {f}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_stopped_by_a_signal_is_failed_and_says_so() {
+    let repo = linted(
+        LINT_YAML,
+        "#!/bin/sh\necho '{\"result\": \"clean\"}'\nkill -9 $$\n",
+    );
+    let engine = repo.engine();
+    let key = engine.create_item(&item("Lint it")).unwrap().key;
+    wait_for_step(&engine, &key, "needs-attention");
+    let f = finished(&engine, &key);
+    assert_eq!(f["result"], "failed", "{f}");
+    assert!(
+        f["comment"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stopped by signal 9"),
+        "{f}"
+    );
+    assert_eq!(f["cause"], "exit", "{f}");
+}
+
+/// Everything a timed-out script started stops with it, before its item
+/// moves on, so nothing it left behind races the cleanup.
+#[cfg(unix)]
+#[test]
+fn a_timed_out_script_is_stopped_with_everything_it_started() {
+    let repo = linted(
+        "results: [clean, dirty]\ntime_limit: 1s\n",
+        "#!/bin/sh\nsleep 600 &\necho $! > .bg-pid\nsh -c 'sleep 600' &\necho $! > .bg-pid2\nsleep 600\n",
+    );
+    let engine = repo.engine();
+    let key = engine.create_item(&item("Lint it")).unwrap().key;
+    wait_for_step(&engine, &key, "needs-attention");
+    assert_eq!(finished(&engine, &key)["cause"], "timeout");
+    for file in [".bg-pid", ".bg-pid2"] {
+        let pid: u32 = std::fs::read_to_string(repo.worktree(&key).join(file))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!eom::proc::alive(pid, None), "{file}: {pid} still runs");
     }
 }
 
@@ -439,4 +496,23 @@ fn eom_script_test_runs_the_working_tree_copy() {
     let out = eom(&repo.dir, &["script", "test", "lint"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("doesn't declare"), "{}", text(&out));
+
+    // A declared answer followed by a failing exit is a failure here too.
+    write(
+        &repo,
+        "eom/scripts/lint",
+        "#!/bin/sh\ncat >/dev/null\necho '{\"result\": \"clean\"}'\necho 'half done' >&2\nexit 4\n",
+    );
+    let out = eom(&repo.dir, &["script", "test", "lint", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let t: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(t["exit_status"], 4, "{t}");
+    assert_eq!(t["cause"], "exit", "{t}");
+    assert!(t["output"].is_null(), "{t}");
+    let out = eom(&repo.dir, &["script", "test", "lint"]);
+    assert!(
+        text(&out).contains("lint exited with status 4 after answering `clean`, so its answer doesn't count; it said: half done"),
+        "{}",
+        text(&out)
+    );
 }

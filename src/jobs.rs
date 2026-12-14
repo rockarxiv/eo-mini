@@ -246,40 +246,27 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         }
     };
     let res = match run_script(cmd, &label, &input, limit) {
-        Ok((status, stdout, stderr)) => match serde_json::from_str::<Output>(stdout.trim()) {
-            Ok(out) => JobResult {
-                job: id.to_string(),
-                exit_status: status,
-                // Before it reaches the event log or an entry (plan §4).
-                output: Some(Output {
-                    state: crate::scan::redact_json(&out.state, &secret_values),
-                    result: out.result,
-                    comment: out.comment.map(|c| crate::scan::redact(&c, &secret_values)),
-                    entry: crate::scan::redact_json(&out.entry, &secret_values),
-                }),
-                error: None,
-                cause: None,
-                finished_at: ids::now_ms(),
-            },
-            Err(_) => JobResult {
-                job: id.to_string(),
-                exit_status: status,
-                output: None,
-                error: Some(format!(
-                    "{label} gave no result{}",
-                    if stderr.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            ": {}",
-                            crate::scan::redact(&shipped::tail(&stderr, 1000), &secret_values)
-                        )
-                    }
-                )),
-                cause: None,
-                finished_at: ids::now_ms(),
-            },
-        },
+        Ok(ran) => {
+            let exit_status = ran.code;
+            match ran.answer(&secret_values) {
+                Ok(out) => JobResult {
+                    job: id.to_string(),
+                    exit_status,
+                    output: Some(out),
+                    error: None,
+                    cause: None,
+                    finished_at: ids::now_ms(),
+                },
+                Err((why, cause)) => JobResult {
+                    job: id.to_string(),
+                    exit_status,
+                    output: None,
+                    error: Some(format!("{label} {why}")),
+                    cause: Some(cause.to_string()),
+                    finished_at: ids::now_ms(),
+                },
+            }
+        }
         Err(e) if e.downcast_ref::<TimedOut>().is_some() => {
             JobResult::failure(id, format!("{e:#}")).because("timeout")
         }
@@ -335,13 +322,137 @@ fn prepare_custom(
     })
 }
 
+/// The most of a script's stdout EO Mini reads: an answer is one small JSON
+/// object, so more than this is no answer.
+pub const STDOUT_MAX: usize = 1 << 20;
+/// How much of the end of a script's stderr EO Mini keeps.
+pub const STDERR_KEEP: usize = 64 << 10;
+
+/// How a script's process ended (plan §8).
+#[derive(Debug)]
+pub struct Ran {
+    /// Its exit status, when it exited.
+    pub code: Option<i32>,
+    /// The signal that stopped it, on Unix, when one did.
+    pub signal: Option<i32>,
+    /// Its stdout, up to `STDOUT_MAX`.
+    pub stdout: String,
+    /// Whether it wrote more than `STDOUT_MAX` on stdout.
+    pub stdout_cut: bool,
+    /// The last `STDERR_KEEP` bytes of its stderr.
+    pub stderr: String,
+}
+
+impl Ran {
+    /// The script's answer, which counts only when it exited with status 0
+    /// and wrote one JSON object on stdout. Otherwise why it doesn't count
+    /// (to follow the script's name) and the failure's cause.
+    pub fn answer(
+        &self,
+        secrets: &[String],
+    ) -> std::result::Result<Output, (String, &'static str)> {
+        let said = if self.stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; it said: {}",
+                crate::scan::redact(&shipped::tail(&self.stderr, 1000), secrets)
+            )
+        };
+        let parsed = if self.stdout_cut {
+            None
+        } else {
+            serde_json::from_str::<Output>(self.stdout.trim()).ok()
+        };
+        match (self.code, parsed) {
+            (Some(0), Some(out)) => Ok(Output {
+                state: crate::scan::redact_json(&out.state, secrets),
+                result: out.result,
+                comment: out.comment.map(|c| crate::scan::redact(&c, secrets)),
+                entry: crate::scan::redact_json(&out.entry, secrets),
+            }),
+            (Some(0), None) if self.stdout_cut => Err((
+                format!(
+                    "wrote more than {} MiB on stdout, so it gave no result{said}",
+                    STDOUT_MAX >> 20
+                ),
+                "bad_output",
+            )),
+            (Some(0), None) => Err((format!("gave no result{said}"), "bad_output")),
+            (Some(code), out) => Err((
+                format!(
+                    "exited with status {code}{}, so its answer doesn't count{said}",
+                    out.map(|o| format!(" after answering `{}`", o.result))
+                        .unwrap_or_default()
+                ),
+                "exit",
+            )),
+            (None, _) => Err((
+                format!(
+                    "was stopped by {}{said}",
+                    self.signal
+                        .map(|s| format!("signal {s}"))
+                        .unwrap_or_else(|| "a signal".to_string())
+                ),
+                "exit",
+            )),
+        }
+    }
+}
+
+/// Reads `r` to the end, keeping at most `max` bytes: the first ones when
+/// `keep_end` is false, the last ones when it is true. Returns whether any
+/// were dropped.
+fn read_bounded(mut r: impl Read, max: usize, keep_end: bool) -> (Vec<u8>, bool) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut cut = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if keep_end {
+            kept.extend_from_slice(&buf[..n]);
+            if kept.len() > max {
+                let drop = kept.len() - max;
+                kept.drain(..drop);
+                cut = true;
+            }
+        } else if kept.len() < max {
+            let room = max - kept.len();
+            kept.extend_from_slice(&buf[..n.min(room)]);
+            cut |= n > room;
+        } else {
+            // Keep reading so the script isn't stopped by a full pipe.
+            cut = true;
+        }
+    }
+    (kept, cut)
+}
+
+/// Stops a script that ran past its limit, with everything it started, and
+/// waits for them to end, so its item's cleanup never races them.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let tree = proc::kill_tree(child.id());
+        let _ = child.wait();
+        let until = Instant::now() + Duration::from_secs(5);
+        while tree.iter().any(|p| proc::alive(*p, None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows the runner's job object ends the rest with the runner.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// Runs `cmd` with `input` on stdin, within `limit`.
-fn run_script(
-    mut cmd: Command,
-    label: &str,
-    input: &str,
-    limit: Duration,
-) -> Result<(Option<i32>, String, String)> {
+fn run_script(mut cmd: Command, label: &str, input: &str, limit: Duration) -> Result<Ran> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -353,26 +464,17 @@ fn run_script(
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(input.as_bytes());
     });
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let out = child.stdout.take().expect("piped stdout");
+    let err = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || read_bounded(out, STDOUT_MAX, false));
+    let err_reader = std::thread::spawn(move || read_bounded(err, STDERR_KEEP, true));
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             return Err(TimedOut(format!(
                 "{label} ran past its {}-second limit and was stopped",
                 limit.as_secs()
@@ -387,19 +489,32 @@ fn run_script(
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < grace {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let take = |h: std::thread::JoinHandle<String>| {
+    let take = |h: std::thread::JoinHandle<(Vec<u8>, bool)>| {
         if h.is_finished() {
             h.join().unwrap_or_default()
         } else {
-            String::new()
+            (Vec::new(), false)
         }
     };
-    let stdout = take(out_reader);
-    let stderr = take(err_reader);
+    let (stdout, stdout_cut) = take(out_reader);
+    let (stderr, _) = take(err_reader);
     if writer.is_finished() {
         let _ = writer.join();
     }
-    Ok((status.code(), stdout, stderr))
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    Ok(Ran {
+        code: status.code(),
+        signal,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stdout_cut,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// `eom script-run`: runs a shipped script in this process.
@@ -515,8 +630,16 @@ pub struct Tested {
     pub script: String,
     pub hash: String,
     pub exit_status: Option<i32>,
+    /// The signal that stopped it, on Unix, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub output: Option<Output>,
     pub error: Option<String>,
+    /// Why it gave no result, as a job would record it: `exit` (it exited
+    /// with a status other than 0, or a signal stopped it), `bad_output` or
+    /// `timeout`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     /// Whether the result is one the manifest declares.
     pub declared: bool,
 }
@@ -536,7 +659,10 @@ impl Tested {
                 "{} answered `{}`, which its manifest doesn't declare, so an item would take it as `failed`.",
                 self.script, o.result
             ),
-            (None, Some(e)) => format!("{} didn't give a result: {e}", self.script),
+            (None, Some(e)) if self.cause.as_deref() == Some("timeout") => {
+                format!("{} didn't give a result: {e}", self.script)
+            }
+            (None, Some(e)) => format!("{} {e}. An item would take that as `failed`.", self.script),
             (None, None) => format!("{} didn't give a result.", self.script),
         }
     }
@@ -604,39 +730,52 @@ pub fn test_script(
         script: name.to_string(),
         hash: kept.hash.clone(),
         exit_status: None,
+        signal: None,
         output: None,
         error: None,
+        cause: None,
         declared: false,
     };
     match run_script(cmd, &label, &input.to_string(), limit) {
-        Ok((status, stdout, stderr)) => {
-            tested.exit_status = status;
-            match serde_json::from_str::<Output>(stdout.trim()) {
+        Ok(ran) => {
+            tested.exit_status = ran.code;
+            tested.signal = ran.signal;
+            match ran.answer(&secret_values) {
                 Ok(out) => {
                     tested.declared = manifest.answers().contains(&out.result);
-                    tested.output = Some(Output {
-                        state: crate::scan::redact_json(&out.state, &secret_values),
-                        result: out.result,
-                        comment: out.comment.map(|c| crate::scan::redact(&c, &secret_values)),
-                        entry: crate::scan::redact_json(&out.entry, &secret_values),
-                    });
+                    tested.output = Some(out);
                 }
-                Err(_) => {
-                    tested.error = Some(format!(
-                        "it wrote no JSON result on stdout{}",
-                        if stderr.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "; it said: {}",
-                                crate::scan::redact(&shipped::tail(&stderr, 1000), &secret_values)
-                            )
-                        }
-                    ))
+                Err((why, cause)) => {
+                    tested.error = Some(why);
+                    tested.cause = Some(cause.to_string());
                 }
             }
         }
-        Err(e) => tested.error = Some(format!("{e:#}")),
+        Err(e) => {
+            if e.downcast_ref::<TimedOut>().is_some() {
+                tested.cause = Some("timeout".to_string());
+            }
+            tested.error = Some(format!("{e:#}"))
+        }
     }
     Ok(tested)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_reads_keep_the_start_of_stdout_and_the_end_of_stderr() {
+        let data: Vec<u8> = (0..100u8).collect();
+        let (start, cut) = read_bounded(&data[..], 10, false);
+        assert_eq!(start, (0..10u8).collect::<Vec<_>>());
+        assert!(cut);
+        let (end, cut) = read_bounded(&data[..], 10, true);
+        assert_eq!(end, (90..100u8).collect::<Vec<_>>());
+        assert!(cut);
+        let (all, cut) = read_bounded(&data[..], 100, false);
+        assert_eq!(all.len(), 100);
+        assert!(!cut);
+    }
 }

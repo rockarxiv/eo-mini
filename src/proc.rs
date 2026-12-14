@@ -148,6 +148,80 @@ pub fn kill_group(pgid: u32, signal: i32) -> bool {
     }
 }
 
+/// Stops `root` and every process under it, so that nothing a timed-out
+/// script started outlives it into the item's cleanup. Each round freezes the
+/// processes it finds (SIGSTOP), so none can start another, until a round
+/// finds no new one; then all of them are killed. Returns their ids.
+#[cfg(unix)]
+pub fn kill_tree(root: u32) -> Vec<u32> {
+    let mut seen: Vec<u32> = Vec::new();
+    for _ in 0..10 {
+        let new: Vec<u32> = descendants(root)
+            .into_iter()
+            .filter(|p| !seen.contains(p))
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        for p in &new {
+            // SAFETY: kill(2) takes plain integers.
+            unsafe { libc::kill(*p as i32, libc::SIGSTOP) };
+        }
+        seen.extend(new);
+    }
+    for p in &seen {
+        // SAFETY: as above.
+        unsafe { libc::kill(*p as i32, libc::SIGKILL) };
+    }
+    seen
+}
+
+/// `root` and every process below it, from a snapshot of the process table.
+#[cfg(unix)]
+fn descendants(root: u32) -> Vec<u32> {
+    let table = parents();
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let p = out[i];
+        for (pid, ppid) in &table {
+            if *ppid == p && !out.contains(pid) {
+                out.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Every process with its parent.
+#[cfg(unix)]
+fn parents() -> Vec<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        dir.flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| linux_info(pid).map(|i| (pid, i.ppid)))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+            })
+            .collect()
+    }
+}
+
 #[cfg(unix)]
 pub const SIGTERM: i32 = libc::SIGTERM;
 #[cfg(unix)]

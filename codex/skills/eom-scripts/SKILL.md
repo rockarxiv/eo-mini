@@ -12,7 +12,7 @@ There's no approval command. The person's yes in chat is the approval, and it co
 ## How
 
 1. Agree what the script does and which results it answers, in the person's words. Results are lower-case names; EO Mini adds `failed` itself, and a watch script (`use: watch`) may also answer `waiting`.
-2. Write the program so it reads one JSON object on stdin and prints one on stdout, `{"result": "…", "comment": "…"}`, with logs on stderr. Pass the item's title and body, and anything else people wrote, to other programs as arguments or files, never inside a shell command string. Start it with a `#!` line and LF line endings.
+2. Write the program so it reads one JSON object on stdin and prints one on stdout, `{"result": "…", "comment": "…"}`, with logs on stderr, and exits with status 0: an answer from a script that then exits otherwise counts as `failed`. Pass the item's title and body, and anything else people wrote, to other programs as arguments or files, never inside a shell command string. Start it with a `#!` line and LF line endings.
 3. In the manifest, list its `results`, any results that carry text from outside the project in `outside_text_results`, the programs it calls in `needs`, the secrets it reads in `secrets`, a `time_limit`, and `safe_to_repeat: true` only if running it twice does no harm.
 4. Show the person the program and the manifest (or the diff, for a change) before you write them, and say plainly what it reaches outside the machine and which secrets it reads. Write them only on their yes in chat.
 5. Run `eom validate`, then `eom script test <name>` when running it once is safe (it really runs, with the secrets). Ask first if it would change anything outside the machine. Fix what they report and show the person any change.
