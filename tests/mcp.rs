@@ -29,9 +29,12 @@ fn tools_and_their_annotations() {
             "item_cancel",
             "item_create",
             "item_detail",
+            "item_list",
+            "item_note",
             "item_park",
             "item_pause",
             "item_resume",
+            "item_timeline",
             "job_wait",
             "next",
             "poll",
@@ -52,6 +55,9 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("project_status")["readOnlyHint"], true);
     assert_eq!(ann("item_detail")["readOnlyHint"], true);
     assert_eq!(ann("job_wait")["readOnlyHint"], true);
+    assert_eq!(ann("item_list")["readOnlyHint"], true);
+    assert_eq!(ann("item_timeline")["readOnlyHint"], true);
+    assert_eq!(ann("item_note")["destructiveHint"], false);
     assert_eq!(ann("item_create")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["idempotentHint"], true);

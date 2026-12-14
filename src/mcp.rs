@@ -43,7 +43,9 @@ next hands out orders: spawn a subagent with the prompt it gives, word for word,
 Workers use brief, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
-Follow items with item_detail or project_status, and cancel one with item_cancel, passing the person's words as quote. \
+Follow items with item_detail or project_status, find older ones with item_list and read a long history with item_timeline. \
+Cancel an item with item_cancel, passing the person's words as quote. \
+When the person wants something told to whoever works an item next, call item_note with their words. \
 To stop an item for now without ending it, call item_pause with the person's words, and item_resume when they say to carry on. \
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
@@ -116,6 +118,42 @@ pub struct JobWaitParams {
     /// How long to wait, in seconds: 30 if left out, 45 at most.
     #[serde(default)]
     pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ItemListParams {
+    /// Only items in this repository, by its name in the project.
+    pub repo: Option<String>,
+    /// open, blocked, done, active (open or blocked) or any. Leave out for any.
+    pub state: Option<String>,
+    /// Only ended items with this outcome, like success or abandoned.
+    pub outcome: Option<String>,
+    /// true for items with a pull request, false for items without one.
+    pub has_pr: Option<bool>,
+    /// Text the item's key or title holds, case ignored.
+    pub query: Option<String>,
+    /// next_cursor from the page before, to read on.
+    pub cursor: Option<String>,
+    /// Items on one page: 20 unless you say, 100 at most.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TimelineParams {
+    /// The item's key, like EOM-12.
+    pub key: String,
+    /// next_cursor from the page before, to read older events.
+    pub cursor: Option<String>,
+    /// Events on one page: 20 unless you say, 100 at most.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoteParams {
+    /// The item, like EOM-12.
+    pub item: String,
+    /// The person's own words for whoever works the item next, quoted.
+    pub quote: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -866,6 +904,63 @@ impl Server {
             .min(jobs::TOOL_WAIT_MAX);
         self.read_engine("job_wait", None, move |_, engine| {
             engine.job_wait(&p.job, wait)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_list",
+        description = "One page of the project's items, newest first, filtered by repository, state, outcome, whether it has a pull request, and text in its key or title. Pass next_cursor back to read on. Only reads: it never starts, finishes or routes anything.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn item_list(
+        &self,
+        Parameters(p): Parameters<ItemListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_list", None, move |_, engine| {
+            let filter = crate::browse::ItemFilter {
+                repo: p.repo,
+                state: p.state,
+                outcome: p.outcome,
+                has_pr: p.has_pr,
+                text: p.query,
+            };
+            engine.item_list(&filter, p.cursor.as_deref(), p.limit)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_timeline",
+        description = "One page of an item's history, newest first, with long values cut. Pass next_cursor back for older events. Only reads: it never starts, finishes or routes anything.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn item_timeline(
+        &self,
+        Parameters(p): Parameters<TimelineParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_timeline", None, move |_, engine| {
+            engine.item_timeline(&p.key, p.cursor.as_deref(), p.limit)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_note",
+        description = "Keep the person's own words for whoever works an item next (\"tell the worker on EOM-12 to keep the old API\"). Every later brief for the item shows the note, with when it was left. It guides the worker only: it never changes the item's step, answers a question or overrides a rule. Not for answering a question; use decide for that.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn item_note(
+        &self,
+        Parameters(p): Parameters<NoteParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_note", Some(meta), move |_, engine| {
+            engine.add_note(&p.item, &p.quote, "mcp")
         })
         .await
     }
