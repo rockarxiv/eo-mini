@@ -9,11 +9,11 @@
 //!
 //! `sync@2` also binds the reviewer's approval to what goes out: when the
 //! item has an approved commit and the merges changed the item's effective
-//! diff (its changes against the base branch, compared byte for byte apart
-//! from line numbers, so whitespace counts),
+//! diff (each file it changes against the base branch, compared by its
+//! content before and after, so whitespace and where an edit lands count),
 //! it answers `review_changed` so the pipeline can send the item back to
-//! review. A merge that only brings in the base branch's unrelated changes
-//! leaves the diff the same and answers `synced`, as before.
+//! review. A merge that only brings in base branch changes to files the item
+//! doesn't touch leaves the diff the same and answers `synced`, as before.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -315,62 +315,54 @@ fn rebuild(
     })))
 }
 
-/// What `commit` changes against the base branch: a hash of the diff from
-/// where it meets `base_ref` to `commit`, with only the line numbers and blob
-/// ids taken out. Two commits with the same hash make the same change, byte
-/// for byte, wherever it sits in the file; a change in whitespace, inside a
-/// string or in indentation, counts as a change. (`git patch-id --stable`
-/// ignores all whitespace, so it can't tell those apart.) A commit that
+/// What `commit` changes against the base branch: for each path it changes
+/// from where it meets `base_ref`, the path with its mode and blob id before
+/// and after. Two commits with the same answer leave every changed file
+/// exactly the same, byte for byte, starting from the same file, so an edit
+/// moved to another place in a file, or a change in whitespace, counts as a
+/// change. (A hash of the diff text can't see where in a file an edit lands
+/// once line numbers are taken out, and `git patch-id --stable` ignores
+/// whitespace too.) A base change in a file the commit doesn't touch leaves
+/// the answer the same; one in a file it does touch changes it. A commit that
 /// changes nothing gives an empty string. When the base can't be found, the
 /// commit itself stands in, so any difference counts as a change.
 fn effective_diff(wt: &Safe, commit: &str, base_ref: &str) -> Result<String> {
     let Some(base) = wt.try_run(&["merge-base", commit, base_ref]) else {
         return Ok(format!("commit:{commit}"));
     };
-    let diff = wt
+    let raw = wt
         .command(&[
             "diff",
-            "--no-color",
-            "--no-ext-diff",
+            "--raw",
+            "-z",
             "--no-renames",
-            "--full-index",
-            "--binary",
+            "--no-ext-diff",
+            "--no-abbrev",
             &base,
             commit,
         ])
         .output()
         .context("can't run git diff")?;
-    if !diff.status.success() {
+    if !raw.status.success() {
         bail!(
             "git couldn't diff {commit} against its base: {}",
-            String::from_utf8_lossy(&diff.stderr).trim()
+            String::from_utf8_lossy(&raw.stderr).trim()
         );
     }
-    Ok(diff_hash(&diff.stdout))
+    Ok(changes_hash(&raw.stdout))
 }
 
-/// Hashes a diff with its hunk positions and `index` lines taken out, and
-/// every other byte kept.
-fn diff_hash(diff: &[u8]) -> String {
+/// Hashes `git diff --raw -z` output: each changed path with its modes and
+/// blob ids before and after, every byte kept.
+fn changes_hash(raw: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    if diff.is_empty() {
+    if raw.is_empty() {
         return String::new();
     }
-    let mut h = Sha256::new();
-    for line in diff.split_inclusive(|b| *b == b'\n') {
-        if line.starts_with(b"index ") {
-            continue;
-        }
-        if line.starts_with(b"@@ ") {
-            // `@@ -12,3 +14,4 @@ fn name`: where the hunk sits, and the
-            // nearest enclosing line, both of which an unrelated change
-            // above it can move.
-            h.update(b"@@\n");
-            continue;
-        }
-        h.update(line);
-    }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Fetches one branch of the remote into a remote-tracking ref.
@@ -385,33 +377,4 @@ fn fetch(wt: &Safe, remote: &str, branch: &str, into: &str) -> Result<()> {
     ])
     .with_context(|| format!("can't fetch {branch} from {remote}"))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod diff_hash_tests {
-    use super::diff_hash;
-
-    fn diff(at: &str, line: &str) -> Vec<u8> {
-        format!(
-            "diff --git a/hello.txt b/hello.txt\nindex 1111..2222 100644\n--- a/hello.txt\n+++ b/hello.txt\n@@ {at} @@ fn greet\n context\n-say(\"hi there\")\n+{line}\n"
-        )
-        .into_bytes()
-    }
-
-    #[test]
-    fn the_same_change_elsewhere_in_the_file_hashes_the_same() {
-        let a = diff("-1,2 +1,2", "say(\"hello there\")");
-        let b = diff("-40,2 +42,2", "say(\"hello there\")");
-        assert_eq!(diff_hash(&a), diff_hash(&b));
-    }
-
-    #[test]
-    fn whitespace_inside_a_string_or_indentation_is_a_change() {
-        let a = diff("-1,2 +1,2", "say(\"hello there\")");
-        let b = diff("-1,2 +1,2", "say(\"hello  there\")");
-        let c = diff("-1,2 +1,2", "    say(\"hello there\")");
-        assert_ne!(diff_hash(&a), diff_hash(&b));
-        assert_ne!(diff_hash(&a), diff_hash(&c));
-        assert_eq!(diff_hash(b""), "");
-    }
 }

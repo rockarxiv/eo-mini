@@ -854,6 +854,53 @@ fn a_whitespace_only_change_after_approval_goes_back_to_review() {
     assert_eq!(payload["entry"]["approved"], json!(approved), "{payload}");
 }
 
+#[test]
+fn the_same_edit_moved_to_an_identical_looking_section_goes_back_to_review() {
+    let (repo, gh) = project();
+    // Two sections that read the same, line for line, around the edited line.
+    let section = |name: &str, d: &str| {
+        format!("[{name}]\na = 1\nb = 2\nc = 3\nd = {d}\ne = 5\nf = 6\ng = 7\n")
+    };
+    gh.push_commit(
+        "main",
+        &[(
+            "settings.ini",
+            &format!("{}{}", section("first", "4"), section("second", "4")),
+        )],
+        "Add settings",
+    );
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr2_item(&engine, &driver, "Raise d");
+    wait_for_step(&engine, &key, "implement");
+    let branch = format!("eom/{key}");
+    let first = format!("{}{}", section("first", "40"), section("second", "4"));
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("settings.ini", &first)],
+        "Raise d in the first section",
+    );
+    wait_for_step(&engine, &key, "look");
+    let approved = approved_commit(&engine, &key).unwrap();
+
+    // A colleague's push moves the very same edit to the second section. The
+    // diff text, line numbers aside, is identical, but what goes out isn't.
+    let second = format!("{}{}", section("first", "4"), section("second", "40"));
+    gh.push_commit(
+        &branch,
+        &[("settings.ini", &second)],
+        "Raise d in the second section instead",
+    );
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "review");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "review_changed", "{payload}");
+    assert_eq!(payload["entry"]["approved"], json!(approved), "{payload}");
+}
+
 fn create_item_on(engine: &Engine, driver: &Driver, pipeline: &str, title: &str) -> String {
     engine
         .create_item(&NewItem {
