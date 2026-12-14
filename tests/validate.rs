@@ -595,6 +595,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         verify: Default::default(),
         commits: Default::default(),
         github_repo: None,
+        regular_pr_without_drafts: false,
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
     has(&f, "tests-without-command", Some("implement"));

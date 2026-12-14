@@ -25,7 +25,7 @@ An EO Mini project is a set of repositories with one item list. Each repository 
 Before or right after you file an item, tell the person in a line how it will end, using `project_read`'s line for the pipeline the item runs (`default_pipeline` unless you pass another):
 
 - `minimal` ends in a local branch; nothing is pushed.
-- `delivery` ends in a draft pull request on the repository's GitHub repository, which the person marks ready, then the PR watch; it may ask before each push.
+- `delivery` ends in a draft pull request on the repository's GitHub repository, which the person marks ready, then the PR watch; it may ask before each push. Where the repository doesn't allow drafts, it asks the person before opening a regular PR, unless the project set `regular_pr_without_drafts: true`.
 - Any other pipeline: say what `project_read`'s line says.
 
 ## Changing projects

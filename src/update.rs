@@ -118,6 +118,22 @@ pub fn latest_tag() -> Result<String> {
         "--jq",
         ".tag_name",
     ])
+    .map_err(no_release)
+}
+
+/// GitHub answers 404 for `releases/latest` when nothing is published yet;
+/// say that plainly instead of passing on `gh`'s words.
+fn no_release(err: anyhow::Error) -> anyhow::Error {
+    let text = format!("{err:#}");
+    if text.contains("404") || text.contains("Not Found") {
+        anyhow!(
+            "{} has no published release yet, so there's nothing to update to; \
+             build eom from source (see INSTALL.md)",
+            repo()
+        )
+    } else {
+        err
+    }
 }
 
 /// What `eom --version` of another binary says.
@@ -609,6 +625,17 @@ pub fn uninstall(yes: bool, keep_binary: bool) -> Result<UninstallReport> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_release_is_said_plainly() {
+        let err = super::no_release(anyhow::anyhow!("gh: Not Found (HTTP 404)"));
+        assert!(
+            format!("{err}").contains("no published release yet"),
+            "{err}"
+        );
+        let other = super::no_release(anyhow::anyhow!("gh: rate limited"));
+        assert_eq!(format!("{other}"), "gh: rate limited");
+    }
+
     use super::*;
 
     #[test]

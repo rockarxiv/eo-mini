@@ -1,6 +1,13 @@
 //! `eom:publish@1`: pushes the last verified commit and opens a draft PR if
 //! the branch never had one (plan §5).
 //!
+//! `eom:publish@2` is the same, but keeps the draft explicit (review finding
+//! 10): when the repository doesn't allow drafts it opens a regular PR only
+//! if the project opted in (`regular_pr_without_drafts`) or the person chose
+//! `regular_pr`; otherwise it answers `drafts_unsupported` and opens nothing.
+//! A regular PR it opens answers `opened_regular`. `publish@1` keeps its
+//! silent fallback for the items already on it.
+//!
 //! It never pushes anything but the last verified commit, only as a
 //! fast-forward, and never opens a second PR for a branch that had one. Before
 //! a push it scans what the push would add that isn't on the remote yet,
@@ -12,19 +19,26 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::forge::{Gh, Pr, marker};
+use super::forge::{Gh, Opened, Pr, marker};
 use super::verify::{LOCKFILES, binary_paths, item_paths, scan_item};
 use super::{Input, Output, RemoteInput};
 use crate::git::Safe;
 
 pub fn run(input: &Input) -> Output {
-    match publish(input) {
+    match publish(input, 1) {
         Ok(out) => out,
         Err(e) => Output::failed(format!("{e:#}"), json!({})),
     }
 }
 
-fn publish(input: &Input) -> Result<Output> {
+pub fn run_v2(input: &Input) -> Output {
+    match publish(input, 2) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+fn publish(input: &Input, version: u32) -> Result<Output> {
     let Some(remote) = input.remote.as_ref().filter(|r| !r.name.is_empty()) else {
         bail!(
             "the repository has no `origin` remote to publish to; add one (git remote add origin <url>), then retry"
@@ -146,20 +160,48 @@ fn publish(input: &Input) -> Result<Output> {
             (result, pr)
         }
         None => {
-            let nonce = remote
+            // The id in the PR's hidden marker, by which a retry finds the
+            // PR it opened. Stored as `nonce`; it is no secret.
+            let marker_id = remote
                 .nonce
                 .clone()
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
-            let body = pr_body(input, remote, &nonce);
-            let (pr, draft) =
-                gh.create_pr(branch, &remote.base_branch, &input.item.title, &body, true)?;
+            let body = pr_body(input, remote, &marker_id, true);
+            let regular = pr_body(input, remote, &marker_id, false);
+            let fallback = match version {
+                1 => Some(body.as_str()),
+                _ => remote.regular_pr.then_some(regular.as_str()),
+            };
+            let (pr, draft) = match gh.create_pr(
+                branch,
+                &remote.base_branch,
+                &input.item.title,
+                &body,
+                true,
+                fallback,
+            )? {
+                Opened::Pr(pr, draft) => (pr, draft),
+                Opened::DraftsUnsupported => {
+                    entry["why"] = json!(
+                        "This repository doesn't allow draft pull requests. The branch is pushed; no PR was opened. A regular PR asks for review as soon as it opens."
+                    );
+                    return Ok(Output::ok("drafts_unsupported", entry));
+                }
+            };
             if !draft {
                 entry["note"] = json!(
                     "This repository doesn't allow draft PRs, so EO Mini opened a regular one."
                 );
             }
-            entry["nonce"] = json!(nonce);
-            ("opened", pr)
+            entry["nonce"] = json!(marker_id);
+            (
+                if version >= 2 && !draft {
+                    "opened_regular"
+                } else {
+                    "opened"
+                },
+                pr,
+            )
         }
     };
     let pr_info = pr_entry(&pr, &verified);
@@ -180,15 +222,22 @@ fn pr_entry(pr: &Pr, verified: &str) -> Value {
     })
 }
 
-fn pr_body(input: &Input, remote: &RemoteInput, nonce: &str) -> String {
+fn pr_body(input: &Input, remote: &RemoteInput, marker_id: &str, draft: bool) -> String {
     let mut body = input.item.title.clone();
     if !remote.body.trim().is_empty() {
         body = remote.body.trim().to_string();
     }
-    body.push_str(&format!(
-        "\n\n---\nOpened by EO Mini for {}. It stays a draft until you mark it ready.",
-        input.item.key
-    ));
+    if draft {
+        body.push_str(&format!(
+            "\n\n---\nOpened by EO Mini for {}. It stays a draft until you mark it ready.",
+            input.item.key
+        ));
+    } else {
+        body.push_str(&format!(
+            "\n\n---\nOpened by EO Mini for {}.",
+            input.item.key
+        ));
+    }
     if !remote.agent_config.is_empty() {
         body.push_str(&format!(
             "\n\nThis change edits agent settings, which need a close look: {}.",
@@ -201,7 +250,7 @@ fn pr_body(input: &Input, remote: &RemoteInput, nonce: &str) -> String {
         ));
     }
     body.push_str("\n\n");
-    body.push_str(&marker(&remote.project_id, &input.item.key, nonce));
+    body.push_str(&marker(&remote.project_id, &input.item.key, marker_id));
     body
 }
 

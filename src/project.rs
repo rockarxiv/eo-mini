@@ -46,6 +46,10 @@ pub struct ProjectConfig {
     /// `origin`'s URL when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
+    /// `publish@2`: when the repository doesn't allow draft PRs, open a
+    /// regular one without asking. Off unless set: the person decides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regular_pr_without_drafts: bool,
 }
 
 /// How EO Mini makes its own commits (plan §4).

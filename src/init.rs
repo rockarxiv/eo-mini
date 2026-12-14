@@ -280,6 +280,7 @@ key_prefix: {prefix}   # item keys look like {prefix}-12
 base_branch: {base}   # items branch from here
 default_pipeline: {pipeline}   # the pipeline in eom/pipelines/ that new items use
 github_repo: {github}   # owner/name on GitHub, for pull requests; read from origin's URL when null
+regular_pr_without_drafts: {regular}   # where GitHub doesn't allow draft PRs, open a regular one without asking you first
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
 verify:
@@ -302,6 +303,7 @@ commits:
         base = yaml_scalar(Some(&c.base_branch)),
         pipeline = yaml_scalar(Some(&c.default_pipeline)),
         github = yaml_scalar(c.github_repo.as_deref()),
+        regular = c.regular_pr_without_drafts,
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
         copy = yaml_list(&c.verify.copy),
@@ -494,6 +496,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             },
             commits: project::CommitsConfig { sign },
             github_repo: None,
+            regular_pr_without_drafts: false,
         };
         fs::create_dir_all(&eom_dir)
             .with_context(|| format!("can't create {}", eom_dir.display()))?;

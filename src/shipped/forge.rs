@@ -276,8 +276,9 @@ impl Gh {
             .max_by_key(|p| p.number))
     }
 
-    /// Opens a PR; as a draft when `draft`, falling back to a regular PR when
-    /// the repository doesn't allow drafts. The flag says which it got.
+    /// Opens a PR; as a draft when `draft`. When the repository doesn't
+    /// allow drafts it opens a regular PR with `regular_body` if that is
+    /// given, and otherwise opens nothing and says so.
     pub fn create_pr(
         &self,
         head: &str,
@@ -285,32 +286,51 @@ impl Gh {
         title: &str,
         body: &str,
         draft: bool,
-    ) -> Result<(Pr, bool)> {
+        regular_body: Option<&str>,
+    ) -> Result<Opened> {
         let path = format!("repos/{}/pulls", self.repo);
-        let fields = [
-            format!("head={head}"),
-            format!("base={base}"),
-            format!("title={title}"),
-            format!("body={body}"),
-        ];
-        let mut args: Vec<&str> = vec!["-X", "POST", &path];
-        for f in &fields {
-            args.push("-f");
-            args.push(f);
-        }
+        let fields = |body: &str| {
+            [
+                format!("head={head}"),
+                format!("base={base}"),
+                format!("title={title}"),
+                format!("body={body}"),
+            ]
+        };
+        let call = |fields: &[String], draft: bool| {
+            let mut args: Vec<&str> = vec!["-X", "POST", &path];
+            for f in fields {
+                args.push("-f");
+                args.push(f);
+            }
+            if draft {
+                args.extend(["-F", "draft=true"]);
+            }
+            self.api(&args)
+        };
         if draft {
-            let mut with_draft = args.clone();
-            with_draft.extend(["-F", "draft=true"]);
-            match self.api(&with_draft) {
-                Ok(v) => return Ok((parse_pr(v)?, true)),
+            match call(&fields(body), true) {
+                Ok(v) => return Ok(Opened::Pr(parse_pr(v)?, true)),
                 Err(e)
                     if e.to_string()
                         .contains("Draft pull requests are not supported") => {}
                 Err(e) => return Err(e),
             }
+            let Some(regular) = regular_body else {
+                return Ok(Opened::DraftsUnsupported);
+            };
+            return Ok(Opened::Pr(parse_pr(call(&fields(regular), false)?)?, false));
         }
-        Ok((parse_pr(self.api(&args)?)?, false))
+        Ok(Opened::Pr(parse_pr(call(&fields(body), false)?)?, false))
     }
+}
+
+/// What `create_pr` did: opened a PR (a draft when the flag says so), or
+/// nothing, because the repository doesn't allow drafts and a regular PR
+/// wasn't allowed.
+pub enum Opened {
+    Pr(Pr, bool),
+    DraftsUnsupported,
 }
 
 fn parse_pr(v: Value) -> Result<Pr> {
@@ -320,8 +340,8 @@ fn parse_pr(v: Value) -> Result<Pr> {
 }
 
 /// The hidden marker on what EO Mini posts (plan §7).
-pub fn marker(project_id: &str, key: &str, nonce: &str) -> String {
-    format!("<!-- eom:{project_id}:{key}:{nonce} -->")
+pub fn marker(project_id: &str, key: &str, marker_id: &str) -> String {
+    format!("<!-- eom:{project_id}:{key}:{marker_id} -->")
 }
 
 /// Keeps the newest run of each check (by name, and by the app that ran it
