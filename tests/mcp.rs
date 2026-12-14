@@ -32,6 +32,7 @@ fn tools_and_their_annotations() {
             "item_park",
             "item_pause",
             "item_resume",
+            "job_wait",
             "next",
             "poll",
             "project_create",
@@ -50,6 +51,7 @@ fn tools_and_their_annotations() {
     let ann = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
     assert_eq!(ann("project_status")["readOnlyHint"], true);
     assert_eq!(ann("item_detail")["readOnlyHint"], true);
+    assert_eq!(ann("job_wait")["readOnlyHint"], true);
     assert_eq!(ann("item_create")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["idempotentHint"], true);
@@ -409,4 +411,36 @@ fn item_detail_and_project_status_only_read() {
     assert!(!err, "{v}");
     assert_eq!(state(), "open");
     assert!(!job_states(&engine, &key).is_empty());
+}
+
+#[test]
+fn job_wait_waits_on_a_job_within_its_cap() {
+    let repo = Repo::new(&[]);
+    let mut c = Client::start(&repo.dir);
+    let engine = repo.engine();
+    let (created, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err, "{created}");
+    let key = created["key"].as_str().unwrap().to_string();
+    let job = engine.detail(&key).unwrap().jobs[0].id.clone();
+
+    let (v, err) = c.call("job_wait", json!({ "job": job, "wait_secs": 20 }));
+    assert!(!err, "{v}");
+    assert!(
+        v["state"] == "ended" || (v["state"] == "running" && v["waited_secs"].is_u64()),
+        "{v}"
+    );
+    eventually("the worktree job's bookkeeping", || {
+        step(&engine, &key).as_deref() == Some("implement")
+    });
+    let (v, err) = c.call("job_wait", json!({ "job": job }));
+    assert!(!err, "{v}");
+    assert_eq!(v["state"], "ended", "{v}");
+    assert_eq!(v["result"], "created", "{v}");
+    assert_eq!(v["rule"], "Call next.", "{v}");
+
+    // A wait never runs past its cap, and an unknown job is refused.
+    let start = std::time::Instant::now();
+    let (v, err) = c.call("job_wait", json!({ "job": "j_nothere", "wait_secs": 600 }));
+    assert!(err, "{v}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }

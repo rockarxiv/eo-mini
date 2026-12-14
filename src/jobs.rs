@@ -27,6 +27,11 @@ use crate::store::Store;
 /// tools stop a command after a minute or two; this stays under that.
 pub const WAIT_DEFAULT: Duration = Duration::from_secs(50);
 
+/// How long the `job_wait` MCP tool waits by default, and at most. Hosts end
+/// an MCP call after about a minute; this stays well under that.
+pub const TOOL_WAIT_DEFAULT: Duration = Duration::from_secs(30);
+pub const TOOL_WAIT_MAX: Duration = Duration::from_secs(45);
+
 pub fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("jobs")
 }
