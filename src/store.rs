@@ -756,7 +756,9 @@ impl Store {
                     (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
                     (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done'),
                     i.watcher_parked_at IS NOT NULL,
-                    i.paused_at IS NOT NULL
+                    i.paused_at IS NOT NULL,
+                    (SELECT group_concat(bi.key, ', ') FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
+                     WHERE b.item_id = i.id AND bi.state = 'done' AND bi.outcome != 'success')
              FROM items i
              WHERE i.state IN ('open', 'blocked')
              ORDER BY i.id",
@@ -769,8 +771,13 @@ impl Store {
             let blockers: i64 = r.get(8)?;
             let parked: bool = r.get(9)?;
             let paused: bool = r.get(10)?;
+            let failed: Option<String> = r.get(11)?;
             let waiting_on = if paused {
                 "you: it's paused; resume it to carry on".to_string()
+            } else if let (true, 0, Some(f)) = (state == "blocked", blockers, &failed) {
+                format!(
+                    "you: {f} ended without success; start it anyway (item_unblock) or cancel it"
+                )
             } else if state == "blocked" {
                 format!("{blockers} other item(s) to finish")
             } else if let Some(d) = decision {

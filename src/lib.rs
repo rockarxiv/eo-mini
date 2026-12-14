@@ -44,6 +44,7 @@ pub mod snapshot;
 pub mod store;
 pub mod templates;
 pub mod timer;
+pub mod unblock;
 pub mod update;
 pub mod validate;
 pub mod wait;

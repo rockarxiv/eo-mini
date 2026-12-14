@@ -1184,6 +1184,11 @@ impl Engine {
             )
         } else if item.parked {
             format!("the person: it has no route for its last result; `eom log {key}` shows it")
+        } else if item.state == "blocked" && !self.held_on(item.id)?.is_empty() {
+            format!(
+                "the person: {} ended without success. Ask them whether to start {key} anyway (item_unblock with their words) or cancel it (item_cancel)",
+                self.held_on(item.id)?.join(", ")
+            )
         } else if item.state == "blocked" {
             "other items to finish".to_string()
         } else {
