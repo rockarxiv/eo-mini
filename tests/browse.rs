@@ -115,6 +115,9 @@ fn item_timeline_pages_newest_first_and_cuts_long_values() {
         })
         .unwrap()
         .key;
+    // Let the worktree job finish first, so the notes below are the newest
+    // events on slow machines too.
+    wait_for_step(&engine, &key, "look");
     let id = engine.item(&key).unwrap().id;
     let long = "x".repeat(50_000);
     for n in 0..5 {
