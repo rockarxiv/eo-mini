@@ -272,6 +272,8 @@ fn an_item_opens_a_draft_pr_and_later_laps_push_to_it() {
     let (kind, result, payload) = latest(&engine, &key);
     assert_eq!(kind, "handoff", "{payload}");
     assert_eq!(result, "pushed_draft", "{payload}");
+    // The entry has the PR's head after the push, not before it.
+    assert_eq!(payload["entry"]["pr_head"], json!(verified2), "{payload}");
 
     // Nothing new: the PR is left alone.
     decide(&engine, &key, "again");
@@ -346,6 +348,32 @@ fn a_collaborators_push_and_the_base_branch_are_merged_in_first() {
         2,
         "{synced}"
     );
+}
+
+#[test]
+fn a_worktree_from_a_newer_base_than_the_rules_is_noted() {
+    let (repo, gh) = project();
+    // main moved on at the remote; the local main, where the rules are read,
+    // hasn't fetched it yet.
+    let newer = gh.push_commit("main", &[("later.txt", "later\n")], "Later");
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    let rules_from = engine.item(&key).unwrap().base_commit.unwrap();
+    wait_for_step(&engine, &key, "implement");
+    assert_eq!(engine.item(&key).unwrap().base_commit, Some(newer.clone()));
+    let moved: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT data FROM events WHERE kind = 'base_moved' AND item_id = (SELECT id FROM items WHERE key = ?1)",
+            [&key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let moved: Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(moved["branched_from"], json!(newer), "{moved}");
+    assert_eq!(moved["rules_from"], json!(rules_from), "{moved}");
 }
 
 #[test]

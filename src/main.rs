@@ -191,6 +191,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show an item's decisions: what EO Mini asked, what the person was
+    /// shown, and what they chose, in their words.
+    Decisions {
+        /// The item, like EOM-12.
+        item: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the Claude Code permission rules EO Mini proposes here, the
     /// project's worktree folder among them.
     Permissions {
@@ -709,10 +717,10 @@ fn fail(e: anyhow::Error) -> ExitCode {
     ExitCode::from(exit::UNUSABLE as u8)
 }
 
-/// The stack `eom` runs its commands on. A debug build's command dispatch
-/// needs about a megabyte, which is all a Windows main thread gets, so the
-/// work runs on a thread of its own with room to spare.
-const STACK: usize = 16 * 1024 * 1024;
+/// Stack for the thread that runs the command. `run` is one large match, and
+/// in a debug build its frame outgrows Windows' 1 MiB main-thread stack, so
+/// it runs on a thread with the stack Linux gives its main thread.
+const STACK: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
     match std::thread::Builder::new()
@@ -720,9 +728,8 @@ fn main() -> ExitCode {
         .stack_size(STACK)
         .spawn(run)
     {
-        // A panic was printed already; exit as a panicking main would.
-        Ok(t) => t.join().unwrap_or(ExitCode::from(101)),
-        Err(_) => run(),
+        Ok(h) => h.join().unwrap_or(ExitCode::FAILURE),
+        Err(e) => fail(e.into()),
     }
 }
 
@@ -1113,6 +1120,28 @@ fn run() -> ExitCode {
                         }
                         if let Some(next) = &page.next_cursor {
                             println!("Older calls: add --before {next}.");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Decisions { item, json } => {
+            let found = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| s.decisions_of(&item));
+            match found {
+                Ok(ds) => {
+                    if json {
+                        print_json(&ds);
+                    } else if ds.is_empty() {
+                        println!("{item} has had no decisions.");
+                    } else {
+                        for d in &ds {
+                            println!("{}", commands::decision_lines(d));
                         }
                     }
                     ExitCode::SUCCESS

@@ -167,3 +167,60 @@ fn secrets_are_redacted_and_long_texts_cut() {
         .unwrap();
     assert_eq!(pruned, 1);
 }
+
+#[test]
+fn a_decision_keeps_what_was_asked_and_what_the_person_was_shown() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let mut c = Client::start_as(&repo.dir, "claude-code");
+    let (created, err) = c.call(
+        "item_create",
+        json!({ "title": "Hold it", "pipeline": "hold" }),
+    );
+    assert!(!err, "{created}");
+    let mut asked = json!(null);
+    eventually("the person to be asked", || {
+        let (v, _) = c.call("next", json!({}));
+        let found = v["kind"] == "needs_person";
+        if found {
+            asked = v;
+        }
+        found
+    });
+    assert!(
+        asked["rule"].as_str().unwrap().contains("pass as shown"),
+        "{asked}"
+    );
+    let id = asked["decision_id"].as_str().unwrap().to_string();
+    let (d, err) = c.call(
+        "decide",
+        json!({
+            "decision_id": id,
+            "result": "keep",
+            "quote": "keep it",
+            "shown": "APP-1's worktree is ready. Keep it or abandon it?",
+        }),
+    );
+    assert!(!err, "{d}");
+
+    let ds = engine.store.decisions_of("APP-1").unwrap();
+    assert_eq!(ds.len(), 1);
+    let d = &ds[0];
+    assert_eq!(d.relayed.as_ref().unwrap()["question"], asked["question"]);
+    assert_eq!(
+        d.shown.as_deref(),
+        Some("APP-1's worktree is ready. Keep it or abandon it?")
+    );
+    assert_eq!(d.quote.as_deref(), Some("keep it"));
+    let out = text(&eom(&repo.dir, &["decisions", "APP-1"]));
+    for part in [
+        "asked: ",
+        "shown: APP-1's worktree is ready",
+        "chose: keep (by mcp)",
+        "their words: keep it",
+    ] {
+        assert!(out.contains(part), "{part} missing from:\n{out}");
+    }
+    let log = text(&eom(&repo.dir, &["log", "APP-1"]));
+    assert!(log.contains("\"shown\":\"APP-1's worktree"), "{log}");
+}
