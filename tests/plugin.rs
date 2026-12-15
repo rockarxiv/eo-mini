@@ -625,7 +625,12 @@ fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_comma
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    let not_tools = ["blocked_by", "default_pipeline", "no_project"];
+    let not_tools = [
+        "blocked_by",
+        "default_pipeline",
+        "no_project",
+        "ask_before_push",
+    ];
     for span in body.split('`').skip(1).step_by(2) {
         let looks_like_a_tool =
             span.contains('_') && span.chars().all(|c| c.is_ascii_lowercase() || c == '_');

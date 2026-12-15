@@ -48,13 +48,11 @@ steps:
 
   - id: publish
     kind: script
-    run: eom:publish@2                   # scan; push the verified commit; open a draft PR if the branch never had one
+    run: eom:publish@3                   # scan; push the verified commit; open a PR, ready for review, if the branch never had one
     routes:
-      opened: mark-ready
-      opened_regular: reply-pr           # no drafts here, and you said a regular PR is fine; it's open for review
-      drafts_unsupported: no-drafts      # no drafts here: you decide before a regular PR opens
-      pushed_draft: mark-ready           # the PR is still a draft
-      unchanged_draft: mark-ready        # nothing new, and the PR is still a draft
+      opened: request-reviewers
+      pushed_draft: mark-ready           # someone made the PR a draft on GitHub; taking it out is yours
+      unchanged_draft: mark-ready
       pushed: reply-pr
       unchanged: reply-pr                # nothing new to push, but approved replies may be pending
       remote_changed: sync               # someone pushed to the branch meanwhile
@@ -65,15 +63,20 @@ steps:
       failed: needs-attention
       cycles_exhausted: needs-attention
 
-  - id: no-drafts
+  - id: request-reviewers
+    kind: script
+    run: eom:request-reviewers@1         # the repository's reviewers, kept on this computer, never in the repository
+    routes: { requested: reply-pr, none: reply-pr, ask: choose-reviewers, failed: needs-attention }
+
+  - id: choose-reviewers
     kind: person
-    question: "This repository doesn't allow draft pull requests, and the branch is pushed. Open a regular PR, which asks for review straight away?"
-    results: [regular_pr, rework, abandon]
-    routes: { regular_pr: publish, rework: implement, abandon: abandoned }
+    question: "The pull request is open. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
+    results: [reviewers, no_reviewers]   # `reviewers` carries the logins as the answer
+    routes: { reviewers: request-reviewers, no_reviewers: request-reviewers }
 
   - id: mark-ready
     kind: person
-    question: "The draft PR is up. Mark it ready for review?"
+    question: "The PR is a draft on GitHub. Mark it ready for review?"
     results: [ready, rework, abandon]
     routes: { ready: ready-pr, rework: implement, abandon: abandoned }
 

@@ -8,6 +8,11 @@
 //! A regular PR it opens answers `opened_regular`. `publish@1` keeps its
 //! silent fallback for the items already on it.
 //!
+//! `eom:publish@3` opens a regular PR, ready for review, with no draft and
+//! nothing for the person to mark ready. A PR someone turned into a draft on
+//! GitHub still answers `pushed_draft` or `unchanged_draft`, since taking it
+//! out of draft is theirs to decide.
+//!
 //! It never pushes anything but the last verified commit, only as a
 //! fast-forward, and never opens a second PR for a branch that had one. Before
 //! a push it scans what the push would add that isn't on the remote yet,
@@ -33,6 +38,13 @@ pub fn run(input: &Input) -> Output {
 
 pub fn run_v2(input: &Input) -> Output {
     match publish(input, 2) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+pub fn run_v3(input: &Input) -> Output {
+    match publish(input, 3) {
         Ok(out) => out,
         Err(e) => Output::failed(format!("{e:#}"), json!({})),
     }
@@ -166,7 +178,8 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 .nonce
                 .clone()
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
-            let body = pr_body(input, remote, &marker_id, true);
+            let as_draft = version < 3;
+            let body = pr_body(input, remote, &marker_id, as_draft);
             let regular = pr_body(input, remote, &marker_id, false);
             let fallback = match version {
                 1 => Some(body.as_str()),
@@ -177,7 +190,7 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 &remote.base_branch,
                 &input.item.title,
                 &body,
-                true,
+                as_draft,
                 fallback,
             )? {
                 Opened::Pr(pr, draft) => (pr, draft),
@@ -188,14 +201,14 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                     return Ok(Output::ok("drafts_unsupported", entry));
                 }
             };
-            if !draft {
+            if !draft && as_draft {
                 entry["note"] = json!(
                     "This repository doesn't allow draft PRs, so EO Mini opened a regular one."
                 );
             }
             entry["nonce"] = json!(marker_id);
             (
-                if version >= 2 && !draft {
+                if version == 2 && !draft {
                     "opened_regular"
                 } else {
                     "opened"

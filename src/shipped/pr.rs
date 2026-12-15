@@ -1,6 +1,8 @@
 //! The small PR scripts: `eom:ready-pr@1` marks the PR ready for review,
 //! `eom:reopen-pr@1` reopens a closed one, and `eom:pr-state@1` reads its
 //! state while the item waits at a person step (plan §5).
+//! `eom:request-reviewers@1` asks the repository's reviewers to review the
+//! PR, or answers `ask` when the person hasn't said who they are yet.
 
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -85,6 +87,56 @@ pub fn state(input: &Input) -> Output {
         let (gh, n, _) = gh_and_number(input)?;
         let pr = gh.pr(n)?;
         Ok(Output::ok("checked", entry(&pr)))
+    };
+    go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
+}
+
+/// `eom:request-reviewers@1`: asks the reviewers the person chose for this
+/// repository to review the item's PR. `ask` when they haven't chosen yet,
+/// `none` when they chose nobody. The PR's own author (the account `gh` is
+/// signed in as) is left out, since GitHub refuses it.
+pub fn request_reviewers(input: &Input) -> Output {
+    let go = || -> Result<Output> {
+        let (gh, n, remote) = gh_and_number(input)?;
+        let Some(chosen) = remote.reviewers.as_ref() else {
+            return Ok(Output::ok(
+                "ask",
+                json!({ "pr_number": n, "why": "Nobody has said yet who reviews pull requests in this repository." }),
+            ));
+        };
+        if chosen.is_empty() {
+            return Ok(Output::ok(
+                "none",
+                json!({ "pr_number": n, "reviewers": [] }),
+            ));
+        }
+        let me = gh.login().unwrap_or_default();
+        let asked: Vec<String> = chosen
+            .iter()
+            .filter(|r| !r.eq_ignore_ascii_case(&me))
+            .cloned()
+            .collect();
+        let skipped: Vec<&String> = chosen
+            .iter()
+            .filter(|r| r.eq_ignore_ascii_case(&me))
+            .collect();
+        if asked.is_empty() {
+            return Ok(Output::ok(
+                "none",
+                json!({ "pr_number": n, "reviewers": [], "skipped": skipped,
+                        "note": "The only reviewer chosen is the PR's own author, whom GitHub can't ask." }),
+            ));
+        }
+        if let Err(e) = gh.request_reviewers(n, &asked) {
+            bail!(
+                "GitHub wouldn't ask {} to review PR #{n}: {e:#}. Fix the repository's reviewers (repo_update, or eom repo update --reviewers), then retry.",
+                asked.join(", ")
+            );
+        }
+        Ok(Output::ok(
+            "requested",
+            json!({ "pr_number": n, "reviewers": asked, "skipped": skipped }),
+        ))
     };
     go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
 }
