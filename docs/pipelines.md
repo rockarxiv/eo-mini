@@ -83,6 +83,8 @@ When a job fails and the step routes `failed` to a person step, the driver reads
 
 An action (`eom/actions/<name>.yaml`) is what an agent step asks for: its results, the brief, and the JSON Schema the answer must match. A project action replaces the shipped one of the same name.
 
+A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the project's test command, or where to find one) and `{{untrusted}}`. The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run the project's whole test suite before it submits, and to say which tests it couldn't run (no network in a Codex sandbox, say). The shipped `review` also asks the reviewer to flag anything public that is removed, renamed or changed in a way existing users would notice.
+
 | Code | Rule |
 |---|---|
 | `action-parse` | The file is YAML in the action format. |
