@@ -618,7 +618,23 @@ fn fail(e: anyhow::Error) -> ExitCode {
     ExitCode::from(exit::UNUSABLE as u8)
 }
 
+/// Stack for the thread that runs the command. `run` is one large match, and
+/// in a debug build its frame outgrows Windows' 1 MiB main-thread stack, so
+/// it runs on a thread with the stack Linux gives its main thread.
+const STACK: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("eom".into())
+        .stack_size(STACK)
+        .spawn(run)
+    {
+        Ok(h) => h.join().unwrap_or(ExitCode::FAILURE),
+        Err(e) => fail(e.into()),
+    }
+}
+
+fn run() -> ExitCode {
     let cli = Cli::parse();
     if let Err(msg) = contract::check(cli.contract_range.as_deref()) {
         eprintln!("eom: {msg}");
