@@ -69,7 +69,7 @@ impl CommitsConfig {
 }
 
 fn default_pipeline() -> String {
-    "minimal".to_string()
+    "delivery".to_string()
 }
 
 /// The verify options in `project.yaml` (plan §7).

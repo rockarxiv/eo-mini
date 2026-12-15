@@ -198,7 +198,14 @@ fn open(row: &RepoRow, first: bool) -> Result<RepoCtx> {
 /// the shipped defaults.
 pub fn settings_config(row: &RepoRow) -> Result<ProjectConfig> {
     let mut c = ProjectConfig::parse(&format!("base_branch: {}\n", yaml_str(&row.base_branch)))?;
-    if let Some(p) = &row.settings.default_pipeline {
+    // `minimal` was shipped until December 2026; a repository that chose it
+    // runs `delivery`, the only shipped pipeline now.
+    if let Some(p) = row
+        .settings
+        .default_pipeline
+        .as_ref()
+        .filter(|p| *p != "minimal")
+    {
         c.default_pipeline = p.clone();
     }
     c.test_cmd = row.settings.test_cmd.clone();

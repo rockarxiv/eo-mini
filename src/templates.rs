@@ -1,6 +1,5 @@
 //! The pipelines and actions EO Mini ships, built into the binary.
 
-pub const MINIMAL: &str = include_str!("../templates/pipelines/minimal.yaml");
 pub const DELIVERY: &str = include_str!("../templates/pipelines/delivery.yaml");
 
 pub const ACTION_IMPLEMENT: &str = include_str!("../templates/actions/implement.yaml");
@@ -9,7 +8,9 @@ pub const ACTION_PLAN_COMMENT_RESPONSE: &str =
     include_str!("../templates/actions/plan_comment_response.yaml");
 
 /// Every shipped pipeline, by file name.
-pub const PIPELINES: &[(&str, &str)] = &[("minimal.yaml", MINIMAL), ("delivery.yaml", DELIVERY)];
+/// `delivery` is the only one: work ends in a pull request, so it isn't
+/// left on a local branch.
+pub const PIPELINES: &[(&str, &str)] = &[("delivery.yaml", DELIVERY)];
 
 /// Every shipped action, by file name.
 pub const ACTIONS: &[(&str, &str)] = &[
@@ -44,4 +45,18 @@ pub fn delivery_with_approve_push() -> String {
   - id: publish\n",
         1,
     )
+}
+
+/// Every shipped pipeline and action, by its path under `eom/`, as `eom
+/// init` writes them (`delivery.yaml` without `approve-push`).
+pub fn files() -> Vec<(String, &'static str)> {
+    PIPELINES
+        .iter()
+        .map(|(f, s)| (format!("pipelines/{f}"), *s))
+        .chain(
+            INIT_ACTIONS
+                .iter()
+                .map(|(f, s)| (format!("actions/{f}"), *s)),
+        )
+        .collect()
 }

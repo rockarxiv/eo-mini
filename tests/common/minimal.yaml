@@ -1,4 +1,5 @@
-# The local pipeline: worktree, implement, review, done, on a local branch.
+# A local pipeline for the tests: worktree, implement, review, done, on a
+# local branch. EO Mini shipped it as minimal.yaml until December 2026.
 # Steps run in the order listed. A route to an earlier step is a backward move;
 # `eom validate` explains the rules (docs/pipelines.md).
 name: Minimal

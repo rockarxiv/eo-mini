@@ -73,6 +73,14 @@ pub const FILES: &[(&str, &str)] = &[
         ".agents/skills/eom-scripts/agents/openai.yaml",
         include_str!("../codex/skills/eom-scripts/agents/openai.yaml"),
     ),
+    (
+        ".agents/skills/eom-update/SKILL.md",
+        include_str!("../codex/skills/eom-update/SKILL.md"),
+    ),
+    (
+        ".agents/skills/eom-update/agents/openai.yaml",
+        include_str!("../codex/skills/eom-update/agents/openai.yaml"),
+    ),
 ];
 
 /// The Codex agent for a role, if EO Mini ships one.

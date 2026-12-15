@@ -110,7 +110,7 @@ fn init_writes_the_project_and_validates() {
     let repo = env.init();
     for f in [
         "eom/project.yaml",
-        "eom/pipelines/minimal.yaml",
+        "eom/pipelines/delivery.yaml",
         "eom/actions/implement.yaml",
         "eom/actions/review.yaml",
     ] {
@@ -130,14 +130,14 @@ fn init_twice_keeps_the_files() {
     let env = Env::new();
     let repo = env.init();
     let before = std::fs::read_to_string(repo.join("eom/project.yaml")).unwrap();
-    std::fs::write(repo.join("eom/pipelines/minimal.yaml"), "# mine\n").unwrap();
+    std::fs::write(repo.join("eom/pipelines/delivery.yaml"), "# mine\n").unwrap();
     let out = env.eom(&repo, &["init", "--yes"]);
     assert_eq!(
         std::fs::read_to_string(repo.join("eom/project.yaml")).unwrap(),
         before
     );
     assert_eq!(
-        std::fs::read_to_string(repo.join("eom/pipelines/minimal.yaml")).unwrap(),
+        std::fs::read_to_string(repo.join("eom/pipelines/delivery.yaml")).unwrap(),
         "# mine\n"
     );
     let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
@@ -150,7 +150,7 @@ fn init_twice_keeps_the_files() {
 fn validate_names_a_dropped_route() {
     let env = Env::new();
     let repo = env.init();
-    let path = repo.join("eom/pipelines/minimal.yaml");
+    let path = repo.join("eom/pipelines/delivery.yaml");
     let src = std::fs::read_to_string(&path).unwrap();
     let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&src).unwrap();
     let implement = v["steps"]
@@ -183,7 +183,7 @@ fn validate_names_a_dropped_route() {
 fn validate_names_a_backward_move_without_cycles_exhausted() {
     let env = Env::new();
     let repo = env.init();
-    let path = repo.join("eom/pipelines/minimal.yaml");
+    let path = repo.join("eom/pipelines/delivery.yaml");
     let src = std::fs::read_to_string(&path).unwrap();
     let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&src).unwrap();
     let review = v["steps"]
@@ -337,4 +337,44 @@ fn init_pushes_without_asking_unless_told_to_ask() {
     assert_eq!(code(&out), 0, "{}", text(&out));
     let delivery = std::fs::read_to_string(repo.join("eom/pipelines/delivery.yaml")).unwrap();
     assert!(delivery.contains("id: approve-push"), "{delivery}");
+}
+
+#[test]
+fn init_writes_only_delivery_and_template_shows_what_it_wrote() {
+    let env = Env::new();
+    let repo = env.init();
+    assert!(!repo.join("eom/pipelines/minimal.yaml").exists());
+    let project = std::fs::read_to_string(repo.join("eom/project.yaml")).unwrap();
+    assert!(project.contains("default_pipeline: delivery"), "{project}");
+
+    let out = env.eom(&repo, &["template", "list"]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let listed = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        listed.lines().any(|l| l == "pipelines/delivery.yaml"),
+        "{listed}"
+    );
+    assert!(!listed.contains("minimal"), "{listed}");
+    for file in listed.lines() {
+        let out = env.eom(&repo, &["template", "show", file]);
+        assert_eq!(code(&out), 0, "{}", text(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            std::fs::read_to_string(repo.join("eom").join(file)).unwrap(),
+            "{file} is what eom init wrote"
+        );
+    }
+    let out = env.eom(
+        &repo,
+        &[
+            "template",
+            "show",
+            "pipelines/delivery.yaml",
+            "--ask-before-push",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("id: approve-push"));
+    let out = env.eom(&repo, &["template", "show", "pipelines/minimal.yaml"]);
+    assert_ne!(code(&out), 0);
+    assert!(text(&out).contains("eom template list"), "{}", text(&out));
 }

@@ -24,9 +24,8 @@ An EO Mini project is a set of repositories with one item list. Each repository 
 
 Before or right after you file an item, tell the person in a line how it will end, using `project_read`'s line for the pipeline the item runs (`default_pipeline` unless you pass another):
 
-- `minimal` ends in a local branch; nothing is pushed.
 - `delivery` pushes without asking and ends in a pull request on the repository's GitHub repository, ready for review, then the PR watch; it asks before each push only where the person asked for that (`ask_before_push`). The first pull request in a repository asks the person who should review that repository's pull requests; `project_read` shows `reviewers` as null until then. If the person names reviewers (or says nobody) while filing work, set them with `repo_update` and their words as `quote`, so EO Mini doesn't ask.
-- Any other pipeline: say what `project_read`'s line says.
+- Any other pipeline: say what `project_read`'s line says. A repository may still have `minimal`, a local pipeline EO Mini shipped until December 2026; its work stays on a local branch and nothing is pushed.
 
 ## Changing projects
 

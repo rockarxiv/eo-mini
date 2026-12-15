@@ -404,7 +404,7 @@ pub struct RepoAddParams {
     /// Defaults to the repository's default branch.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// For a repository without eom/: the pipeline items use when none is named (minimal or delivery).
+    /// For a repository without eom/: the pipeline items use when none is named (delivery, the only shipped one).
     #[serde(default)]
     pub default_pipeline: Option<String>,
     /// For a repository without eom/: the command that runs its tests.
@@ -477,7 +477,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts, projects or setup. Leave it out for the list.
+    /// drive, pipelines, scripts, projects, setup or update. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -508,6 +508,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "setup",
         "Setting EO Mini up: a project with several repositories, the worktree folder, Codex's scheduled tick.",
         include_str!("../codex/skills/eom-setup/SKILL.md"),
+    ),
+    (
+        "update",
+        "Updating EO Mini and merging its new pipelines into each repository's eom/.",
+        include_str!("../plugin/skills/eom-update/SKILL.md"),
     ),
 ];
 

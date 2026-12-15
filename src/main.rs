@@ -273,11 +273,34 @@ enum Command {
         #[command(subcommand)]
         command: ScriptCommand,
     },
+    /// The pipelines and actions this eom ships, for comparing with a
+    /// repository's eom/ after an update.
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
     /// Run one shipped script, reading its input on stdin (jobs use this).
     #[command(hide = true)]
     ScriptRun {
         /// The script and its version, like worktree@1.
         script: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// List the shipped files, by their path under eom/.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one shipped file as `eom init` would write it today.
+    Show {
+        /// Its path under eom/, like pipelines/delivery.yaml or actions/implement.yaml.
+        file: String,
+        /// For pipelines/delivery.yaml: the version with `approve-push`, which asks before each push.
+        #[arg(long)]
+        ask_before_push: bool,
     },
 }
 
@@ -1617,6 +1640,46 @@ fn main() -> ExitCode {
             }
         }
 
+        Command::Template { command } => match command {
+            TemplateCommand::List { json } => {
+                let files = eom::templates::files();
+                if json {
+                    print_json(&files.iter().map(|(f, _)| f).collect::<Vec<_>>());
+                } else {
+                    for (f, _) in &files {
+                        println!("{f}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            TemplateCommand::Show {
+                file,
+                ask_before_push,
+            } => {
+                let file = file.trim_start_matches("eom/").replace('\\', "/");
+                if ask_before_push && file != "pipelines/delivery.yaml" {
+                    return fail(anyhow::anyhow!(
+                        "--ask-before-push is only for pipelines/delivery.yaml"
+                    ));
+                }
+                match eom::templates::files()
+                    .into_iter()
+                    .find(|(f, _)| *f == file)
+                {
+                    Some(_) if ask_before_push => {
+                        print!("{}", eom::templates::delivery_with_approve_push());
+                        ExitCode::SUCCESS
+                    }
+                    Some((_, src)) => {
+                        print!("{src}");
+                        ExitCode::SUCCESS
+                    }
+                    None => fail(anyhow::anyhow!(
+                        "EO Mini ships no {file}; `eom template list` lists what it ships"
+                    )),
+                }
+            }
+        },
         Command::Script { command } => {
             let project = match commands::require_project(&cwd) {
                 Ok(p) => p,

@@ -1,4 +1,4 @@
-//! Every validator rule, run against minimal.yaml, delivery.yaml and broken copies of both.
+//! Every validator rule, run against delivery.yaml, the tests' local minimal.yaml, and broken copies of both.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,7 @@ fn doc(src: &str) -> Value {
 }
 
 fn minimal() -> Value {
-    doc(templates::MINIMAL)
+    doc(include_str!("common/minimal.yaml"))
 }
 
 fn delivery() -> Value {
@@ -814,7 +814,7 @@ fn write_eom_dir(root: &std::path::Path) -> std::path::PathBuf {
         "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_cmd: cargo test\n",
     )
     .unwrap();
-    std::fs::write(eom.join("pipelines/minimal.yaml"), templates::MINIMAL).unwrap();
+    std::fs::write(eom.join("pipelines/delivery.yaml"), templates::DELIVERY).unwrap();
     eom
 }
 
@@ -841,12 +841,12 @@ fn project_directory() {
 
     std::fs::write(
         eom.join("project.yaml"),
-        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_cmd: cargo test\ndefault_pipeline: delivery\n",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_cmd: cargo test\ndefault_pipeline: minimal\n",
     )
     .unwrap();
     assert!(validate::validate_project_dir(&eom, tmp.path()).has_code("default-pipeline"));
 
-    std::fs::remove_file(eom.join("pipelines/minimal.yaml")).unwrap();
+    std::fs::remove_file(eom.join("pipelines/delivery.yaml")).unwrap();
     assert!(validate::validate_project_dir(&eom, tmp.path()).has_code("no-pipelines"));
 
     std::fs::remove_file(eom.join("project.yaml")).unwrap();
