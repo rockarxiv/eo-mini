@@ -605,3 +605,141 @@ fn the_release_command_line() {
     let out = eom(&repo.dir, &["release", "t_nope.1"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
 }
+
+// ---------------------------------------------------------------- the item's history
+
+#[test]
+fn the_reviewer_sees_every_earlier_round() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "Drop the old flag");
+
+    let t = spawned(&d.next(&engine), &key, "implement");
+    let first = engine.brief(&t).unwrap();
+    let text = first["instructions"].as_str().unwrap();
+    assert!(text.contains(eom::orders::NO_HISTORY), "{text}");
+    engine
+        .submit(
+            &t,
+            &json!({ "result": "done", "commit_message": "Drop the flag",
+                     "notes": "Warning: removing opensPullRequests breaks existing callers." }),
+        )
+        .unwrap();
+    let t = spawned(&d.next(&engine), &key, "review");
+    engine
+        .submit(
+            &t,
+            &json!({ "result": "changes_requested", "summary": "Close.",
+                     "changes": ["Keep the old name as an alias"] }),
+        )
+        .unwrap();
+    let t = spawned(&d.next(&engine), &key, "implement");
+    let b = engine.brief(&t).unwrap();
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("breaks existing callers"), "{text}");
+    engine
+        .submit(
+            &t,
+            &json!({ "result": "done", "commit_message": "Fix the test", "notes": "Fixed the test only." }),
+        )
+        .unwrap();
+
+    // The second review hears about the first round, not only the last one.
+    let t = spawned(&d.next(&engine), &key, "review");
+    let b = engine.brief(&t).unwrap();
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("Fixed the test only."), "{text}");
+    assert!(text.contains("breaks existing callers"), "{text}");
+    assert!(text.contains("- Keep the old name as an alias"), "{text}");
+    assert!(text.contains("implement → review (done)"), "{text}");
+    assert!(
+        text.contains("review → implement (changes_requested)"),
+        "{text}"
+    );
+    assert!(text.contains("removed or renamed"), "{text}");
+    // The template has the history in it, so it isn't sent twice.
+    assert!(b.get("history").is_none(), "{b}");
+    // The last round is "why you're here", not history too.
+    assert_eq!(text.matches("Fixed the test only.").count(), 1, "{text}");
+}
+
+#[test]
+fn an_older_action_file_still_gets_the_history() {
+    let repo = Repo::new(&[]);
+    let path = repo.dir.join("eom/actions/review.yaml");
+    let old = std::fs::read_to_string(&path).unwrap();
+    let start = old.find("  What happened on this item before").unwrap();
+    let end = old.find("  Also look for anything").unwrap();
+    std::fs::write(&path, format!("{}{}", &old[..start], &old[end..])).unwrap();
+    git(
+        &repo.dir,
+        &["commit", "-q", "-am", "an older review action"],
+    );
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+
+    let t = spawned(&d.next(&engine), &key, "implement");
+    engine
+        .submit(
+            &t,
+            &json!({ "result": "done", "commit_message": "x", "notes": "Heads up: slow." }),
+        )
+        .unwrap();
+    let t = spawned(&d.next(&engine), &key, "review");
+    engine
+        .submit(
+            &t,
+            &json!({ "result": "changes_requested", "summary": "s", "changes": ["Speed it up"] }),
+        )
+        .unwrap();
+    let t = spawned(&d.next(&engine), &key, "implement");
+    engine.submit(&t, &done()).unwrap();
+    let t = spawned(&d.next(&engine), &key, "review");
+    let b = engine.brief(&t).unwrap();
+    assert!(
+        !b["instructions"].as_str().unwrap().contains("Heads up"),
+        "{b}"
+    );
+    let h = b["history"]["text"].as_str().unwrap();
+    assert!(h.contains("Heads up: slow."), "{h}");
+    assert!(h.contains("- Speed it up"), "{h}");
+}
+
+#[test]
+fn the_implementer_is_told_to_run_the_whole_suite() {
+    let repo = Repo::new(&[]);
+    let yaml = repo.dir.join("eom/project.yaml");
+    let mut config =
+        eom::project::ProjectConfig::parse(&std::fs::read_to_string(&yaml).unwrap()).unwrap();
+    config.test_cmd = Some("make check".into());
+    std::fs::write(&yaml, eom::init::render_project_yaml(&config)).unwrap();
+    git(&repo.dir, &["commit", "-q", "-am", "a test command"]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let v = d.next(&engine);
+    assert!(
+        v["prompt"].as_str().unwrap().contains("whole test suite"),
+        "{v}"
+    );
+    let t = spawned(&v, &key, "implement");
+    let b = engine.brief(&t).unwrap();
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("whole test suite"), "{text}");
+    assert!(text.contains("`make check`"), "{text}");
+    assert!(text.contains("couldn't run"), "{text}");
+
+    // With no test command, the brief says where to find one.
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let t = spawned(&d.next(&engine), &key, "implement");
+    let text = engine.brief(&t).unwrap()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("names no test command"), "{text}");
+}
