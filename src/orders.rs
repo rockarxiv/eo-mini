@@ -228,7 +228,7 @@ const AGENT_JUDGES_WATCHER_RULE: &str = "Judge this failure. Read agent_may_deci
 fn worker_prompt(role: &str, tok: &str) -> String {
     let work = match role {
         "implementer" => {
-            "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you."
+            "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Run the project's whole test suite before you submit, and say in your notes which tests you couldn't run."
         }
         "reviewer" => "Review the change it names. Don't edit any file.",
         _ => "Read what it names. Don't edit any file.",
@@ -1478,6 +1478,7 @@ impl Engine {
             ("review_range", review_range),
             ("entry", entry_text.clone()),
             ("leftovers", leftovers),
+            ("test_cmd", test_cmd_text(ctx.config.test_cmd.as_deref())),
             ("untrusted", String::new()),
         ];
         // A brief with its own place for outside text gets the untrusted
@@ -2183,6 +2184,14 @@ fn split_untrusted(text: &str) -> (String, Option<String>) {
         .copied()
         .collect();
     (rest.join("\n"), Some(block))
+}
+
+/// How a brief names the project's test command (`{{test_cmd}}`).
+fn test_cmd_text(cmd: Option<&str>) -> String {
+    match cmd.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => format!("`{c}` (the project's test command)"),
+        None => "the project names no test command in eom/project.yaml, so use the one its README, CI or build files use".to_string(),
+    }
 }
 
 /// The most earlier entries a brief's `{{history}}` lists.
