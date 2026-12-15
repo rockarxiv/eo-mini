@@ -96,7 +96,7 @@ If `command -v eom` finds nothing, `~/.local/bin` isn't on the person's `PATH`. 
 
 ## 3. Connect Claude Code
 
-Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
+Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the `eom-update` skill for updating EO Mini and each repository's `eom/`, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini
@@ -116,7 +116,7 @@ cd <the repository>
 eom install --agent codex
 ```
 
-It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-pipelines` and `eom-scripts` skills to `.agents/skills/`. Running it again changes only what differs.
+It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-pipelines`, `eom-scripts` and `eom-update` skills to `.agents/skills/`. Running it again changes only what differs.
 
 Check: `eom doctor` in the repository says Codex starts `eom` with its tools approved, that the agents and skills match this eom, and whether Codex trusts the repository. Codex reads `.codex/config.toml` only in a project it trusts: if the doctor says it doesn't, tell the person to open the folder in Codex and trust it when asked. Don't edit `~/.codex/config.toml` for them. Codex starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says.
 
@@ -165,6 +165,8 @@ Tell the person, in plain words:
 
 ## Updating
 
+The easiest way is to ask your agent to update EO Mini. Its `eom-update` skill runs the commands below, then goes through each repository you drive with EO Mini and merges the new shipped pipelines and actions into its `eom/` folder, keeping your own changes, and shows you each change before writing it. EO Mini never rewrites `eom/` by itself. `eom template list` and `eom template show` print what this version ships, if you'd rather compare yourself. By hand:
+
 ```sh
 eom self-update
 claude plugin marketplace update eo-mini
@@ -177,7 +179,7 @@ claude plugin update eom@eo-mini
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`.
 2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: run `eom timer uninstall` if a timer was installed, delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-pipelines/` and `eom-scripts/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+3. In each repository: run `eom timer uninstall` if a timer was installed, delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-pipelines/`, `eom-scripts/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
 4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

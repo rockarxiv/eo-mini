@@ -133,13 +133,14 @@ fn self_update_across_a_schema_change_keeps_items_in_flight() {
     // schema 4 the item's pull request columns, schema 5 watch state, schema 6
     // replies, schema 7 the host runs, schema 8 the watcher's columns and
     // schema 9 the failure causes and agent offers, schema 10 the item's
-    // repository, schema 11 the approved commit, schema 12 the offers and
-    // schema 13 the pause.
+    // repository, schema 11 the approved commit, schema 12 the offers,
+    // schema 13 the pause, schema 14 the call log and schema 15 what was
+    // shown at decisions.
     let path = store_path(&repo);
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; ALTER TABLE items DROP COLUMN pr_state; ALTER TABLE items DROP COLUMN pr_branch; ALTER TABLE items DROP COLUMN watcher_parked_at; ALTER TABLE decisions DROP COLUMN watcher_reported_at; ALTER TABLE jobs DROP COLUMN cause; ALTER TABLE decisions DROP COLUMN agent_offer; ALTER TABLE items DROP COLUMN repo; ALTER TABLE items DROP COLUMN approved_commit; ALTER TABLE decisions DROP COLUMN watcher_offers; ALTER TABLE items DROP COLUMN paused_at; ALTER TABLE items DROP COLUMN paused_quote; DROP TABLE watches; DROP TABLE replies; DROP TABLE host_runs; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
+            "ALTER TABLE items DROP COLUMN pr_number; ALTER TABLE items DROP COLUMN pr_url; ALTER TABLE items DROP COLUMN pushed_commit; ALTER TABLE items DROP COLUMN pr_state; ALTER TABLE items DROP COLUMN pr_branch; ALTER TABLE items DROP COLUMN watcher_parked_at; ALTER TABLE decisions DROP COLUMN watcher_reported_at; ALTER TABLE jobs DROP COLUMN cause; ALTER TABLE decisions DROP COLUMN agent_offer; ALTER TABLE items DROP COLUMN repo; ALTER TABLE items DROP COLUMN approved_commit; ALTER TABLE decisions DROP COLUMN watcher_offers; ALTER TABLE items DROP COLUMN paused_at; ALTER TABLE items DROP COLUMN paused_quote; ALTER TABLE decisions DROP COLUMN relayed; ALTER TABLE decisions DROP COLUMN shown; DROP TABLE calls; DROP TABLE watches; DROP TABLE replies; DROP TABLE host_runs; DROP TABLE findings; DROP TABLE secrets; DROP TABLE announcements; DROP TABLE listeners; PRAGMA user_version = 1;",
         )
         .unwrap();
     }

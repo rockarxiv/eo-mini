@@ -161,6 +161,26 @@ pub struct TimelineParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CallsParams {
+    /// Only the calls about this item, like EOM-12. Leave out for every call.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Only the calls of this tool, like brief or submit.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// next_cursor from the page before, to read older calls.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Calls on one page: 20 unless you say, 200 at most.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// The whole stored arguments and reply of each call, not their first
+    /// 2,000 bytes.
+    #[serde(default)]
+    pub full: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NoteParams {
     /// The item, like EOM-12.
     pub item: String,
@@ -218,6 +238,11 @@ pub struct DecideParams {
     pub answer: Option<String>,
     /// The person's own words choosing this, quoted exactly.
     pub quote: String,
+    /// What you put to the person before they chose, in your own words: the
+    /// question, the choices and anything you summed up for them. Kept with
+    /// the decision for a later look at the run.
+    #[serde(default)]
+    pub shown: Option<String>,
     /// Only with `allow_finding`, and only when the person separately said
     /// yes to allowing the finding for every later item too: EO Mini adds it
     /// to eom/allowed-findings.yaml, which the person then commits.
@@ -404,7 +429,7 @@ pub struct RepoAddParams {
     /// Defaults to the repository's default branch.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// For a repository without eom/: the pipeline items use when none is named (minimal or delivery).
+    /// For a repository without eom/: the pipeline items use when none is named (delivery, the only shipped one).
     #[serde(default)]
     pub default_pipeline: Option<String>,
     /// For a repository without eom/: the command that runs its tests.
@@ -413,9 +438,12 @@ pub struct RepoAddParams {
     /// For a repository without eom/: the command that prepares a fresh checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
-    /// For a repository without eom/: push without asking first. Only when the person says so.
+    /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
-    pub push_without_asking: Option<bool>,
+    pub ask_before_push: Option<bool>,
+    /// Who reviews the pull requests EO Mini opens here: GitHub logins or org/team, as the person said; [] for nobody. Leave it out if they haven't said, and EO Mini asks them when it opens the first PR.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
     /// For a repository without eom/: run setup and tests outside the OS sandbox, on a machine that has none.
     #[serde(default)]
     pub no_sandbox: Option<bool>,
@@ -448,10 +476,17 @@ pub struct RepoUpdateParams {
     /// An empty string clears it.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
-    pub push_without_asking: Option<bool>,
+    pub ask_before_push: Option<bool>,
     #[serde(default)]
     pub no_sandbox: Option<bool>,
+    /// Who reviews the pull requests EO Mini opens in this repository, as the person said: GitHub logins or org/team; [] for nobody. Kept on this computer, never in the repository.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
+    /// Forget the reviewers, so EO Mini asks the person again at the next pull request.
+    #[serde(default)]
+    pub ask_reviewers_again: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -467,7 +502,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts, projects or setup. Leave it out for the list.
+    /// drive, pipelines, scripts, projects, setup or update. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -499,6 +534,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "Setting EO Mini up: a project with several repositories, the worktree folder, Codex's scheduled tick.",
         include_str!("../codex/skills/eom-setup/SKILL.md"),
     ),
+    (
+        "update",
+        "Updating EO Mini and merging its new pipelines into each repository's eom/.",
+        include_str!("../plugin/skills/eom-update/SKILL.md"),
+    ),
 ];
 
 #[derive(Clone)]
@@ -521,6 +561,8 @@ pub struct Server {
     bound: Arc<Mutex<Option<String>>>,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
+    /// Claude Code has the plugin installed with its agents, however `eom` started.
+    plugin_installed: bool,
     /// What `next` has told a Claude Code driver with no monitor so far.
     monitor_ask: Arc<Mutex<crate::listen::MonitorAsk>>,
     tool_router: ToolRouter<Server>,
@@ -551,6 +593,7 @@ impl Server {
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
+            plugin_installed: crate::claude::plugin_agents_installed(),
             monitor_ask: Arc::new(Mutex::new(crate::listen::MonitorAsk::Start)),
             tool_router: Self::tool_router(),
         }
@@ -660,6 +703,53 @@ impl Server {
         result(out)
     }
 
+    /// Logs a call in the project's call log, off the async thread and
+    /// without holding up the reply. Starts this run's `host_runs` row first
+    /// if the handshake couldn't (the session had no project then, or the
+    /// store was busy). Never fails the call.
+    fn log_call(
+        &self,
+        tool: String,
+        args: Value,
+        reply: Value,
+        at: i64,
+        duration_ms: i64,
+        is_error: bool,
+    ) {
+        if !self.set_up() {
+            return;
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(engine) = me.engine() else { return };
+            if me.run.lock().expect("run lock").is_none() {
+                let hello = me.hello.lock().expect("hello lock").clone();
+                if let Some(h) = hello
+                    && let Ok(id) = engine.record_host_run(&h, me.host.as_ref())
+                {
+                    *me.run.lock().expect("run lock") = Some(id);
+                }
+            }
+            let run = me.run.lock().expect("run lock").clone();
+            let driver = me
+                .driver
+                .lock()
+                .expect("driver lock")
+                .clone()
+                .or_else(|| me.watcher.lock().expect("watcher lock").clone());
+            let _ = engine.store.record_call(&crate::calls::Call {
+                at,
+                duration_ms,
+                tool: &tool,
+                run_id: run.as_deref(),
+                driver_id: driver.as_deref(),
+                args: &args,
+                reply: &reply,
+                is_error,
+            });
+        });
+    }
+
     /// Records the call for `eom hosts`. Never fails the call.
     fn note_call(&self, engine: &Engine, tool: &str, meta: Option<&RequestMetaObject>) {
         let run = self.run.lock().expect("run lock").clone();
@@ -711,7 +801,8 @@ impl Server {
 
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
-            .with_plugin(self.plugin)
+            .started_by_plugin(self.plugin)
+            .with_plugin(self.plugin_installed)
             .with_codex_agents(self.place().codex_agents)
     }
 
@@ -1001,6 +1092,35 @@ impl Server {
     }
 
     #[tool(
+        name = "item_calls",
+        description = "The log of tool calls EO Mini answered, newest first: what each caller sent, what EO Mini answered (briefs, orders from next, replies to submit) and how long it took. For looking back at how a run went. Only reads.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn item_calls(
+        &self,
+        Parameters(p): Parameters<CallsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_calls", None, move |_, engine| {
+            let before = match p.cursor.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(c) => Some(
+                    c.parse::<i64>()
+                        .map_err(|_| anyhow::anyhow!("`{c}` isn't a cursor from item_calls"))?,
+                ),
+            };
+            let page = engine.store.calls(&crate::calls::CallQuery {
+                item: p.key,
+                tool: p.tool,
+                before,
+                limit: p.limit.unwrap_or(20),
+                full: p.full,
+            })?;
+            Ok(serde_json::to_value(page)?)
+        })
+        .await
+    }
+
+    #[tool(
         name = "item_note",
         description = "Keep the person's own words for whoever works an item next (\"tell the worker on EOM-12 to keep the old API\"). Every later brief for the item shows the note, with when it was left. It guides the worker only: it never changes the item's step, answers a question or overrides a rule. Not for answering a question; use decide for that.",
         annotations(
@@ -1221,6 +1341,7 @@ impl Server {
                 "mcp",
                 Some(p.quote.trim()),
                 driver.as_deref(),
+                p.shown.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             )?;
             let mut v = serde_json::to_value(d)?;
             if future {
@@ -1457,8 +1578,12 @@ impl Server {
                         default_pipeline: p.default_pipeline.filter(|v| !v.trim().is_empty()),
                         test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
-                        push_without_asking: p.push_without_asking.unwrap_or(false),
+                        ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
+                        reviewers: p
+                            .reviewers
+                            .map(|r| crate::registry::parse_reviewers(&r.join(",")))
+                            .transpose()?,
                     },
                 };
                 let (project, row) =
@@ -1497,8 +1622,16 @@ impl Server {
                     default_pipeline: p.default_pipeline,
                     test_cmd: p.test_cmd,
                     setup_cmd: p.setup_cmd,
-                    push_without_asking: p.push_without_asking,
+                    ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
+                    reviewers: if p.ask_reviewers_again == Some(true) {
+                        Some(None)
+                    } else {
+                        p.reviewers
+                            .map(|r| crate::registry::parse_reviewers(&r.join(",")))
+                            .transpose()?
+                            .map(Some)
+                    },
                 };
                 let row =
                     crate::projects::update_repo(&id, &p.repo, &c, Some(&p.quote), Channel::Mcp)?;
@@ -1678,8 +1811,29 @@ impl ServerHandler for Server {
             }))
             .into());
         }
+        let tool = request.name.to_string();
+        let args = request
+            .arguments
+            .clone()
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
+        let at = crate::ids::now_ms();
+        let started = std::time::Instant::now();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        let out = self.tool_router.call(tcc).await;
+        if !crate::calls::UNLOGGED.contains(&tool.as_str()) {
+            let duration_ms = started.elapsed().as_millis() as i64;
+            let (reply, is_error) = match &out {
+                Ok(rmcp::model::CallToolResponse::Complete(r)) => {
+                    let v = serde_json::to_value(r).unwrap_or(Value::Null);
+                    (crate::calls::reply_value(&v), r.is_error == Some(true))
+                }
+                Ok(_) => (Value::String("(not a complete answer)".into()), false),
+                Err(e) => (crate::calls::error_value(&e.message), true),
+            };
+            self.log_call(tool, args, reply, at, duration_ms, is_error);
+        }
+        out
     }
 
     async fn initialize(

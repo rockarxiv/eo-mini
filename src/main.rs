@@ -125,6 +125,11 @@ enum Command {
         /// A git hook (pre-commit, commit-msg) to run as a verify check. Repeatable.
         #[arg(long, value_name = "HOOK")]
         run_hook: Vec<String>,
+        /// Write `delivery.yaml` with an `approve-push` step, so each push
+        /// waits for your yes. Without it, EO Mini pushes each verified,
+        /// scanned commit on its own.
+        #[arg(long)]
+        ask_before_push: bool,
         #[arg(long)]
         json: bool,
     },
@@ -174,6 +179,35 @@ enum Command {
         /// Print the newest log, without terminal color codes.
         #[arg(long)]
         last: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The log of MCP tool calls EO Mini answered here, newest first: what
+    /// each agent sent, what EO Mini answered (briefs, orders, replies to
+    /// submit) and how long each took.
+    Calls {
+        /// Only the calls about this item, like EOM-12.
+        item: Option<String>,
+        /// Only the calls of this tool, like brief or submit.
+        #[arg(long)]
+        tool: Option<String>,
+        /// How many calls to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Show only calls older than this call number.
+        #[arg(long)]
+        before: Option<i64>,
+        /// The whole stored text of each call, as JSON.
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show an item's decisions: what EO Mini asked, what the person was
+    /// shown, and what they chose, in their words.
+    Decisions {
+        /// The item, like EOM-12.
+        item: String,
         #[arg(long)]
         json: bool,
     },
@@ -280,6 +314,12 @@ enum Command {
         #[command(subcommand)]
         command: ScriptCommand,
     },
+    /// The pipelines and actions this eom ships, for comparing with a
+    /// repository's eom/ after an update.
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
     /// Run one shipped script, reading its input on stdin (jobs use this).
     #[command(hide = true)]
     ScriptRun {
@@ -288,6 +328,23 @@ enum Command {
         /// The job's run log, for the git and gh commands the script runs.
         #[arg(long)]
         record: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// List the shipped files, by their path under eom/.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one shipped file as `eom init` would write it today.
+    Show {
+        /// Its path under eom/, like pipelines/delivery.yaml or actions/implement.yaml.
+        file: String,
+        /// For pipelines/delivery.yaml: the version with `approve-push`, which asks before each push.
+        #[arg(long)]
+        ask_before_push: bool,
     },
 }
 
@@ -399,10 +456,15 @@ enum RepoCommand {
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
-        /// The repository is private: the shipped `delivery` pushes without
-        /// asking first. Without it, each push waits for your yes.
+        /// Ask before each push in the shipped `delivery`. Without it, EO
+        /// Mini pushes each verified, scanned commit on its own.
         #[arg(long)]
-        push_without_asking: bool,
+        ask_before_push: bool,
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins
+        /// or org/team, separated by commas; `none` for nobody. Without it,
+        /// EO Mini asks you at the first pull request.
+        #[arg(long)]
+        reviewers: Option<String>,
         /// Run its setup and tests outside the OS sandbox, for a machine
         /// that has none.
         #[arg(long)]
@@ -436,10 +498,19 @@ enum RepoCommand {
         /// "" clears it.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
-        push_without_asking: Option<bool>,
+        ask_before_push: Option<bool>,
         #[arg(long)]
         no_sandbox: Option<bool>,
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins
+        /// or org/team, separated by commas; `none` for nobody. Kept on this
+        /// computer, never in the repository.
+        #[arg(long, conflicts_with = "ask_reviewers_again")]
+        reviewers: Option<String>,
+        /// Forget the reviewers, so EO Mini asks again at the next pull request.
+        #[arg(long)]
+        ask_reviewers_again: bool,
         #[arg(long)]
         json: bool,
     },
@@ -604,7 +675,23 @@ fn fail(e: anyhow::Error) -> ExitCode {
     ExitCode::from(exit::UNUSABLE as u8)
 }
 
+/// Stack for the thread that runs the command. `run` is one large match, and
+/// in a debug build its frame outgrows Windows' 1 MiB main-thread stack, so
+/// it runs on a thread with the stack Linux gives its main thread.
+const STACK: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("eom".into())
+        .stack_size(STACK)
+        .spawn(run)
+    {
+        Ok(h) => h.join().unwrap_or(ExitCode::FAILURE),
+        Err(e) => fail(e.into()),
+    }
+}
+
+fn run() -> ExitCode {
     let cli = Cli::parse();
     if let Err(msg) = contract::check(cli.contract_range.as_deref()) {
         eprintln!("eom: {msg}");
@@ -815,6 +902,7 @@ fn main() -> ExitCode {
             no_sandbox,
             no_dry_run,
             run_hook,
+            ask_before_push,
             json,
         } => {
             let opts = init::InitOptions {
@@ -828,6 +916,7 @@ fn main() -> ExitCode {
                 no_sandbox,
                 no_dry_run,
                 run_hooks: run_hook,
+                ask_before_push,
             };
             match init::run(&cwd, &opts) {
                 Ok(r) => {
@@ -998,6 +1087,70 @@ fn main() -> ExitCode {
                                 l.bytes.div_ceil(1024),
                                 l.path.display()
                             );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Calls {
+            item,
+            tool,
+            limit,
+            before,
+            full,
+            json,
+        } => {
+            let page = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| {
+                    s.calls(&eom::calls::CallQuery {
+                        item,
+                        tool,
+                        before,
+                        limit,
+                        full: full || json,
+                    })
+                });
+            match page {
+                Ok(page) => {
+                    if json {
+                        print_json(&page);
+                    } else if page.calls.is_empty() {
+                        println!(
+                            "No tool calls are logged here yet. Agents' calls are logged from this version on."
+                        );
+                    } else {
+                        for c in &page.calls {
+                            println!("{}", eom::calls::describe(c));
+                        }
+                        if let Some(next) = &page.next_cursor {
+                            println!("Older calls: add --before {next}.");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Decisions { item, json } => {
+            let found = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| s.decisions_of(&item));
+            match found {
+                Ok(ds) => {
+                    if json {
+                        print_json(&ds);
+                    } else if ds.is_empty() {
+                        println!("{item} has had no decisions.");
+                    } else {
+                        for d in &ds {
+                            println!("{}", commands::decision_lines(d));
                         }
                     }
                     ExitCode::SUCCESS
@@ -1209,11 +1362,17 @@ fn main() -> ExitCode {
                     test_cmd,
                     setup_cmd,
                     default_pipeline,
-                    push_without_asking,
+                    ask_before_push,
+                    reviewers,
                     no_sandbox,
                     json,
                 },
         } => {
+            let reviewers = match reviewers.as_deref().map(eom::registry::parse_reviewers) {
+                Some(Err(e)) => return fail(e),
+                Some(Ok(r)) => Some(r),
+                None => None,
+            };
             let new = eom::registry::NewRepo {
                 name,
                 path: cwd.join(path),
@@ -1224,8 +1383,9 @@ fn main() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
-                    push_without_asking,
+                    ask_before_push,
                     no_sandbox,
+                    reviewers,
                 },
             };
             match commands::repo_add(&cwd, project.as_deref(), &new) {
@@ -1259,11 +1419,22 @@ fn main() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
-                    push_without_asking,
+                    ask_before_push,
                     no_sandbox,
+                    reviewers,
+                    ask_reviewers_again,
                     json,
                 },
         } => {
+            let reviewers = if ask_reviewers_again {
+                Some(None)
+            } else {
+                match reviewers.as_deref().map(eom::registry::parse_reviewers) {
+                    Some(Err(e)) => return fail(e),
+                    Some(Ok(r)) => Some(Some(r)),
+                    None => None,
+                }
+            };
             let c = eom::registry::RepoChanges {
                 description,
                 path: path.map(|p| cwd.join(p)),
@@ -1272,8 +1443,9 @@ fn main() -> ExitCode {
                 default_pipeline,
                 test_cmd,
                 setup_cmd,
-                push_without_asking,
+                ask_before_push,
                 no_sandbox,
+                reviewers,
             };
             match commands::project_here(&cwd, project.as_deref()).and_then(|id| {
                 eom::projects::update_repo(&id, &repo, &c, None, eom::projects::Channel::Cli)
@@ -1646,6 +1818,46 @@ fn main() -> ExitCode {
             }
         }
 
+        Command::Template { command } => match command {
+            TemplateCommand::List { json } => {
+                let files = eom::templates::files();
+                if json {
+                    print_json(&files.iter().map(|(f, _)| f).collect::<Vec<_>>());
+                } else {
+                    for (f, _) in &files {
+                        println!("{f}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            TemplateCommand::Show {
+                file,
+                ask_before_push,
+            } => {
+                let file = file.trim_start_matches("eom/").replace('\\', "/");
+                if ask_before_push && file != "pipelines/delivery.yaml" {
+                    return fail(anyhow::anyhow!(
+                        "--ask-before-push is only for pipelines/delivery.yaml"
+                    ));
+                }
+                match eom::templates::files()
+                    .into_iter()
+                    .find(|(f, _)| *f == file)
+                {
+                    Some(_) if ask_before_push => {
+                        print!("{}", eom::templates::delivery_with_approve_push());
+                        ExitCode::SUCCESS
+                    }
+                    Some((_, src)) => {
+                        print!("{src}");
+                        ExitCode::SUCCESS
+                    }
+                    None => fail(anyhow::anyhow!(
+                        "EO Mini ships no {file}; `eom template list` lists what it ships"
+                    )),
+                }
+            }
+        },
         Command::Script { command } => {
             let project = match commands::require_project(&cwd) {
                 Ok(p) => p,

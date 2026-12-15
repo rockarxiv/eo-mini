@@ -1512,6 +1512,10 @@ impl Engine {
             pushed: item.pushed_commit.clone(),
             regular_pr: config.regular_pr_without_drafts || self.entered_by(item, "regular_pr")?,
             pr_number: item.pr_number,
+            reviewers: match ctx.reviewers() {
+                Some(r) => Some(r),
+                None => self.reviewers_decided(item.id)?,
+            },
             body: item.body.clone(),
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
@@ -1526,6 +1530,59 @@ impl Engine {
             last_decision_at: self.last_decision_at(item.id)?,
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// The reviewers the person chose at the item's own `reviewers` or
+    /// `no_reviewers` decision, newest first: for a repository the registry
+    /// can't keep them for.
+    fn reviewers_decided(&self, item_id: i64) -> Result<Option<Vec<String>>> {
+        let row: Option<(String, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT result, answer FROM decisions
+                 WHERE item_id = ?1 AND state = 'decided' AND result IN ('reviewers', 'no_reviewers')
+                 ORDER BY decided_at DESC, rowid DESC LIMIT 1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((r, _)) if r == "no_reviewers" => Some(Vec::new()),
+            Some((_, answer)) => crate::registry::parse_reviewers(&answer.unwrap_or_default()).ok(),
+            None => None,
+        })
+    }
+
+    /// Keeps the person's `reviewers` or `no_reviewers` answer for the
+    /// item's repository in the registry, with their words, so the next PR
+    /// there doesn't ask again. A project the registry doesn't hold keeps it
+    /// on the item's decision alone.
+    fn remember_reviewers(
+        &self,
+        item_id: i64,
+        reviewers: &[String],
+        quote: Option<&str>,
+        channel: &str,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        let ctx = self.item_repo(&item)?;
+        let Some(row) = ctx.row.as_ref() else {
+            return Ok(());
+        };
+        let reg = crate::registry::Registry::open()?;
+        let changes = crate::registry::RepoChanges {
+            reviewers: Some(Some(reviewers.to_vec())),
+            ..Default::default()
+        };
+        reg.update_repo(&row.project_id, &row.name, &changes)?;
+        reg.log_change(
+            Some(&row.project_id),
+            "repo_update",
+            &json!({ "repo": row.name, "changes": changes, "item": item.key }),
+            quote,
+            channel,
+        )?;
+        Ok(())
     }
 
     /// Whether the entry that brought the item to its current step came
@@ -2515,11 +2572,13 @@ impl Engine {
         answer: Option<&str>,
         channel: &str,
     ) -> Result<Decided> {
-        self.decide_as(id, result, answer, channel, None, None)
+        self.decide_as(id, result, answer, channel, None, None, None)
     }
 
     /// Records a decision with the person's words quoted and the driver that
-    /// relayed it, when it came through `decide`.
+    /// relayed it, when it came through `decide`, and what the driver says it
+    /// showed the person.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_as(
         &self,
         id: &str,
@@ -2528,6 +2587,7 @@ impl Engine {
         channel: &str,
         quote: Option<&str>,
         driver: Option<&str>,
+        shown: Option<&str>,
     ) -> Result<Decided> {
         let row: Option<(i64, String, String, String, Option<String>)> = self
             .conn()
@@ -2555,12 +2615,25 @@ impl Engine {
         if result == "edited" && answer.is_none_or(|a| a.trim().is_empty()) {
             bail!("`edited` posts your own reply, so give its text as the answer");
         }
+        match result {
+            "reviewers" => {
+                let list = crate::registry::parse_reviewers(answer.unwrap_or_default())?;
+                if list.is_empty() {
+                    bail!(
+                        "`reviewers` needs the GitHub logins (or org/team) as the answer, separated by commas; choose no_reviewers for nobody"
+                    );
+                }
+                self.remember_reviewers(item_id, &list, quote, channel)?;
+            }
+            "no_reviewers" => self.remember_reviewers(item_id, &[], quote, channel)?,
+            _ => {}
+        }
         self.tx(|| {
             let changed = self.conn().execute(
                 "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4,
-                    quote = ?6, decided_by_driver_id = ?7
+                    quote = ?6, decided_by_driver_id = ?7, shown = COALESCE(?8, shown)
                  WHERE id = ?5 AND state IN ('pending', 'relayed')",
-                params![result, answer, channel, self.now(), id, quote, driver],
+                params![result, answer, channel, self.now(), id, quote, driver, shown],
             )?;
             if changed == 0 {
                 bail!("decision {id} was made by someone else just now");
@@ -2568,7 +2641,7 @@ impl Engine {
             self.event(
                 Some(item_id),
                 "decided",
-                json!({ "decision": id, "result": result, "channel": channel, "quote": quote }),
+                json!({ "decision": id, "result": result, "channel": channel, "quote": quote, "answer": answer, "shown": shown }),
             )?;
             let item = self.item_by_id(item_id)?;
             if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
@@ -3042,6 +3115,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Records how CI stands on the PR's head (`pr_ci`), when a look at the
+    /// PR found it changed since the last record, so the item's log shows
+    /// CI going from pending to passing or failing, even on quiet looks.
+    fn note_ci(&self, item_id: i64, entry: &Value) -> Result<()> {
+        let ci = &entry["ci"];
+        let Some(state) = ci["state"].as_str() else {
+            return Ok(());
+        };
+        let head = entry["pr_head"].as_str().unwrap_or_default();
+        let last: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT data FROM events WHERE item_id = ?1 AND kind = 'pr_ci' ORDER BY id DESC LIMIT 1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last: Value = last
+            .and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or(Value::Null);
+        if last["head"] == head && last["checks"] == ci["checks"] {
+            return Ok(());
+        }
+        let mut data = ci.clone();
+        data["head"] = json!(head);
+        data["state"] = json!(state);
+        self.event(Some(item_id), "pr_ci", data)
+    }
+
     /// Records a job's result and routes its item. Returns false when another
     /// process got there first.
     fn finish_job(&self, job: &Job, res: &JobResult) -> Result<bool> {
@@ -3257,6 +3359,7 @@ impl Engine {
             "UPDATE watches SET failures = 0 WHERE item_id = ?1 AND step = ?2",
             params![item_id, step],
         )?;
+        self.note_ci(item_id, entry)?;
         if result == pipeline::WAITING {
             let since: i64 = self.conn().query_row(
                 "SELECT since FROM watches WHERE item_id = ?1 AND step = ?2",
@@ -3356,6 +3459,9 @@ impl Engine {
         let Some((id, old, question)) = pending else {
             return Ok(());
         };
+        if result != pipeline::FAILED {
+            self.note_ci(item_id, entry)?;
+        }
         let ir = self.item_rules(&item)?;
         if result != pipeline::FAILED
             && let Some(pr_state) = entry["pr_state"].as_str()
@@ -3417,6 +3523,13 @@ impl Engine {
             self.conn().execute(
                 "UPDATE items SET base_commit = ?1, updated_at = ?2 WHERE id = ?3",
                 params![base, now, item.id],
+            )?;
+            // The worktree branched from a newer base than the one the
+            // item's rules were read from; the rules stay as they were.
+            self.event(
+                Some(item.id),
+                "base_moved",
+                json!({ "branched_from": base, "rules_from": item.base_commit }),
             )?;
         }
         if matches!(script, "publish" | "ready-pr" | "reopen-pr") && result != pipeline::FAILED {

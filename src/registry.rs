@@ -113,16 +113,65 @@ pub struct RepoSettings {
     pub test_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
-    /// The shipped `delivery` pushes without asking first. Off unless
-    /// someone said the repository is private: `eom init` adds the
-    /// `approve-push` step for a public repository or one GitHub won't say
-    /// about.
+    /// The shipped `delivery` asks the person before each push (its
+    /// `approve-push` step). Off by default: EO Mini pushes the verified,
+    /// scanned commit on its own. (Before this setting, `push_without_asking`
+    /// turned the question off; a row that still has it is read as not
+    /// asking, which is now the default anyway.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub push_without_asking: bool,
+    pub ask_before_push: bool,
     /// Setup and tests run outside the OS sandbox (`verify.sandbox:
     /// false`), for a machine that has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_sandbox: bool,
+    /// Who reviews the pull requests EO Mini opens in this repository:
+    /// GitHub logins, or `org/team`. Missing until the person says; empty
+    /// when they said nobody. Kept here, out of the repository, whether or
+    /// not it has `eom/`, since the list is the person's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<String>>,
+}
+
+/// The reviewers in the person's words: GitHub logins (an `@` in front is
+/// fine) or `org/team`, separated by commas or spaces. `none`, `nobody` or
+/// an empty answer means no reviewers; whatever follows `none` is ignored.
+pub fn parse_reviewers(text: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let words = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|w| w.trim().trim_start_matches('@'))
+        .filter(|w| !w.is_empty());
+    for (i, r) in words.enumerate() {
+        if i == 0 && matches!(r.to_ascii_lowercase().as_str(), "none" | "nobody") {
+            break;
+        }
+        let login = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 39
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let ok = match r.split_once('/') {
+            Some((org, team)) => {
+                login(org)
+                    && !team.is_empty()
+                    && team
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            }
+            None => login(r),
+        };
+        if !ok {
+            bail!(
+                "`{r}` isn't a GitHub login or an org/team name; give logins separated by commas, or none"
+            );
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(r)) {
+            out.push(r.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// A repository as the registry has it.
@@ -655,9 +704,13 @@ pub struct RepoChanges {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub push_without_asking: Option<bool>,
+    pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_sandbox: Option<bool>,
+    /// `Some(Some(list))` sets the reviewers (an empty list for none);
+    /// `Some(None)` forgets them, so EO Mini asks again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Option<Vec<String>>>,
 }
 
 impl RepoChanges {
@@ -682,8 +735,8 @@ impl RepoChanges {
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
         }
-        if self.push_without_asking.is_some() {
-            v.push("push_without_asking");
+        if self.ask_before_push.is_some() {
+            v.push("ask_before_push");
         }
         v
     }
@@ -867,8 +920,11 @@ impl Registry {
         if let Some(v) = &c.setup_cmd {
             row.settings.setup_cmd = opt(v);
         }
-        if let Some(v) = c.push_without_asking {
-            row.settings.push_without_asking = v;
+        if let Some(v) = c.ask_before_push {
+            row.settings.ask_before_push = v;
+        }
+        if let Some(v) = &c.reviewers {
+            row.settings.reviewers = v.clone();
         }
         if let Some(v) = c.no_sandbox {
             row.settings.no_sandbox = v;
@@ -1034,6 +1090,30 @@ pub fn read_project_yaml(top: &Path) -> Option<ProjectConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewers_are_read_from_what_a_person_types() {
+        let v = |s: &str| parse_reviewers(s).unwrap();
+        assert_eq!(
+            v("@alice, bob  acme/web-team"),
+            ["alice", "bob", "acme/web-team"]
+        );
+        assert_eq!(v("Alice alice ALICE"), ["Alice"]);
+        assert!(v("none").is_empty());
+        assert!(v("Nobody, thanks").is_empty());
+        assert!(v("").is_empty());
+        for bad in [
+            "-alice",
+            "alice-",
+            "a_b",
+            "acme/",
+            "/team",
+            "a/b/c",
+            &"x".repeat(40),
+        ] {
+            assert!(parse_reviewers(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn opening_a_new_registry_from_several_processes_at_once_migrates_it_once() {

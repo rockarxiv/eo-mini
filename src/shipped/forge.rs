@@ -177,6 +177,26 @@ impl Gh {
             .context("GitHub didn't say who gh is signed in as")
     }
 
+    /// Asks these people and teams (`org/team`) to review PR `number`.
+    /// GitHub keeps reviewers it already has, so asking again is harmless.
+    pub fn request_reviewers(&self, number: i64, people: &[String]) -> Result<()> {
+        let path = format!("repos/{}/pulls/{number}/requested_reviewers", self.repo);
+        let mut fields = Vec::new();
+        for p in people {
+            match p.split_once('/') {
+                Some((_, team)) => fields.push(format!("team_reviewers[]={team}")),
+                None => fields.push(format!("reviewers[]={p}")),
+            }
+        }
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        self.api(&args)?;
+        Ok(())
+    }
+
     /// Whether `user` can push to the repository (a collaborator, plan §4).
     pub fn is_collaborator(&self, user: &str) -> bool {
         self.api(&[&format!("repos/{}/collaborators/{user}", self.repo)])
@@ -365,10 +385,73 @@ fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// Check conclusions that count as failing.
+pub const FAILING: &[&str] = &["failure", "timed_out", "action_required", "startup_failure"];
+
+/// The CI on a commit in short, for an entry: `passing`, `failing`,
+/// `pending` or `none`, the counts, and each check's name, status and
+/// conclusion (no output: that is untrusted text, reported only on failure).
+pub fn ci_summary(runs: &[Value]) -> Value {
+    let done = |r: &&Value| r["status"] == "completed";
+    let failing = runs
+        .iter()
+        .filter(done)
+        .filter(|r| {
+            r["conclusion"]
+                .as_str()
+                .is_some_and(|c| FAILING.contains(&c))
+        })
+        .count();
+    let pending = runs.iter().filter(|r| !done(r)).count();
+    let state = if runs.is_empty() {
+        "none"
+    } else if failing > 0 {
+        "failing"
+    } else if pending > 0 {
+        "pending"
+    } else {
+        "passing"
+    };
+    serde_json::json!({
+        "state": state,
+        "total": runs.len(),
+        "failing": failing,
+        "pending": pending,
+        "checks": runs
+            .iter()
+            .map(|r| serde_json::json!({
+                "name": r["name"],
+                "status": r["status"],
+                "conclusion": r["conclusion"],
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 #[cfg(test)]
 mod latest_tests {
-    use super::latest_runs;
+    use super::{ci_summary, latest_runs};
     use serde_json::json;
+
+    #[test]
+    fn the_ci_summary_says_how_the_checks_stand() {
+        assert_eq!(ci_summary(&[])["state"], "none");
+        let runs = vec![
+            json!({ "name": "test", "status": "completed", "conclusion": "success" }),
+            json!({ "name": "lint", "status": "in_progress", "conclusion": null }),
+        ];
+        let s = ci_summary(&runs);
+        assert_eq!(s["state"], "pending");
+        assert_eq!(s["pending"], 1);
+        assert_eq!(s["checks"][1]["name"], "lint");
+        let runs = vec![
+            json!({ "name": "test", "status": "completed", "conclusion": "failure" }),
+            json!({ "name": "lint", "status": "in_progress", "conclusion": null }),
+        ];
+        assert_eq!(ci_summary(&runs)["state"], "failing");
+        let runs = vec![json!({ "name": "test", "status": "completed", "conclusion": "skipped" })];
+        assert_eq!(ci_summary(&runs)["state"], "passing");
+    }
 
     #[test]
     fn a_rerun_replaces_the_failed_run_of_the_same_check() {

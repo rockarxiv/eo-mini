@@ -67,6 +67,8 @@ def view(st, pr):
         "mergeable_state": pr.get("mergeable_state", "clean"),
         "head": {"ref": pr["head"], "sha": pr.get("head_sha", ""), "label": f"{owner}:{pr['head']}"},
         "base": {"ref": pr["base"]},
+        "requested_reviewers": [{"login": u} for u in pr.get("requested_reviewers", [])],
+        "requested_teams": [{"slug": t} for t in pr.get("requested_teams", [])],
     }
 
 
@@ -83,7 +85,10 @@ def parse_fields(args):
                     v = v == "true"
                 elif v.isdigit():
                     v = int(v)
-            fields[k] = v
+            if k.endswith("[]"):
+                fields.setdefault(k[:-2], []).append(v)
+            else:
+                fields[k] = v
             i += 2
             continue
         if a in ("--jq", "-q", "-H", "--header"):
@@ -190,6 +195,24 @@ def repo_api(st, method, rest, query, fields):
         st["next_comment"] = c["id"] + 1
         st.setdefault("comments", []).append(c)
         return comment_view(st, c)
+    if len(rest) == 3 and rest[0] == "pulls" and rest[2] == "requested_reviewers" and method == "POST":
+        pr = find(st, rest[1])
+        people = fields.get("reviewers", [])
+        teams = fields.get("team_reviewers", [])
+        for u in people:
+            if u == pr.get("user", st["login"]):
+                save(st)
+                fail("Validation Failed: Review cannot be requested from pull request author. (HTTP 422)")
+            if u not in st.get("collaborators", []):
+                save(st)
+                fail("Validation Failed: Reviews may only be requested from collaborators. (HTTP 422)")
+        for u in people:
+            if u not in pr.setdefault("requested_reviewers", []):
+                pr["requested_reviewers"].append(u)
+        for t in teams:
+            if t not in pr.setdefault("requested_teams", []):
+                pr["requested_teams"].append(t)
+        return view(st, pr)
     if len(rest) == 3 and rest[0] == "commits" and rest[2] == "check-runs":
         runs = st.get("checks", {}).get(rest[1], [])
         return {"total_count": len(runs), "check_runs": runs}
