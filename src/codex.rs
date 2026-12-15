@@ -73,6 +73,14 @@ pub const FILES: &[(&str, &str)] = &[
         ".agents/skills/eom-scripts/agents/openai.yaml",
         include_str!("../codex/skills/eom-scripts/agents/openai.yaml"),
     ),
+    (
+        ".agents/skills/eom-update/SKILL.md",
+        include_str!("../codex/skills/eom-update/SKILL.md"),
+    ),
+    (
+        ".agents/skills/eom-update/agents/openai.yaml",
+        include_str!("../codex/skills/eom-update/agents/openai.yaml"),
+    ),
 ];
 
 /// The Codex agent for a role, if EO Mini ships one.
@@ -85,12 +93,31 @@ pub fn agent(role: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether EO Mini's Codex agent files are in the repository at `top`.
+/// Whether EO Mini's Codex agent files are where Codex finds them: in the
+/// repository at `top` (`.codex/agents/`), or in the user's own Codex folder
+/// (`$CODEX_HOME/agents/`, else `~/.codex/agents/`).
 pub fn agents_installed(top: &Path) -> bool {
-    FILES
-        .iter()
-        .filter(|(rel, _)| rel.starts_with(".codex/agents/"))
-        .all(|(rel, _)| top.join(rel).is_file())
+    let agents = || {
+        FILES
+            .iter()
+            .filter(|(rel, _)| rel.starts_with(".codex/agents/"))
+    };
+    let home = codex_home();
+    agents().all(|(rel, _)| top.join(rel).is_file())
+        || agents().all(|(rel, _)| {
+            Path::new(rel)
+                .file_name()
+                .is_some_and(|n| home.join("agents").join(n).is_file())
+        })
+}
+
+/// The user's Codex folder: `$CODEX_HOME`, else `~/.codex`.
+pub fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"))
 }
 
 #[derive(Debug, Serialize)]
@@ -348,12 +375,7 @@ fn set_server(doc: &mut DocumentMut) {
 
 /// The user's Codex config: `$CODEX_HOME/config.toml`, else `~/.codex/config.toml`.
 pub fn user_config() -> PathBuf {
-    std::env::var_os("CODEX_HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
-        .unwrap_or_else(|| PathBuf::from(".codex"))
-        .join("config.toml")
+    codex_home().join("config.toml")
 }
 
 /// Whether the user's Codex config trusts the repository at `top`.

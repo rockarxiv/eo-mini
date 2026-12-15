@@ -246,7 +246,6 @@ pub fn take_for(ctx: &crate::repos::RepoCtx, commit: Option<&str>) -> Result<Rul
         crate::templates::DELIVERY.to_string()
     };
     let mut pipelines = BTreeMap::new();
-    pipelines.insert("minimal".to_string(), crate::templates::MINIMAL.to_string());
     pipelines.insert("delivery".to_string(), delivery);
     let actions = crate::templates::INIT_ACTIONS
         .iter()

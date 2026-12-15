@@ -419,7 +419,7 @@ pub struct RepoAddParams {
     /// Defaults to the repository's default branch.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// For a repository without eom/: the pipeline items use when none is named (minimal or delivery).
+    /// For a repository without eom/: the pipeline items use when none is named (delivery, the only shipped one).
     #[serde(default)]
     pub default_pipeline: Option<String>,
     /// For a repository without eom/: the command that runs its tests.
@@ -428,9 +428,12 @@ pub struct RepoAddParams {
     /// For a repository without eom/: the command that prepares a fresh checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
-    /// For a repository without eom/: push without asking first. Only when the person says so.
+    /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
-    pub push_without_asking: Option<bool>,
+    pub ask_before_push: Option<bool>,
+    /// Who reviews the pull requests EO Mini opens here: GitHub logins or org/team, as the person said; [] for nobody. Leave it out if they haven't said, and EO Mini asks them when it opens the first PR.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
     /// For a repository without eom/: run setup and tests outside the OS sandbox, on a machine that has none.
     #[serde(default)]
     pub no_sandbox: Option<bool>,
@@ -463,10 +466,17 @@ pub struct RepoUpdateParams {
     /// An empty string clears it.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
-    pub push_without_asking: Option<bool>,
+    pub ask_before_push: Option<bool>,
     #[serde(default)]
     pub no_sandbox: Option<bool>,
+    /// Who reviews the pull requests EO Mini opens in this repository, as the person said: GitHub logins or org/team; [] for nobody. Kept on this computer, never in the repository.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
+    /// Forget the reviewers, so EO Mini asks the person again at the next pull request.
+    #[serde(default)]
+    pub ask_reviewers_again: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -482,7 +492,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts, projects or setup. Leave it out for the list.
+    /// drive, pipelines, scripts, projects, setup or update. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -514,6 +524,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "Setting EO Mini up: a project with several repositories, the worktree folder, Codex's scheduled tick.",
         include_str!("../codex/skills/eom-setup/SKILL.md"),
     ),
+    (
+        "update",
+        "Updating EO Mini and merging its new pipelines into each repository's eom/.",
+        include_str!("../plugin/skills/eom-update/SKILL.md"),
+    ),
 ];
 
 #[derive(Clone)]
@@ -536,6 +551,8 @@ pub struct Server {
     bound: Arc<Mutex<Option<String>>>,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
+    /// Claude Code has the plugin installed with its agents, however `eom` started.
+    plugin_installed: bool,
     /// What `next` has told a Claude Code driver with no monitor so far.
     monitor_ask: Arc<Mutex<crate::listen::MonitorAsk>>,
     tool_router: ToolRouter<Server>,
@@ -566,6 +583,7 @@ impl Server {
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
+            plugin_installed: crate::claude::plugin_agents_installed(),
             monitor_ask: Arc::new(Mutex::new(crate::listen::MonitorAsk::Start)),
             tool_router: Self::tool_router(),
         }
@@ -726,7 +744,8 @@ impl Server {
 
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
-            .with_plugin(self.plugin)
+            .started_by_plugin(self.plugin)
+            .with_plugin(self.plugin_installed)
             .with_codex_agents(self.place().codex_agents)
     }
 
@@ -1472,8 +1491,12 @@ impl Server {
                         default_pipeline: p.default_pipeline.filter(|v| !v.trim().is_empty()),
                         test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
-                        push_without_asking: p.push_without_asking.unwrap_or(false),
+                        ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
+                        reviewers: p
+                            .reviewers
+                            .map(|r| crate::registry::parse_reviewers(&r.join(",")))
+                            .transpose()?,
                     },
                 };
                 let (project, row) =
@@ -1512,8 +1535,16 @@ impl Server {
                     default_pipeline: p.default_pipeline,
                     test_cmd: p.test_cmd,
                     setup_cmd: p.setup_cmd,
-                    push_without_asking: p.push_without_asking,
+                    ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
+                    reviewers: if p.ask_reviewers_again == Some(true) {
+                        Some(None)
+                    } else {
+                        p.reviewers
+                            .map(|r| crate::registry::parse_reviewers(&r.join(",")))
+                            .transpose()?
+                            .map(Some)
+                    },
                 };
                 let row =
                     crate::projects::update_repo(&id, &p.repo, &c, Some(&p.quote), Channel::Mcp)?;

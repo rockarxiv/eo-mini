@@ -7,7 +7,7 @@ A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order listed
 ## The format
 
 ```yaml
-name: Minimal
+name: Delivery
 max_cycles: 6            # backward moves allowed since a person last decided (default 6)
 agent_tries: 3           # retry and rework choices the driver may make on failed jobs (default 3, 0 turns it off)
 steps:
@@ -36,6 +36,8 @@ Shipped scripts: `worktree@1`, `sync@1`, `sync@2`, `publish@1`, `publish@2`, `re
 `sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
 
 `publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and `delivery.yaml` routes that to the `no-drafts` person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event); `rework` and `abandon` work as elsewhere. A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
+
+`publish@3` opens a regular pull request, ready for review, as soon as the branch is pushed, and answers `opened`; it never opens a draft, so there's no `mark-ready` on the way. If someone makes the PR a draft on GitHub later, it answers `pushed_draft` or `unchanged_draft` as before, and `delivery.yaml` sends that to `mark-ready`. `regular_pr_without_drafts` no longer matters for it. After `opened`, `delivery.yaml` runs `eom:request-reviewers@1`: with the repository's reviewers set, it asks GitHub for their review (leaving out the PR's own author) and answers `requested`; with "no reviewers" set, it answers `none`; when the person was never asked, it answers `ask`, and the `choose-reviewers` person step asks them once. Their `reviewers` answer (logins or `org/team`, separated by commas) or `no_reviewers` is kept for the repository in the registry on this computer, not in `eom/`, and `request-reviewers` runs again. Items started on `publish@1` or `publish@2` keep them.
 
 ## Failed jobs the driver judges
 

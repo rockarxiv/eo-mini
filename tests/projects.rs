@@ -178,12 +178,12 @@ fn a_session_outside_any_repository_sets_up_a_project_and_files_an_item() {
         .iter()
         .map(|p| p["delivers"].as_str().unwrap())
         .collect();
+    // `delivery` is the only shipped pipeline.
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].starts_with("minimal:") && lines[0].contains("local branch"),
-        "{lines:?}"
-    );
-    assert!(
-        lines[1].contains("draft pull request") && lines[1].contains("asks you before each push"),
+        lines[0].starts_with("delivery:")
+            && lines[0].contains("pull request, ready for review")
+            && !lines[0].contains("asks you before each push"),
         "{lines:?}"
     );
 
@@ -193,10 +193,16 @@ fn a_session_outside_any_repository_sets_up_a_project_and_files_an_item() {
         e.contains("api (The Go API)") && e.contains("web (The web client)"),
         "{e}"
     );
-    let item = ok(
+    let e = refused(
         &mut c,
         "item_create",
         json!({ "title": "Fix the login", "repo": "web", "pipeline": "minimal" }),
+    );
+    assert!(e.contains("there's no pipeline `minimal`"), "{e}");
+    let item = ok(
+        &mut c,
+        "item_create",
+        json!({ "title": "Fix the login", "repo": "web" }),
     );
     assert_eq!(item["key"], "SHOP-1");
 
@@ -335,7 +341,7 @@ fn a_setting_the_repositorys_file_keeps_is_refused() {
     let read = ok(&mut c, "project_read", json!({}));
     assert_eq!(read["repos"][0]["base_branch"]["from"], "file");
     let g = ok(&mut c, "guide", json!({}));
-    assert_eq!(g["topics"].as_array().unwrap().len(), 5);
+    assert_eq!(g["topics"].as_array().unwrap().len(), 6);
     let g = ok(&mut c, "guide", json!({ "topic": "drive" }));
     assert!(g["text"].as_str().unwrap().contains("no_project"));
     let g = ok(&mut c, "guide", json!({ "topic": "projects" }));

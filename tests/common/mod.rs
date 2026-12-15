@@ -152,6 +152,25 @@ pub fn text(out: &Output) -> String {
     )
 }
 
+/// A local pipeline: worktree, implement, review, done, with nothing pushed.
+/// EO Mini shipped it as `minimal.yaml` until December 2026; the tests keep it
+/// as a pipeline a person wrote themselves, the default in their repositories,
+/// so most tests need no GitHub.
+pub const MINIMAL: &str = include_str!("minimal.yaml");
+
+/// Writes [`MINIMAL`] into `dir`'s `eom/` and makes it the default pipeline.
+fn use_minimal(dir: &Path) {
+    std::fs::write(dir.join("eom/pipelines/minimal.yaml"), MINIMAL).unwrap();
+    let yaml = dir.join("eom/project.yaml");
+    let src = std::fs::read_to_string(&yaml).unwrap();
+    assert!(src.contains("default_pipeline: delivery"), "{src}");
+    std::fs::write(
+        &yaml,
+        src.replacen("default_pipeline: delivery", "default_pipeline: minimal", 1),
+    )
+    .unwrap();
+}
+
 /// A test pipeline that makes the worktree and then waits for the person, so
 /// the job and worktree tests need no agent. (Slice 2's temporary pipeline.)
 pub const HOLD: &str = "name: Hold
@@ -232,6 +251,7 @@ impl Repo {
         args.extend_from_slice(init_args);
         let out = eom(&dir, &args);
         assert!(out.status.success(), "{}", text(&out));
+        use_minimal(&dir);
         std::fs::write(dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
         std::fs::write(dir.join("eom/pipelines/loop.yaml"), LOOP).unwrap();
         git(&dir, &["add", "eom"]);
@@ -264,6 +284,7 @@ impl Repo {
             &["init", "--yes", "--no-dry-run", "--key-prefix", "APP"],
         );
         assert!(out.status.success(), "{}", text(&out));
+        use_minimal(&dir);
         let yaml = dir.join("eom/project.yaml");
         let mut config =
             eom::project::ProjectConfig::parse(&std::fs::read_to_string(&yaml).unwrap()).unwrap();
