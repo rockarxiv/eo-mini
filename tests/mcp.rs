@@ -461,3 +461,80 @@ fn job_wait_waits_on_a_job_within_its_cap() {
     assert!(err, "{v}");
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn guide_serves_the_reference_built_into_the_binary() {
+    let repo = Repo::new(&[]);
+    let mut c = Client::start(&repo.dir);
+    let (list, err) = c.call("guide", json!({}));
+    assert!(!err);
+    let topics: Vec<&str> = list["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["topic"].as_str().unwrap())
+        .collect();
+    assert!(
+        topics.contains(&"reference") && topics.contains(&"shipped-scripts"),
+        "{topics:?}"
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "reference" }));
+    assert!(!err);
+    let text = v["text"].as_str().unwrap();
+    for want in [
+        "`$return`",
+        "`max_cycles`",
+        "`give_up_after`",
+        "`cleanup`",
+        "`secret-scan`",
+        "eom:publish@3",
+        "remote_changed",
+    ] {
+        assert!(text.contains(want), "{want}");
+    }
+    assert!(
+        !text.contains("docs/pipelines.md"),
+        "the reference doesn't send the agent to the repository"
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "shipped-scripts" }));
+    assert!(!err);
+    assert!(
+        v["text"]
+            .as_str()
+            .unwrap()
+            .contains("- unchanged_draft: nothing new to push")
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "nope" }));
+    assert!(err);
+    assert!(v.to_string().contains("shipped-scripts"), "{v}");
+}
+
+/// An update replaces the binary a running `eom mcp` started from; `next`
+/// then tells the driver this session runs the old one.
+#[cfg(unix)]
+#[test]
+fn next_says_when_the_binary_was_replaced_under_the_server() {
+    let repo = Repo::new(&[]);
+    let bin_dir = tempfile::tempdir().unwrap();
+    let bin = bin_dir.path().join("eom");
+    std::fs::copy(eom_bin(), &bin).unwrap();
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("mcp");
+    let mut c = Client::spawn(cmd, &repo.dir, "test");
+
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert!(v.get("server_outdated").is_none(), "{v}");
+
+    // As self-update does: a new file renamed over the old one.
+    let new = bin_dir.path().join("eom.new");
+    std::fs::copy(eom_bin(), &new).unwrap();
+    std::fs::rename(&new, &bin).unwrap();
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    let rule = v["server_outdated"]["rule"].as_str().unwrap_or_default();
+    assert!(rule.contains("restart this session"), "{v}");
+}

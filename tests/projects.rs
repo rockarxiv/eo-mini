@@ -341,7 +341,7 @@ fn a_setting_the_repositorys_file_keeps_is_refused() {
     let read = ok(&mut c, "project_read", json!({}));
     assert_eq!(read["repos"][0]["base_branch"]["from"], "file");
     let g = ok(&mut c, "guide", json!({}));
-    assert_eq!(g["topics"].as_array().unwrap().len(), 6);
+    assert_eq!(g["topics"].as_array().unwrap().len(), 8);
     let g = ok(&mut c, "guide", json!({ "topic": "drive" }));
     assert!(g["text"].as_str().unwrap().contains("no_project"));
     let g = ok(&mut c, "guide", json!({ "topic": "projects" }));

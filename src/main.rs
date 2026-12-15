@@ -321,6 +321,12 @@ enum Command {
         #[command(subcommand)]
         command: ScriptCommand,
     },
+    /// The reference for pipelines, actions and scripts: every step kind and
+    /// field, every check, and each shipped script with what its results mean.
+    Reference {
+        #[command(subcommand)]
+        command: Option<ReferenceCommand>,
+    },
     /// The pipelines and actions this eom ships, for comparing with a
     /// repository's eom/ after an update.
     Template {
@@ -335,6 +341,17 @@ enum Command {
         /// The job's run log, for the git and gh commands the script runs.
         #[arg(long)]
         record: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReferenceCommand {
+    /// Only the shipped scripts: each `eom:<name>@<version>` and what each of its results means.
+    Scripts {
+        /// One script, like publish or eom:publish@3 (every version of it).
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1933,6 +1950,27 @@ fn run() -> ExitCode {
             }
         }
 
+        Command::Reference { command } => match command {
+            None => {
+                print!("{}", eom::reference::full());
+                ExitCode::SUCCESS
+            }
+            Some(ReferenceCommand::Scripts { name, json }) => {
+                let text = eom::reference::scripts_text(name.as_deref());
+                if text.is_empty() {
+                    return fail(anyhow::anyhow!(
+                        "EO Mini ships no script called {}; `eom reference scripts` lists them all",
+                        name.unwrap_or_default()
+                    ));
+                }
+                if json {
+                    print_json(&eom::reference::scripts_json(name.as_deref()));
+                } else {
+                    print!("{text}");
+                }
+                ExitCode::SUCCESS
+            }
+        },
         Command::Template { command } => match command {
             TemplateCommand::List { json } => {
                 let files = eom::templates::files();

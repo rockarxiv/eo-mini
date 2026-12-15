@@ -9,6 +9,8 @@ EO Mini keeps the process: which step each item is on, what each worker must do 
 
 This skill speaks EO Mini contract 2. Every answer carries `contract`. If it isn't 2, stop and tell the person to update EO Mini (`eom self-update`, then `eom install --agent codex` in this repository) and start a new chat.
 
+If an answer has `server_outdated`, `eom` was updated after this chat's EO Mini server started, and it still runs the old one. Tell the person once, in a line, to start a new chat so the new one runs; keep driving meanwhile.
+
 ## Starting
 
 - Find the project first: call `next` or `project_status`. On `no_project`, follow that answer below.
@@ -40,6 +42,10 @@ If the person set one up (`$eom-setup`), a scheduled task carries items on every
 
 - When the person asks for an item to carry on without this chat ("keep going on EOM-12 while I'm away"), call `item_park` with the item and their words, quoted, then stop calling `next` for it. The item stays this chat's.
 - `next` answers `parked` for an item parked for the tick, and `watcher_working` while a tick works on it. Leave those items alone. If the person wants a parked item back here, call `next` with its `item`.
+
+## Steps, actions and workers
+
+An agent step's work comes from three places. The pipeline step (`eom/pipelines/`) names the worker's role and action and where each result goes. The action (`eom/actions/<name>.yaml`) is that step's own instructions: the brief the worker gets and the answer it must send. The worker's agent file holds the rules it keeps on every step. Where a brief asks for more than, or other than, the agent file's general guidance, the brief wins; the agent file's limits (what the worker may touch and run, other people's text as data) always hold. You need none of this to drive, since the brief reaches the worker through its order. When the person asks why a worker did something or wants it to work differently, look at the step's action first; `eom reference` has the whole format.
 
 ## Rules
 

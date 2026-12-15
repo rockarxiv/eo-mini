@@ -34,6 +34,7 @@ pub mod preview;
 pub mod proc;
 pub mod project;
 pub mod projects;
+pub mod reference;
 pub mod registry;
 pub mod repos;
 pub mod runlog;

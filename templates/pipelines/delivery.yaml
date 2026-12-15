@@ -1,4 +1,5 @@
-# The phase 2 pipeline: pull requests on GitHub (plan §5).
+# Delivery: implement, review, then a pull request on GitHub, watched until it merges.
+# `eom reference` explains every field, result and check; `eom reference scripts` what each eom: script answers.
 name: Delivery
 max_cycles: 6
 steps:
@@ -25,7 +26,7 @@ steps:
     kind: agent
     role: reviewer
     action: review
-    isolation: in_session                # `sealed` from phase 4 (§16)
+    isolation: in_session                # the default; `sealed` isn't available yet
     routes:
       approved: sync
       changes_requested: implement
@@ -93,7 +94,7 @@ steps:
   - id: watch-pr
     kind: watch
     run: eom:watch-pr@1
-    every: 10m                           # default; how often the poller checks (§11)
+    every: 10m                           # default; how often the poller checks the PR
     give_up_after: 14d                   # counted from the last PR activity or person decision
     routes:                              # one result per check, in this order of priority
       merged: merged                     # only when the last verified commit is on the remote
@@ -103,14 +104,14 @@ steps:
       checks_failed: implement
       changes_requested: plan-replies
       author_commented: plan-replies     # the person's own comments, not EO Mini's
-      others_commented: plan-replies     # collaborators only, by default (§4)
+      others_commented: plan-replies     # collaborators only; anyone else's comments are noted, never turned into work
       timed_out: needs-attention
       failed: needs-attention
       cycles_exhausted: needs-attention
 
   - id: plan-replies
     kind: agent
-    role: planner                        # read-only (§9)
+    role: planner                        # reads only: the comments are other people's text
     action: plan_comment_response
     routes:
       planned_change: approve-change
@@ -143,7 +144,7 @@ steps:
   - id: merged
     kind: done
     outcome: success
-    cleanup: [worktree]                  # keeps the local branch; archives first (§7); a done step never routes out
+    cleanup: [worktree]                  # keeps the local branch; archives the work under refs/eom/archive first; a done step never routes out
 
   - id: abandoned
     kind: done

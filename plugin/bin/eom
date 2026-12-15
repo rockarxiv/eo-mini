@@ -1,7 +1,7 @@
 #!/bin/sh
 # EO Mini's plugin shim: runs the one installed `eom` and tells it which
 # contracts this plugin speaks, so a plugin and a binary that don't match
-# refuse to run instead of misbehaving (plan §3, §13).
+# refuse to run instead of misbehaving.
 #
 # It runs, in order: the binary `eom install` recorded, then `eom` in the
 # usual install folders, then `eom` on PATH.

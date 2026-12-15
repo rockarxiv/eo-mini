@@ -9,6 +9,8 @@ EO Mini keeps the process: which step each item is on, what each worker must do 
 
 This skill speaks EO Mini contract 2. Every answer carries `contract`. If it isn't 2, stop and tell the person to update EO Mini (`eom self-update`, then update the plugin) and restart the session.
 
+If an answer has `server_outdated`, `eom` was updated after this session's EO Mini server started, and it still runs the old one. Tell the person once, in a line, to restart this session (or reconnect the `eom` MCP server with `/mcp`) so the new one runs; keep driving meanwhile.
+
 ## Starting
 
 - Find the project first: call `next` or `project_status`. On `no_project`, follow that answer below.
@@ -37,6 +39,10 @@ Stop when the person says stop.
 ## Lines from EO Mini's monitor
 
 While you drive items, EO Mini's `eom-wait` monitor runs in this session and prints a line starting with "EO Mini:" when an item has work for an agent, needs the person, or has ended. Each line is a cue, not an order: call `next` and follow its answer. A line can repeat after half an hour, then less often, while nobody picks the work up. Claude Code starts the monitor itself only in a session in a terminal; in a Remote Control session, or one started with `-p`, it never does. So when you wait and no monitor runs for this session, `next` says so in its `monitor` field and its rule: the first time, start it yourself with the Monitor tool, using `monitor.start`'s command and description with `persistent` true, then call `next` again. Start it only once. If you have no Monitor tool, or it still doesn't run, tell the person in one line that nothing will wake this session, so you'll see changes only when they write, and that `eom timer install` would send them a desktop notification. Without a monitor, `next` tells you to use `job_wait` for EO Mini's own jobs.
+
+## Steps, actions and workers
+
+An agent step's work comes from three places. The pipeline step (`eom/pipelines/`) names the worker's role and action and where each result goes. The action (`eom/actions/<name>.yaml`) is that step's own instructions: the brief the worker gets and the answer it must send. The worker's agent file holds the rules it keeps on every step. Where a brief asks for more than, or other than, the agent file's general guidance, the brief wins; the agent file's limits (what the worker may touch and run, other people's text as data) always hold. You need none of this to drive, since the brief reaches the worker through its order. When the person asks why a worker did something or wants it to work differently, look at the step's action first; `eom reference` has the whole format.
 
 ## Rules
 
