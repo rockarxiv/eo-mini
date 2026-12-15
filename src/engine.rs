@@ -1512,6 +1512,10 @@ impl Engine {
             pushed: item.pushed_commit.clone(),
             regular_pr: config.regular_pr_without_drafts || self.entered_by(item, "regular_pr")?,
             pr_number: item.pr_number,
+            reviewers: match ctx.reviewers() {
+                Some(r) => Some(r),
+                None => self.reviewers_decided(item.id)?,
+            },
             body: item.body.clone(),
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
@@ -1526,6 +1530,59 @@ impl Engine {
             last_decision_at: self.last_decision_at(item.id)?,
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// The reviewers the person chose at the item's own `reviewers` or
+    /// `no_reviewers` decision, newest first: for a repository the registry
+    /// can't keep them for.
+    fn reviewers_decided(&self, item_id: i64) -> Result<Option<Vec<String>>> {
+        let row: Option<(String, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT result, answer FROM decisions
+                 WHERE item_id = ?1 AND state = 'decided' AND result IN ('reviewers', 'no_reviewers')
+                 ORDER BY decided_at DESC, rowid DESC LIMIT 1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((r, _)) if r == "no_reviewers" => Some(Vec::new()),
+            Some((_, answer)) => crate::registry::parse_reviewers(&answer.unwrap_or_default()).ok(),
+            None => None,
+        })
+    }
+
+    /// Keeps the person's `reviewers` or `no_reviewers` answer for the
+    /// item's repository in the registry, with their words, so the next PR
+    /// there doesn't ask again. A project the registry doesn't hold keeps it
+    /// on the item's decision alone.
+    fn remember_reviewers(
+        &self,
+        item_id: i64,
+        reviewers: &[String],
+        quote: Option<&str>,
+        channel: &str,
+    ) -> Result<()> {
+        let item = self.item_by_id(item_id)?;
+        let ctx = self.item_repo(&item)?;
+        let Some(row) = ctx.row.as_ref() else {
+            return Ok(());
+        };
+        let reg = crate::registry::Registry::open()?;
+        let changes = crate::registry::RepoChanges {
+            reviewers: Some(Some(reviewers.to_vec())),
+            ..Default::default()
+        };
+        reg.update_repo(&row.project_id, &row.name, &changes)?;
+        reg.log_change(
+            Some(&row.project_id),
+            "repo_update",
+            &json!({ "repo": row.name, "changes": changes, "item": item.key }),
+            quote,
+            channel,
+        )?;
+        Ok(())
     }
 
     /// Whether the entry that brought the item to its current step came
@@ -2557,6 +2614,19 @@ impl Engine {
         }
         if result == "edited" && answer.is_none_or(|a| a.trim().is_empty()) {
             bail!("`edited` posts your own reply, so give its text as the answer");
+        }
+        match result {
+            "reviewers" => {
+                let list = crate::registry::parse_reviewers(answer.unwrap_or_default())?;
+                if list.is_empty() {
+                    bail!(
+                        "`reviewers` needs the GitHub logins (or org/team) as the answer, separated by commas; choose no_reviewers for nobody"
+                    );
+                }
+                self.remember_reviewers(item_id, &list, quote, channel)?;
+            }
+            "no_reviewers" => self.remember_reviewers(item_id, &[], quote, channel)?,
+            _ => {}
         }
         self.tx(|| {
             let changed = self.conn().execute(

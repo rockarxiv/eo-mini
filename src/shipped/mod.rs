@@ -109,6 +109,11 @@ pub struct RemoteInput {
     /// The item's pull request, once there is one.
     #[serde(default)]
     pub pr_number: Option<i64>,
+    /// For `request-reviewers@1`: who the person said reviews this
+    /// repository's PRs (GitHub logins, or `org/team`). Missing when they
+    /// haven't said yet; empty when they said nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<String>>,
     /// The item's text, for a new pull request.
     #[serde(default)]
     pub body: String,
@@ -274,6 +279,8 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("sync", 1) => sync::run(input),
         ("sync", 2) => sync::run_v2(input),
         ("publish", 2) => publish::run_v2(input),
+        ("publish", 3) => publish::run_v3(input),
+        ("request-reviewers", 1) => pr::request_reviewers(input),
         ("ready-pr", 1) => pr::ready(input),
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
@@ -298,6 +305,8 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("sync", 2),
     ("publish", 1),
     ("publish", 2),
+    ("publish", 3),
+    ("request-reviewers", 1),
     ("ready-pr", 1),
     ("reopen-pr", 1),
     ("pr-state", 1),

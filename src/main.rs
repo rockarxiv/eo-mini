@@ -125,6 +125,11 @@ enum Command {
         /// A git hook (pre-commit, commit-msg) to run as a verify check. Repeatable.
         #[arg(long, value_name = "HOOK")]
         run_hook: Vec<String>,
+        /// Write `delivery.yaml` with an `approve-push` step, so each push
+        /// waits for your yes. Without it, EO Mini pushes each verified,
+        /// scanned commit on its own.
+        #[arg(long)]
+        ask_before_push: bool,
         #[arg(long)]
         json: bool,
     },
@@ -297,11 +302,34 @@ enum Command {
         #[command(subcommand)]
         command: ScriptCommand,
     },
+    /// The pipelines and actions this eom ships, for comparing with a
+    /// repository's eom/ after an update.
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
     /// Run one shipped script, reading its input on stdin (jobs use this).
     #[command(hide = true)]
     ScriptRun {
         /// The script and its version, like worktree@1.
         script: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// List the shipped files, by their path under eom/.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one shipped file as `eom init` would write it today.
+    Show {
+        /// Its path under eom/, like pipelines/delivery.yaml or actions/implement.yaml.
+        file: String,
+        /// For pipelines/delivery.yaml: the version with `approve-push`, which asks before each push.
+        #[arg(long)]
+        ask_before_push: bool,
     },
 }
 
@@ -413,10 +441,15 @@ enum RepoCommand {
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
-        /// The repository is private: the shipped `delivery` pushes without
-        /// asking first. Without it, each push waits for your yes.
+        /// Ask before each push in the shipped `delivery`. Without it, EO
+        /// Mini pushes each verified, scanned commit on its own.
         #[arg(long)]
-        push_without_asking: bool,
+        ask_before_push: bool,
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins
+        /// or org/team, separated by commas; `none` for nobody. Without it,
+        /// EO Mini asks you at the first pull request.
+        #[arg(long)]
+        reviewers: Option<String>,
         /// Run its setup and tests outside the OS sandbox, for a machine
         /// that has none.
         #[arg(long)]
@@ -450,10 +483,19 @@ enum RepoCommand {
         /// "" clears it.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
-        push_without_asking: Option<bool>,
+        ask_before_push: Option<bool>,
         #[arg(long)]
         no_sandbox: Option<bool>,
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins
+        /// or org/team, separated by commas; `none` for nobody. Kept on this
+        /// computer, never in the repository.
+        #[arg(long, conflicts_with = "ask_reviewers_again")]
+        reviewers: Option<String>,
+        /// Forget the reviewers, so EO Mini asks again at the next pull request.
+        #[arg(long)]
+        ask_reviewers_again: bool,
         #[arg(long)]
         json: bool,
     },
@@ -845,6 +887,7 @@ fn run() -> ExitCode {
             no_sandbox,
             no_dry_run,
             run_hook,
+            ask_before_push,
             json,
         } => {
             let opts = init::InitOptions {
@@ -858,6 +901,7 @@ fn run() -> ExitCode {
                 no_sandbox,
                 no_dry_run,
                 run_hooks: run_hook,
+                ask_before_push,
             };
             match init::run(&cwd, &opts) {
                 Ok(r) => {
@@ -1249,11 +1293,17 @@ fn run() -> ExitCode {
                     test_cmd,
                     setup_cmd,
                     default_pipeline,
-                    push_without_asking,
+                    ask_before_push,
+                    reviewers,
                     no_sandbox,
                     json,
                 },
         } => {
+            let reviewers = match reviewers.as_deref().map(eom::registry::parse_reviewers) {
+                Some(Err(e)) => return fail(e),
+                Some(Ok(r)) => Some(r),
+                None => None,
+            };
             let new = eom::registry::NewRepo {
                 name,
                 path: cwd.join(path),
@@ -1264,8 +1314,9 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
-                    push_without_asking,
+                    ask_before_push,
                     no_sandbox,
+                    reviewers,
                 },
             };
             match commands::repo_add(&cwd, project.as_deref(), &new) {
@@ -1299,11 +1350,22 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
-                    push_without_asking,
+                    ask_before_push,
                     no_sandbox,
+                    reviewers,
+                    ask_reviewers_again,
                     json,
                 },
         } => {
+            let reviewers = if ask_reviewers_again {
+                Some(None)
+            } else {
+                match reviewers.as_deref().map(eom::registry::parse_reviewers) {
+                    Some(Err(e)) => return fail(e),
+                    Some(Ok(r)) => Some(Some(r)),
+                    None => None,
+                }
+            };
             let c = eom::registry::RepoChanges {
                 description,
                 path: path.map(|p| cwd.join(p)),
@@ -1312,8 +1374,9 @@ fn run() -> ExitCode {
                 default_pipeline,
                 test_cmd,
                 setup_cmd,
-                push_without_asking,
+                ask_before_push,
                 no_sandbox,
+                reviewers,
             };
             match commands::project_here(&cwd, project.as_deref()).and_then(|id| {
                 eom::projects::update_repo(&id, &repo, &c, None, eom::projects::Channel::Cli)
@@ -1686,6 +1749,46 @@ fn run() -> ExitCode {
             }
         }
 
+        Command::Template { command } => match command {
+            TemplateCommand::List { json } => {
+                let files = eom::templates::files();
+                if json {
+                    print_json(&files.iter().map(|(f, _)| f).collect::<Vec<_>>());
+                } else {
+                    for (f, _) in &files {
+                        println!("{f}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            TemplateCommand::Show {
+                file,
+                ask_before_push,
+            } => {
+                let file = file.trim_start_matches("eom/").replace('\\', "/");
+                if ask_before_push && file != "pipelines/delivery.yaml" {
+                    return fail(anyhow::anyhow!(
+                        "--ask-before-push is only for pipelines/delivery.yaml"
+                    ));
+                }
+                match eom::templates::files()
+                    .into_iter()
+                    .find(|(f, _)| *f == file)
+                {
+                    Some(_) if ask_before_push => {
+                        print!("{}", eom::templates::delivery_with_approve_push());
+                        ExitCode::SUCCESS
+                    }
+                    Some((_, src)) => {
+                        print!("{src}");
+                        ExitCode::SUCCESS
+                    }
+                    None => fail(anyhow::anyhow!(
+                        "EO Mini ships no {file}; `eom template list` lists what it ships"
+                    )),
+                }
+            }
+        },
         Command::Script { command } => {
             let project = match commands::require_project(&cwd) {
                 Ok(p) => p,

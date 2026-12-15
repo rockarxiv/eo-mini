@@ -298,10 +298,10 @@ fn an_approved_plan_moves_on_from_the_persons_older_answer() {
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(&engine, &tok, "Write hello.txt");
     review(&engine, &driver, &key);
-    wait_for_step(&engine, &key, "mark-ready");
+    wait_for_step(&engine, &key, "choose-reviewers");
     let d = decision(&engine, &key);
     engine
-        .decide(&d, "ready", Some("Leave the code as it is."), "cli")
+        .decide(&d, "no_reviewers", Some("Leave the code as it is."), "cli")
         .unwrap();
     wait_for_step(&engine, &key, "watch-pr");
 

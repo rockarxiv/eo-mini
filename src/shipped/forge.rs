@@ -175,6 +175,26 @@ impl Gh {
             .context("GitHub didn't say who gh is signed in as")
     }
 
+    /// Asks these people and teams (`org/team`) to review PR `number`.
+    /// GitHub keeps reviewers it already has, so asking again is harmless.
+    pub fn request_reviewers(&self, number: i64, people: &[String]) -> Result<()> {
+        let path = format!("repos/{}/pulls/{number}/requested_reviewers", self.repo);
+        let mut fields = Vec::new();
+        for p in people {
+            match p.split_once('/') {
+                Some((_, team)) => fields.push(format!("team_reviewers[]={team}")),
+                None => fields.push(format!("reviewers[]={p}")),
+            }
+        }
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        self.api(&args)?;
+        Ok(())
+    }
+
     /// Whether `user` can push to the repository (a collaborator, plan §4).
     pub fn is_collaborator(&self, user: &str) -> bool {
         self.api(&[&format!("repos/{}/collaborators/{user}", self.repo)])

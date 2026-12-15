@@ -38,6 +38,18 @@ pub fn from_plugin() -> bool {
     std::env::var_os(PLUGIN_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// Whether Claude Code has the plugin installed and switched on with its
+/// agents, so sessions can spawn them even when `eom` itself was started
+/// some other way (a server added with `claude mcp add`, say).
+pub fn plugin_agents_installed() -> bool {
+    installed_plugin().is_some_and(|p| {
+        p.enabled
+            && ["eom-implementer", "eom-reviewer", "eom-planner"]
+                .iter()
+                .all(|a| p.path.join("agents").join(format!("{a}.md")).is_file())
+    })
+}
+
 /// Permission rules for a Claude Code settings file, and the folders it lets
 /// sessions work in besides their own (`permissions.additionalDirectories`).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]

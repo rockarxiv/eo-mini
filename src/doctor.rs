@@ -430,6 +430,17 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "Run `eom init` again to add it, then commit eom/.",
         ));
     }
+    let behind = pipelines_behind(&p.eom_dir.join("pipelines"));
+    if !behind.is_empty() || default == "minimal" {
+        let mut what = behind;
+        if default == "minimal" {
+            what.push("new items use minimal, which EO Mini no longer ships and which never opens a pull request".to_string());
+        }
+        checks.push(warn(
+            format!("eom/ is older than this EO Mini: {}", what.join("; ")),
+            "Ask your agent to update EO Mini's files in eom/: its eom-update skill merges the new version in and keeps your own changes. `eom template show pipelines/delivery.yaml` prints what this EO Mini ships.",
+        ));
+    }
 
     let top = p
         .repo
@@ -1064,5 +1075,63 @@ mod tests {
         assert_eq!(parse_claude_version("2.1.104"), Some((2, 1, 104)));
         assert!(parse_claude_version("2.1.104").unwrap() < MONITORS_SINCE);
         assert_eq!(parse_claude_version("unknown"), None);
+    }
+}
+
+/// Steps in `dir`'s pipelines that run a shipped script at an older version
+/// than this EO Mini's newest, like "delivery.yaml's publish runs
+/// eom:publish@2 (this EO Mini has @3)".
+pub fn pipelines_behind(dir: &Path) -> Vec<String> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        if f.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            continue;
+        }
+        let Ok(p) = fs::read_to_string(&f)
+            .map_err(|_| ())
+            .and_then(|s| crate::pipeline::Pipeline::parse(&s).map_err(|_| ()))
+        else {
+            continue;
+        };
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        for step in &p.steps {
+            let Some(Ok(crate::scripts::ScriptRef::Shipped {
+                name: script,
+                version,
+            })) = step.run.as_deref().map(crate::scripts::parse_run)
+            else {
+                continue;
+            };
+            let newest = crate::scripts::shipped_versions(&script).into_iter().max();
+            if let Some(newest) = newest.filter(|n| *n > version) {
+                out.push(format!(
+                    "{name}'s {} runs eom:{script}@{version} (this EO Mini has @{newest})",
+                    step.id
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod behind_tests {
+    #[test]
+    fn the_shipped_pipelines_are_never_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (file, src) in crate::templates::PIPELINES {
+            std::fs::write(tmp.path().join(file), src).unwrap();
+        }
+        assert!(super::pipelines_behind(tmp.path()).is_empty());
+        let old = crate::templates::DELIVERY.replace("eom:publish@3", "eom:publish@2");
+        std::fs::write(tmp.path().join("delivery.yaml"), old).unwrap();
+        assert_eq!(
+            super::pipelines_behind(tmp.path()),
+            ["delivery.yaml's publish runs eom:publish@2 (this EO Mini has @3)"]
+        );
     }
 }

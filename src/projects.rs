@@ -123,8 +123,10 @@ pub fn delivery_line(file: &str, p: &Pipeline) -> String {
         .filter(|s| matches!(s.kind.as_str(), "agent" | "script" | "watch"))
         .map(|s| s.id.as_str())
         .collect();
-    let mut ends = if runs("eom:publish") {
+    let mut ends = if runs("eom:publish@1") || runs("eom:publish@2") {
         "ends in a draft pull request you mark ready".to_string()
+    } else if runs("eom:publish") {
+        "ends in a pull request, ready for review".to_string()
     } else {
         "ends in a local branch, nothing is pushed".to_string()
     };
@@ -165,18 +167,13 @@ fn pipelines(row: &RepoRow, has_file: bool) -> Vec<Value> {
             }
         }
     } else {
-        let delivery = if row.settings.push_without_asking {
-            templates::DELIVERY.to_string()
-        } else {
+        let delivery = if row.settings.ask_before_push {
             templates::delivery_with_approve_push()
+        } else {
+            templates::DELIVERY.to_string()
         };
-        for (name, src) in [
-            ("minimal", templates::MINIMAL.to_string()),
-            ("delivery", delivery),
-        ] {
-            if let Ok(p) = Pipeline::parse(&src) {
-                out.push(json!({ "name": name, "delivers": delivery_line(name, &p) }));
-            }
+        if let Ok(p) = Pipeline::parse(&delivery) {
+            out.push(json!({ "name": "delivery", "delivers": delivery_line("delivery", &p) }));
         }
     }
     out
@@ -246,8 +243,19 @@ fn read_repo(row: &RepoRow) -> Value {
         "problems": problems,
     });
     if !f {
-        v["push_without_asking"] = json!(s.push_without_asking);
+        v["ask_before_push"] = json!(s.ask_before_push);
         v["no_sandbox"] = json!(s.no_sandbox);
+    }
+    // The person's own list, kept in the registry whether or not the
+    // repository has eom/.
+    v["reviewers"] = match &s.reviewers {
+        Some(r) => json!(r),
+        None => json!(null),
+    };
+    if s.reviewers.is_none() {
+        v["reviewers_note"] = json!(
+            "Nobody has said who reviews this repository's pull requests yet; EO Mini asks the person when it opens the first one. Ask them earlier if you can, and set it with repo_update (reviewers; [] for nobody)."
+        );
     }
     v
 }

@@ -1186,7 +1186,7 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         out.error(
             None,
             "no-pipelines",
-            "there are no pipelines; run `eom init` to write minimal.yaml".into(),
+            "there are no pipelines; run `eom init` to write delivery.yaml".into(),
         );
         report.extend(dir, out.findings);
     }

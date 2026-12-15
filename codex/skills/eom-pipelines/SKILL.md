@@ -1,6 +1,6 @@
 ---
 name: eom-pipelines
-description: Change how EO Mini runs work in this repository, by editing a pipeline in eom/pipelines/ or an action in eom/actions/. Use when the person asks to change the process ("add a lint step to minimal", "ask me before publishing", "let the reviewer loop more times").
+description: Change how EO Mini runs work in this repository, by editing a pipeline in eom/pipelines/ or an action in eom/actions/. Use when the person asks to change the process ("add a lint step to delivery", "ask me before publishing", "let the reviewer loop more times").
 ---
 
 # Changing an EO Mini pipeline
