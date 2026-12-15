@@ -945,6 +945,15 @@ impl Engine {
                     v["rule"].as_str().unwrap_or_default()
                 ));
             }
+            v["rule"] = json!(format!(
+                "{} In decide, pass as shown what you put to the person, in your own words.",
+                v["rule"].as_str().unwrap_or_default()
+            ));
+            // Kept with the decision, so a later look sees what was asked.
+            self.conn().execute(
+                "UPDATE decisions SET relayed = ?1 WHERE id = ?2",
+                params![v.to_string(), id],
+            )?;
             return Ok(v);
         }
         // 3. Nothing to act on: what each item waits on.

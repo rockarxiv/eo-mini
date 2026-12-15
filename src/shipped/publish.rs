@@ -204,7 +204,12 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             )
         }
     };
-    let pr_info = pr_entry(&pr, &verified);
+    let mut pr_info = pr_entry(&pr, &verified);
+    if to_push {
+        // The PR was read before the push, so its head is the old one; the
+        // push moved the branch to the verified commit.
+        pr_info["pr_head"] = json!(verified);
+    }
     for (k, v) in pr_info.as_object().into_iter().flatten() {
         entry[k] = v.clone();
     }

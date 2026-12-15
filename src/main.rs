@@ -186,6 +186,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show an item's decisions: what EO Mini asked, what the person was
+    /// shown, and what they chose, in their words.
+    Decisions {
+        /// The item, like EOM-12.
+        item: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the Claude Code permission rules EO Mini proposes here, the
     /// project's worktree folder among them.
     Permissions {
@@ -992,6 +1000,28 @@ fn main() -> ExitCode {
                         }
                         if let Some(next) = &page.next_cursor {
                             println!("Older calls: add --before {next}.");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Decisions { item, json } => {
+            let found = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| s.decisions_of(&item));
+            match found {
+                Ok(ds) => {
+                    if json {
+                        print_json(&ds);
+                    } else if ds.is_empty() {
+                        println!("{item} has had no decisions.");
+                    } else {
+                        for d in &ds {
+                            println!("{}", commands::decision_lines(d));
                         }
                     }
                     ExitCode::SUCCESS

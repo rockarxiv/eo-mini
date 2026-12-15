@@ -2515,11 +2515,13 @@ impl Engine {
         answer: Option<&str>,
         channel: &str,
     ) -> Result<Decided> {
-        self.decide_as(id, result, answer, channel, None, None)
+        self.decide_as(id, result, answer, channel, None, None, None)
     }
 
     /// Records a decision with the person's words quoted and the driver that
-    /// relayed it, when it came through `decide`.
+    /// relayed it, when it came through `decide`, and what the driver says it
+    /// showed the person.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_as(
         &self,
         id: &str,
@@ -2528,6 +2530,7 @@ impl Engine {
         channel: &str,
         quote: Option<&str>,
         driver: Option<&str>,
+        shown: Option<&str>,
     ) -> Result<Decided> {
         let row: Option<(i64, String, String, String, Option<String>)> = self
             .conn()
@@ -2558,9 +2561,9 @@ impl Engine {
         self.tx(|| {
             let changed = self.conn().execute(
                 "UPDATE decisions SET state = 'decided', result = ?1, answer = ?2, channel = ?3, decided_at = ?4,
-                    quote = ?6, decided_by_driver_id = ?7
+                    quote = ?6, decided_by_driver_id = ?7, shown = COALESCE(?8, shown)
                  WHERE id = ?5 AND state IN ('pending', 'relayed')",
-                params![result, answer, channel, self.now(), id, quote, driver],
+                params![result, answer, channel, self.now(), id, quote, driver, shown],
             )?;
             if changed == 0 {
                 bail!("decision {id} was made by someone else just now");
@@ -2568,7 +2571,7 @@ impl Engine {
             self.event(
                 Some(item_id),
                 "decided",
-                json!({ "decision": id, "result": result, "channel": channel, "quote": quote }),
+                json!({ "decision": id, "result": result, "channel": channel, "quote": quote, "answer": answer, "shown": shown }),
             )?;
             let item = self.item_by_id(item_id)?;
             if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
@@ -3042,6 +3045,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Records how CI stands on the PR's head (`pr_ci`), when a look at the
+    /// PR found it changed since the last record, so the item's log shows
+    /// CI going from pending to passing or failing, even on quiet looks.
+    fn note_ci(&self, item_id: i64, entry: &Value) -> Result<()> {
+        let ci = &entry["ci"];
+        let Some(state) = ci["state"].as_str() else {
+            return Ok(());
+        };
+        let head = entry["pr_head"].as_str().unwrap_or_default();
+        let last: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT data FROM events WHERE item_id = ?1 AND kind = 'pr_ci' ORDER BY id DESC LIMIT 1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last: Value = last
+            .and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or(Value::Null);
+        if last["head"] == head && last["checks"] == ci["checks"] {
+            return Ok(());
+        }
+        let mut data = ci.clone();
+        data["head"] = json!(head);
+        data["state"] = json!(state);
+        self.event(Some(item_id), "pr_ci", data)
+    }
+
     /// Records a job's result and routes its item. Returns false when another
     /// process got there first.
     fn finish_job(&self, job: &Job, res: &JobResult) -> Result<bool> {
@@ -3257,6 +3289,7 @@ impl Engine {
             "UPDATE watches SET failures = 0 WHERE item_id = ?1 AND step = ?2",
             params![item_id, step],
         )?;
+        self.note_ci(item_id, entry)?;
         if result == pipeline::WAITING {
             let since: i64 = self.conn().query_row(
                 "SELECT since FROM watches WHERE item_id = ?1 AND step = ?2",
@@ -3356,6 +3389,9 @@ impl Engine {
         let Some((id, old, question)) = pending else {
             return Ok(());
         };
+        if result != pipeline::FAILED {
+            self.note_ci(item_id, entry)?;
+        }
         let ir = self.item_rules(&item)?;
         if result != pipeline::FAILED
             && let Some(pr_state) = entry["pr_state"].as_str()
@@ -3417,6 +3453,13 @@ impl Engine {
             self.conn().execute(
                 "UPDATE items SET base_commit = ?1, updated_at = ?2 WHERE id = ?3",
                 params![base, now, item.id],
+            )?;
+            // The worktree branched from a newer base than the one the
+            // item's rules were read from; the rules stay as they were.
+            self.event(
+                Some(item.id),
+                "base_moved",
+                json!({ "branched_from": base, "rules_from": item.base_commit }),
             )?;
         }
         if matches!(script, "publish" | "ready-pr" | "reopen-pr") && result != pipeline::FAILED {

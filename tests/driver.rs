@@ -272,6 +272,7 @@ fn a_stale_decision_id_is_refused() {
             "mcp",
             Some("retry, call it --fast"),
             Some(&d.id),
+            None,
         )
         .unwrap();
     assert!(err(engine.decide(&id, "abandon", None, "mcp")).contains("already made"));

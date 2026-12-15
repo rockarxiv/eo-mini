@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::forge::Gh;
+use super::forge::{FAILING, Gh};
 use super::pr::state_of;
 use super::{Input, Output};
 use crate::git::Safe;
@@ -130,8 +130,6 @@ fn ids(state: &Value, key: &str) -> BTreeSet<String> {
         .collect()
 }
 
-const FAILING: &[&str] = &["failure", "timed_out", "action_required", "startup_failure"];
-
 fn watch(input: &Input) -> Result<Output> {
     let Some(remote) = input.remote.as_ref() else {
         bail!("the job has no remote settings");
@@ -152,7 +150,13 @@ fn watch(input: &Input) -> Result<Output> {
         _ => Value::Object(Map::new()),
     };
     let pr = gh.pr(n)?;
-    let base = json!({ "pr_number": n, "pr_url": pr.url, "pr_state": state_of(&pr), "pr_head": pr.head_sha });
+    // The checks on the head commit, read once: their summary goes in every
+    // entry, so the item's log shows how CI stood at each look.
+    let runs = gh.check_runs(&pr.head_sha);
+    let mut base = json!({ "pr_number": n, "pr_url": pr.url, "pr_state": state_of(&pr), "pr_head": pr.head_sha });
+    if let Ok(runs) = &runs {
+        base["ci"] = crate::shipped::forge::ci_summary(runs);
+    }
     let mut news: Vec<String> = Vec::new();
     let mut active = false;
 
@@ -248,7 +252,7 @@ fn watch(input: &Input) -> Result<Output> {
     }
 
     // Checks on the head commit.
-    let runs = gh.check_runs(&pr.head_sha)?;
+    let runs = runs?;
     let reported_checks = ids(&state["checks"], &pr.head_sha);
     let failing: Vec<&Value> = runs
         .iter()
