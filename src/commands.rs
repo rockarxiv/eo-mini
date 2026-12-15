@@ -511,6 +511,63 @@ pub fn print_log(events: &[Event], item: Option<&str>) {
     }
 }
 
+/// One decision as a few lines for `eom decisions`: when and what was
+/// asked, what the person was shown, and what they chose.
+pub fn decision_lines(d: &crate::store::DecisionRecord) -> String {
+    let mut lines = vec![format!(
+        "{} {} at {} ({})",
+        ids::format_ms(d.created_at),
+        d.id,
+        d.step,
+        d.state
+    )];
+    let mut push = |label: &str, text: &str| {
+        let text = text.trim().replace('\n', "\n    ");
+        lines.push(format!("  {label}: {text}"));
+    };
+    push("asked", &d.question);
+    if let Some(q) = &d.worker_question {
+        push("worker asked", q);
+    }
+    if let Some(r) = d.results.as_array() {
+        let r: Vec<&str> = r.iter().filter_map(|v| v.as_str()).collect();
+        push("results", &r.join(", "));
+    }
+    match (d.relayed_at, &d.shown) {
+        (_, Some(shown)) => push("shown", shown),
+        (Some(at), None) => push(
+            "shown",
+            &format!(
+                "(relayed at {}; the agent didn't say what it showed)",
+                ids::format_ms(at)
+            ),
+        ),
+        (None, None) => {}
+    }
+    if let Some(r) = &d.result {
+        push(
+            "chose",
+            &format!(
+                "{r}{}{}",
+                d.channel
+                    .as_deref()
+                    .map(|c| format!(" (by {c})"))
+                    .unwrap_or_default(),
+                d.decided_at
+                    .map(|t| format!(" at {}", ids::format_ms(t)))
+                    .unwrap_or_default()
+            ),
+        );
+    }
+    if let Some(q) = &d.quote {
+        push("their words", q);
+    }
+    if let Some(a) = &d.answer {
+        push("answer", a);
+    }
+    lines.join("\n")
+}
+
 /// One driver choice on a failed job, as a sentence for `eom status`.
 fn agent_choice_line(c: &crate::store::AgentChoice) -> String {
     let step = c.step.as_deref().unwrap_or("a step");

@@ -188,6 +188,40 @@ fn failing_ci_brings_the_item_back_and_a_merge_ends_it() {
     gh.check(&pushed2, "test", "success");
     run_now(&engine, &key, "watch");
     assert_at(&engine, &key, "watch");
+    // The item's log records how CI stood on each head, when it changed.
+    let ci: Vec<Value> = engine
+        .store
+        .conn()
+        .prepare("SELECT data FROM events WHERE kind = 'pr_ci' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|d| serde_json::from_str(&d.unwrap()).unwrap())
+        .collect();
+    let states: Vec<(&str, &str)> = ci
+        .iter()
+        .map(|c| (c["head"].as_str().unwrap(), c["state"].as_str().unwrap()))
+        .collect();
+    assert!(states.contains(&(pushed.as_str(), "failing")), "{ci:?}");
+    assert_eq!(
+        states.last(),
+        Some(&(pushed2.as_str(), "passing")),
+        "{ci:?}"
+    );
+    assert_eq!(ci.last().unwrap()["checks"][0]["name"], "test", "{ci:?}");
+    // A second quiet look with nothing new records nothing more.
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+    let count: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'pr_ci'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count as usize, ci.len());
 
     gh.merge(1);
     run_now(&engine, &key, "watch");

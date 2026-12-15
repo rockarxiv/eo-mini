@@ -86,7 +86,13 @@ pub fn state(input: &Input) -> Output {
     let go = || -> Result<Output> {
         let (gh, n, _) = gh_and_number(input)?;
         let pr = gh.pr(n)?;
-        Ok(Output::ok("checked", entry(&pr)))
+        let mut e = entry(&pr);
+        // How CI stands on the head, for the item's log; a check read that
+        // fails leaves it out rather than failing the look.
+        if let Ok(runs) = gh.check_runs(&pr.head_sha) {
+            e["ci"] = crate::shipped::forge::ci_summary(&runs);
+        }
+        Ok(Output::ok("checked", e))
     };
     go().unwrap_or_else(|e| Output::failed(format!("{e:#}"), json!({})))
 }

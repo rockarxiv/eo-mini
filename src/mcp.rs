@@ -238,6 +238,11 @@ pub struct DecideParams {
     pub answer: Option<String>,
     /// The person's own words choosing this, quoted exactly.
     pub quote: String,
+    /// What you put to the person before they chose, in your own words: the
+    /// question, the choices and anything you summed up for them. Kept with
+    /// the decision for a later look at the run.
+    #[serde(default)]
+    pub shown: Option<String>,
     /// Only with `allow_finding`, and only when the person separately said
     /// yes to allowing the finding for every later item too: EO Mini adds it
     /// to eom/allowed-findings.yaml, which the person then commits.
@@ -1336,6 +1341,7 @@ impl Server {
                 "mcp",
                 Some(p.quote.trim()),
                 driver.as_deref(),
+                p.shown.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             )?;
             let mut v = serde_json::to_value(d)?;
             if future {

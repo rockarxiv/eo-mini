@@ -88,6 +88,11 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V14,
     },
+    // Older binaries ignore what was shown at a decision, so no new contract.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V15,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -286,6 +291,14 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// What the person was shown at each decision: the question EO Mini gave the
+/// driver when it relayed it (`relayed`, JSON), and what the driver says it
+/// put to the person (`shown`, its own words, from `decide`).
+const SCHEMA_V15: &str = r#"
+ALTER TABLE decisions ADD COLUMN relayed TEXT;
+ALTER TABLE decisions ADD COLUMN shown TEXT;
 "#;
 
 /// The call log: every MCP tool call `eom mcp` answered, with what came in,
@@ -906,6 +919,41 @@ impl Store {
         Ok(out)
     }
 
+    /// An item's decisions, oldest first, with what was relayed, what the
+    /// person was shown and what they chose (`eom decisions`).
+    pub fn decisions_of(&self, key: &str) -> Result<Vec<DecisionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id, d.step, d.state, d.question, d.worker_question, d.results,
+                    d.created_at, d.relayed_at, d.relayed, d.shown, d.result, d.quote,
+                    d.answer, d.channel, d.decided_at
+             FROM decisions d JOIN items i ON i.id = d.item_id
+             WHERE i.key = ?1 ORDER BY d.created_at, d.id",
+        )?;
+        let rows = stmt.query_map([key], |r| {
+            let json = |v: Option<String>| {
+                v.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            };
+            Ok(DecisionRecord {
+                id: r.get(0)?,
+                step: r.get(1)?,
+                state: r.get(2)?,
+                question: r.get(3)?,
+                worker_question: r.get(4)?,
+                results: json(r.get(5)?).unwrap_or_default(),
+                created_at: r.get(6)?,
+                relayed_at: r.get(7)?,
+                relayed: json(r.get(8)?),
+                shown: r.get(9)?,
+                result: r.get(10)?,
+                quote: r.get(11)?,
+                answer: r.get(12)?,
+                channel: r.get(13)?,
+                decided_at: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Decisions the person hasn't made yet.
     pub fn pending_decisions(&self) -> Result<Vec<PendingDecision>> {
         let mut stmt = self.conn.prepare(
@@ -1010,4 +1058,26 @@ pub fn all_store_paths() -> Result<Vec<PathBuf>> {
     };
     out.sort();
     Ok(out)
+}
+
+/// One decision, for `eom decisions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionRecord {
+    pub id: String,
+    pub step: String,
+    pub state: String,
+    pub question: String,
+    pub worker_question: Option<String>,
+    pub results: serde_json::Value,
+    pub created_at: i64,
+    pub relayed_at: Option<i64>,
+    /// What EO Mini gave the driver to ask the person.
+    pub relayed: Option<serde_json::Value>,
+    /// What the driver says it put to the person.
+    pub shown: Option<String>,
+    pub result: Option<String>,
+    pub quote: Option<String>,
+    pub answer: Option<String>,
+    pub channel: Option<String>,
+    pub decided_at: Option<i64>,
 }
