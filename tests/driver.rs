@@ -135,6 +135,13 @@ fn an_item_runs_implement_then_review_to_done() {
         "{b}"
     );
     assert_eq!(b["answer_schema"]["required"][0], "result");
+    // A worker hands in only once nothing it started is still running.
+    let rules = b["rules"].as_str().unwrap();
+    assert!(
+        rules.contains("Call submit or ask only when nothing you started is still running"),
+        "{rules}"
+    );
+    assert!(rules.contains("call heartbeat"), "{rules}");
 
     let s = engine.submit(&t, &done()).unwrap();
     assert_eq!(s["status"], "routed", "{s}");
