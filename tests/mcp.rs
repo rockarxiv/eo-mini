@@ -461,3 +461,53 @@ fn job_wait_waits_on_a_job_within_its_cap() {
     assert!(err, "{v}");
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn guide_serves_the_reference_built_into_the_binary() {
+    let repo = Repo::new(&[]);
+    let mut c = Client::start(&repo.dir);
+    let (list, err) = c.call("guide", json!({}));
+    assert!(!err);
+    let topics: Vec<&str> = list["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["topic"].as_str().unwrap())
+        .collect();
+    assert!(
+        topics.contains(&"reference") && topics.contains(&"shipped-scripts"),
+        "{topics:?}"
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "reference" }));
+    assert!(!err);
+    let text = v["text"].as_str().unwrap();
+    for want in [
+        "`$return`",
+        "`max_cycles`",
+        "`give_up_after`",
+        "`cleanup`",
+        "`secret-scan`",
+        "eom:publish@3",
+        "remote_changed",
+    ] {
+        assert!(text.contains(want), "{want}");
+    }
+    assert!(
+        !text.contains("docs/pipelines.md"),
+        "the reference doesn't send the agent to the repository"
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "shipped-scripts" }));
+    assert!(!err);
+    assert!(
+        v["text"]
+            .as_str()
+            .unwrap()
+            .contains("- unchanged_draft: nothing new to push")
+    );
+
+    let (v, err) = c.call("guide", json!({ "topic": "nope" }));
+    assert!(err);
+    assert!(v.to_string().contains("shipped-scripts"), "{v}");
+}

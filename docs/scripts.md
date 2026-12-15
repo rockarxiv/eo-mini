@@ -1,8 +1,8 @@
-# Project scripts
+## Project scripts
 
-A pipeline's script and watch steps run either a script shipped with EO Mini (`run: eom:publish@1`) or one of the project's own scripts (`run: lint`). This page is about the project's own scripts. The design behind them is [plan §10](plan.md#10-scripts).
+A pipeline's script and watch steps run either a script shipped with EO Mini (`run: eom:publish@3`) or one of the project's own scripts (`run: lint`). This part is about the project's own scripts.
 
-## Where a script lives
+### Where a script lives
 
 A project script is two files in `eom/scripts/`:
 
@@ -26,7 +26,7 @@ secrets: [NPM_TOKEN]     # names from `eom secret set` it gets on stdin
 
 A watch script (`use: watch`) may also answer `waiting`, which EO Mini never routes: it means nothing new yet. Results the script lists in `outside_text_results` carry text from people outside the project, like a ticket comment, so a pipeline must send them to a planner step first, as it does for the PR watch's comment results.
 
-## Scripts are rules
+### Scripts are rules
 
 `eom/scripts/` is part of `eom/`, so it's guarded like a pipeline:
 
@@ -34,24 +34,24 @@ A watch script (`use: watch`) may also answer `waiting`, which EO Mini never rou
 - **Items run the committed copy.** When an item is created, EO Mini records in its rules the manifest and program committed on the base branch, with a content hash. A later edit, committed or not, doesn't reach items already running. An item that uses a script that isn't committed on the base branch isn't made: commit the script there first.
 - **Items can't change them.** In an item's own branch, the `no-rule-edits` check fails a commit that touches `eom/` unless the item was made with `allow_rule_edits: true`, and even then the change runs only for later items, once it's on the base branch.
 
-## Checking a script
+### Checking a script
 
-- `eom validate` checks every manifest with its program, and every step that runs a script. The codes are in [pipelines.md](pipelines.md#script-rules).
+- `eom validate` checks every manifest with its program, and every step that runs a script. The codes are under "Script rules" (`eom reference`).
 - `eom script list` shows each script, its results, and whether the copy in your working tree is the one committed on the base branch. `--json` gives the same as data.
 - `eom doctor` says the same, and warns about programs in `needs` that aren't on PATH and secrets that aren't set.
 
-## Running a script
+### Running a script
 
-A step that runs a project script queues it as a **job**, like a shipped script (plan §7). The job:
+A step that runs a project script queues it as a **job**, like a shipped script. The job:
 
 - writes the item's kept copy of the program to EO Mini's data folder (by its hash) and runs that, never the working tree's;
 - runs it in the item's worktree, or in the repository's main checkout before the item has one;
 - runs it outside the verify sandbox, with the network, your environment and the secrets its manifest declares;
-- stops it once it runs past `time_limit`; and runs it again after a crash of EO Mini itself only when `safe_to_repeat` is true. When a run fails, the driver may also choose to retry it only when `safe_to_repeat` is true ([pipelines.md](pipelines.md#failed-jobs-the-driver-judges)).
+- stops it once it runs past `time_limit`; and runs it again after a crash of EO Mini itself only when `safe_to_repeat` is true. When a run fails, the driver may also choose to retry it only when `safe_to_repeat` is true (see "Failed jobs the driver judges").
 
 On Windows the program runs through Git for Windows' `sh`, which reads its `#!` line.
 
-### What it reads
+#### What it reads
 
 One JSON object on stdin:
 
@@ -76,7 +76,7 @@ One JSON object on stdin:
 
 `worktree`, `branch`, the commits and `pr` are null until the item has them. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
 
-### What it answers
+#### What it answers
 
 One JSON object on stdout, and nothing else there (write logs to stderr; both go to the job's run log, which `eom logs <item>` lists), then exit with status 0:
 
@@ -90,6 +90,6 @@ One JSON object on stdout, and nothing else there (write logs to stderr; both go
 
 Anything else is `failed`, with the reason: a result the manifest doesn't declare, no JSON on stdout (the last 64 KiB of stderr is kept, and its end shown), more than 1 MiB on stdout, an exit status other than 0 or a signal, even after a valid answer, or running past the time limit. A script that runs past its limit is stopped together with every process it started (on Unix its whole process tree; on Windows the job's job object) before the item moves on, so nothing it left running races the item's cleanup. The secrets' values are removed from everything the script answers before EO Mini stores it. A watch script that fails three times in a row sends the item on with `failed`.
 
-### Trying it
+#### Trying it
 
 `eom script test <name>` runs the working tree's copy once, as a job would, on a sample input for no item (with `state` null and the declared secrets that are set). `--input FILE` uses your own JSON instead. It exits 1 when the script doesn't answer a declared result, and says how the script ended when its answer doesn't count (its exit status, the signal that stopped it, or its time limit); `--json` gives `exit_status`, `signal` and `cause` too. `eom log <item>` shows the first 12 characters of the hash of the copy each job ran.

@@ -202,6 +202,17 @@ fn needs_input_must_be_routed_on_every_agent_step() {
 }
 
 #[test]
+fn an_unrouted_shipped_result_says_what_it_means() {
+    let mut v = delivery();
+    unroute(&mut v, "publish", "remote_changed");
+    has_message(
+        &check(&v),
+        "unrouted-result",
+        "`eom:publish@3` can answer it: someone else pushed to the PR branch",
+    );
+}
+
+#[test]
 fn verify_failed_and_failed_must_be_routed_on_verify_steps() {
     let mut v = minimal();
     unroute(&mut v, "implement", "verify_failed");

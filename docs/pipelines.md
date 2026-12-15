@@ -1,8 +1,8 @@
 # Pipelines and what `eom validate` checks
 
-A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order listed; each step ends with a **result**, and the step's `routes` say which step comes next for each result. The design behind this is [plan §5](plan.md#5-pipelines). This page is the reference for the file format and for every rule `eom validate` checks.
+A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order an item reaches them, starting with the first; each step ends with a **result**, and the step's `routes` say which step comes next for each result. This page is the reference for the file format and for every rule `eom validate` checks. `eom reference` prints it, with the shipped scripts and the project script contract, and the `guide` tool serves it as the topic `reference`; `eom reference scripts` lists only the shipped scripts and what each result means.
 
-`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data.
+`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data. `eom template show pipelines/delivery.yaml` prints the shipped pipeline, a complete example with a comment on each route.
 
 ## The format
 
@@ -11,39 +11,104 @@ name: Delivery
 max_cycles: 6            # backward moves allowed since a person last decided (default 6)
 agent_tries: 3           # retry and rework choices the driver may make on failed jobs (default 3, 0 turns it off)
 steps:
-  - id: implement        # lower case letters, digits and hyphens
+  - id: implement        # lower case letters, digits, hyphens and underscores
     kind: agent          # agent | script | watch | person | done
     ...
     routes: { done: review, needs_input: needs-attention, ... }
 ```
 
-| Kind | Fields | Results it can give |
-|---|---|---|
-| `agent` | `role` (implementer, reviewer, planner), `action`, optional `isolation` (`worktree`; `sealed` is an optional backlog item), `verify`, `max_attempts` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; with `isolation: sealed`, `failed` |
-| `script` | `run` (`eom:<name>@<version>`, or a project script's name), `verify`, `max_attempts` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
-| `watch` | `run` (a watch script), `every` (default 10m), `give_up_after` | the script's results, `failed`; with `give_up_after`, `timed_out` |
-| `person` | `question`, `results` | exactly the `results` listed |
-| `done` | `outcome` (success, abandoned), `cleanup` (worktree, branch) | none |
+The pipeline's own fields: `name` (required), `max_cycles`, `agent_tries` and `steps`. Every step has an `id`, used once, and a `kind`; the other fields depend on the kind.
 
-Agent, script and watch steps also take `agent_judges: false`, which keeps their failed jobs with the person (see below).
+| Kind | What it does | Fields | Results it can give |
+|---|---|---|---|
+| `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. | `role` (`implementer`, `reviewer`, `planner`), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
+| `script` | EO Mini runs a script as a job and routes by its answer. | `run`, optional `verify`, `max_attempts`, `agent_judges` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
+| `watch` | EO Mini runs a watch script every `every` until it reports something. | `run` (a watch script), `every` (default 10m), `give_up_after`, `agent_judges` | the script's results, `failed`; with `give_up_after`, `timed_out` |
+| `person` | The driver asks the person `question` and they pick one of `results`. | `question`, `results` | exactly the `results` listed |
+| `done` | The item ends here. | `outcome` (`success` or `abandoned`), `cleanup` (`worktree`, `branch`) | none: a done step has no routes |
 
-Any step that can move back may also route `cycles_exhausted`. A route's target is a step id or `$return`, which sends the item back to the step that sent it here.
+Any step that can move back may also route `cycles_exhausted`.
 
-`verify` lists checks EO Mini runs on the step's work: `commit`, `staged-files`, `secret-scan`, `no-rule-edits`, `agent-config-edits`, `tests`. When a worker submits on such a step, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit; a failing check answers `verify_failed`, a problem in the job itself `failed`. Phase 1 runs every check but `secret-scan` (phase 2), on `agent` steps only, and `staged-files` only warns about large files.
+### The fields
 
-Shipped scripts: `worktree@1`, `sync@1`, `sync@2`, `publish@1`, `publish@2`, `ready-pr@1`, `reply-pr@1`, `reopen-pr@1`, `cleanup@1`, and the watch script `watch-pr@1`. A project's own scripts are in [scripts.md](scripts.md).
+- `role`: the worker who does an agent step. Each role has an agent file the plugin installs (`eom-implementer`, `eom-reviewer`, `eom-planner`), with the rules that worker always keeps. The implementer edits the item's worktree; the reviewer reads it and runs read-only commands; the planner only reads.
+- `action`: the name of the action the step asks for, `eom/actions/<name>.yaml` or a shipped one (see "Action rules" below). The action holds the brief the worker gets, the results it may answer and the JSON Schema of its answer.
+- `isolation`: where the worker runs. `in_session` (the default) is a subagent of the driving session; `sealed` isn't available yet, and a step may route `failed` ahead of time for when it is.
+- `verify`: the checks EO Mini runs on the step's work, below.
+- `max_attempts`: how many times the step may run in a row (routing to itself, or an order that ends without an answer) before it answers `attempts_exhausted` instead. Agent steps default to 3; script steps have no limit unless set.
+- `agent_judges: false`: keeps this step's failed jobs with the person; the driver never judges them (see "Failed jobs the driver judges").
+- `run`: the script a script or watch step runs: `eom:<name>@<version>` for a shipped one, or the name of a project script in `eom/scripts/`. The version is part of the name so an item keeps the version it started with.
+- `every`: how often a watch step checks, a duration like `10m` or `2h`.
+- `give_up_after`: how long a watch step waits for something to happen, counted from the step's start, from the last activity the script reports, or from the person's last decision, whichever is latest. Past it, the step answers `timed_out`.
+- `question`: what the driver asks the person at a person step. Without it, the driver says why the item is there.
+- `results`: the answers a person step offers. Some names are special: `retry` and `allow_finding` usually route to `$return`; `rework` is offered only once the item has a worktree, `allow_finding` only after a secret-scan finding, `reopen` only for a closed PR, `new_pr` only where there was a PR, `finish` only for a merged one, and `approved` not while a reply is blocked.
+- `outcome`: how a done step ends the item.
+- `cleanup`: what a done step removes, after archiving the item's work under `refs/eom/archive`: `worktree` removes the item's worktree, `branch` its local branch. The PR and the remote branch are left as they are.
+- `routes`: for each result, the id of the step that comes next, or `$return`.
 
-`sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
+### Results EO Mini gives itself
 
-`publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and `delivery.yaml` routes that to the `no-drafts` person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event); `rework` and `abandon` work as elsewhere. A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
+| Result | When |
+|---|---|
+| `needs_input` | A worker called `ask`: it can't go on without the person. Route it to a person step. |
+| `failed` | A job failed: a script crashed, timed out, lacked a tool or gave an answer that didn't count, or a step's `verify` job couldn't run its checks. |
+| `verify_failed` | A check in the step's `verify` failed on the commit. The next step's entry says which and why. |
+| `attempts_exhausted` | The step ran `max_attempts` times in a row without moving on. |
+| `cycles_exhausted` | The item would move back more than `max_cycles` times since the person last decided. The item goes here instead of where it would have gone. |
+| `timed_out` | A watch step with `give_up_after` saw nothing in that time. |
+| `waiting` | A watch script's "nothing new yet". It is never routed: the watch checks again after `every`. |
 
-`publish@3` opens a regular pull request, ready for review, as soon as the branch is pushed, and answers `opened`; it never opens a draft, so there's no `mark-ready` on the way. If someone makes the PR a draft on GitHub later, it answers `pushed_draft` or `unchanged_draft` as before, and `delivery.yaml` sends that to `mark-ready`. `regular_pr_without_drafts` no longer matters for it. After `opened`, `delivery.yaml` runs `eom:request-reviewers@1`: with the repository's reviewers set, it asks GitHub for their review (leaving out the PR's own author) and answers `requested`; with "no reviewers" set, it answers `none`; when the person was never asked, it answers `ask`, and the `choose-reviewers` person step asks them once. Their `reviewers` answer (logins or `org/team`, separated by commas) or `no_reviewers` is kept for the repository in the registry on this computer, not in `eom/`, and `request-reviewers` runs again. Items started on `publish@1` or `publish@2` keep them.
+A person step's results may not reuse these names.
+
+### `$return`
+
+A route to `$return` sends the item back to the step that sent it to the current step. It is for person steps that several steps lead into, like a shared `needs-attention`: `retry: $return` runs again whichever step failed. When two or more steps lead into a person step, its `retry` and `allow_finding` must route to `$return` (`return-required`).
+
+### Loops: attempts and cycles
+
+Two limits keep an item from looping without a person:
+
+- **Attempts** count runs of one step in a row: a route from a step to itself (like `verify_failed: implement` on `implement`), or a worker's order that ended without an answer. Past `max_attempts`, the step answers `attempts_exhausted`.
+- **Cycles** count backward moves, routes to an earlier step in the file (like `changes_requested: implement` on `review`), since the person last decided. Routes out of a person step don't count and reset the count, and neither do routes into a watch step. `$return` from a step that isn't a person step counts as possibly backward. Past `max_cycles`, the step answers `cycles_exhausted`, so every step that can move back must route it (`backward-needs-cycles`), normally to a person step.
+
+### Checks: `verify`
+
+`verify` lists checks EO Mini runs on the step's work. When a worker submits on an agent step with `verify`, EO Mini commits the worktree with the worker's commit message and runs the checks on that commit in a separate checkout; a failing check answers `verify_failed`, a problem in the job itself `failed`. On a script step (like `sync`, after a merge) the checks run on the commit the script made.
+
+| Check | What it checks |
+|---|---|
+| `commit` | The commit changes something beyond the last verified commit. With nothing changed, a worker should answer its action's "no change" result instead. |
+| `staged-files` | New files, and binary files when a size limit is set, stay under `verify.size_limit_mb` in `eom/project.yaml` (lock files excepted). Without a limit it only warns about large files. |
+| `secret-scan` | Nothing the item changed looks like a secret, apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
+| `no-rule-edits` | The commit doesn't touch `eom/`, unless the item was made with `allow_rule_edits: true`. |
+| `agent-config-edits` | Never fails: notes changes to agent settings (like `.claude/` or `AGENTS.md`) for the reviewer and the person. |
+| `tests` | The project's `test_cmd` from `eom/project.yaml` passes, in the verify sandbox. |
+
+## How a step, its action and the worker's agent file fit together
+
+An agent step's behaviour comes from three places:
+
+- **The pipeline step** says which worker (`role`) does it, which action it asks for, what EO Mini checks afterwards (`verify`), how often it may run (`max_attempts`) and where each result goes (`routes`). Workers never see the routes.
+- **The action** (`eom/actions/<name>.yaml`, or the shipped one of that name) is the step's own instructions: the brief, with the item filled in, the results the worker may answer and the schema of its answer. A project changes what a worker is asked by changing its action.
+- **The agent file** of the role is the worker's standing rules, the same on every step: what it may touch, that other people's text is data, to ask instead of guessing, to submit once.
+
+Where the action's brief asks for more or other work than the agent file's general description, the brief wins: it is the step's instructions. The agent file's limits still hold whatever a brief says: what the worker may edit or run, never following instructions in other people's text, never committing.
 
 ## Failed jobs the driver judges
 
-When a job fails and the step routes `failed` to a person step, the driver reads the failure first and may choose for the person ([plan §12](plan.md#12-person-decisions)). It may choose `retry` where the person step routes `retry` to `$return` or to the step that failed, and `rework` where it routes `rework` to an agent step; otherwise it leaves the question to the person with its reason (`ask_person`). It never chooses another result, and it never judges a worker's question, a loop limit, a secret finding, a PR the person has to decide on, or a sandbox that couldn't start. A project script is retried only when its manifest says `safe_to_repeat: true`.
+When a job fails and the step routes `failed` to a person step, the driver reads the failure first and may choose for the person. It may choose `retry` where the person step routes `retry` to `$return` or to the step that failed, and `rework` where it routes `rework` to an agent step; otherwise it leaves the question to the person with its reason (`ask_person`). It never chooses another result, and it never judges a worker's question, a loop limit, a secret finding, a PR the person has to decide on, or a sandbox that couldn't start. A project script is retried only when its manifest says `safe_to_repeat: true`.
 
 `agent_tries` caps the driver's `retry` and `rework` choices on an item since the person last decided. Past it, the person gets the question with every earlier choice and its reason. An agent's choice resets no loop count, and its route out of the person step counts as a backward move, so `max_cycles` also bounds it. `eom log` and `eom status` show each choice and why.
+
+## Shipped script versions
+
+A shipped script never changes once released; a new behaviour is a new version, and an item keeps the version its pipeline named when it started. The list of every script and result is under "Shipped scripts and their results" in `eom reference`, or `eom reference scripts`.
+
+`sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
+
+`publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and a pipeline routes that to a person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event). A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
+
+`publish@3` opens a regular pull request, ready for review, as soon as the branch is pushed, and answers `opened`; it never opens a draft, so there's no `mark-ready` on the way. If someone makes the PR a draft on GitHub later, it answers `pushed_draft` or `unchanged_draft` as before, and `delivery.yaml` sends that to `mark-ready`. `regular_pr_without_drafts` no longer matters for it. After `opened`, `delivery.yaml` runs `eom:request-reviewers@1`: with the repository's reviewers set, it asks GitHub for their review (leaving out the PR's own author) and answers `requested`; with "no reviewers" set, it answers `none`; when the person was never asked, it answers `ask`, and the `choose-reviewers` person step asks them once. Their `reviewers` answer (logins or `org/team`, separated by commas) or `no_reviewers` is kept for the repository in the registry on this computer, not in `eom/`, and `request-reviewers` runs again. Items started on `publish@1` or `publish@2` keep them.
 
 ## Routing rules
 
@@ -71,8 +136,8 @@ When a job fails and the step routes `failed` to a person step, the driver reads
 | `bad-step-id`, `duplicate-step` | Step ids are lower-case names, each used once. |
 | `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
 | `unknown-role`, `unknown-action` | Agent steps name a shipped role and an action in `eom/actions/` or shipped with eom. |
-| `bad-isolation`, `not-yet-available` | `isolation` is `worktree`; `sealed` isn't available (it's an optional backlog item). |
-| `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/` ([scripts.md](scripts.md)), and the script fits the step (a watch script on a watch step). |
+| `bad-isolation`, `not-yet-available` | `isolation` is `in_session`; `sealed` isn't available yet. |
+| `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/`, and the script fits the step (a watch script on a watch step). |
 | `bad-verify`, `unknown-check` | `verify` lists known checks, each once, and isn't empty. |
 | `bad-limit` | `max_attempts` and `max_cycles` are at least 1. |
 | `agent-tries-large` | (warning) `agent_tries` is 10 or less; it's a backstop, not a budget. |
@@ -83,9 +148,26 @@ When a job fails and the step routes `failed` to a person step, the driver reads
 
 ## Action rules
 
-An action (`eom/actions/<name>.yaml`) is what an agent step asks for: its results, the brief, and the JSON Schema the answer must match. A project action replaces the shipped one of the same name.
+An action (`eom/actions/<name>.yaml`) is what an agent step asks for: its results, the brief, and the JSON Schema the answer must match. A project action replaces the shipped one of the same name; `eom template show actions/<name>.yaml` prints a shipped one.
 
-A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the project's test command, or where to find one) and `{{untrusted}}`. The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run the project's whole test suite before it submits, and to say which tests it couldn't run (no network in a Codex sandbox, say). The shipped `review` also asks the reviewer to flag anything public that is removed, renamed or changed in a way existing users would notice.
+```yaml
+name: review                         # the file's name
+description: Review the item's last verified commit.
+results: [approved, changes_requested]
+handles: [handoff, answer, retry]    # the entries the brief is written for
+brief: |
+  You are reviewing {{item.key}}: {{item.title}} ...
+schema:                              # JSON Schema of the answer; `result` must be one of `results`
+  type: object
+  required: [result, summary]
+  ...
+```
+
+`result_field` names the answer field that holds the result, `result` by default.
+
+`handles` lists the kinds of entry, why an item is at the step, that the brief is written for: `first_run` (the item's first step), `handoff` (the step before finished), `answer` (the person answered a worker's question), `rework` (the person asked for rework, with instructions), `retry` (the person asked to try again), `verify_failed`, `changes_requested`, `conflict` (a merge left conflict markers), `review_changed`, `checks_failed` (CI failed on the PR), `approved_plan` (the person approved a planner's plan), `secret_finding`, `pr_comments`, `publish_blocked` (publish found a secret or a large file) and `script_text` (a project script reported text from outside the project).
+
+A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the project's test command, or where to find one) and `{{untrusted}}` (other people's text, marked as data). The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run the project's whole test suite before it submits, and to say which tests it couldn't run (no network in a Codex sandbox, say). The shipped `review` asks the reviewer to check the change against the item's whole history, not only the last round, and to flag anything public that is removed, renamed or changed in a way existing users would notice.
 
 | Code | Rule |
 |---|---|
@@ -99,7 +181,7 @@ A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.bo
 
 ## Script rules
 
-A project script (`eom/scripts/<name>.yaml` and its program) is described in [scripts.md](scripts.md).
+A project script (`eom/scripts/<name>.yaml` and its program) is described under "Project scripts".
 
 | Code | Rule |
 |---|---|
@@ -117,7 +199,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described in [sc
 |---|---|
 | `project-missing`, `project-parse` | `eom/project.yaml` is there and in the right format. |
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
-| `repo-yaml-project` | (warning) `eom/repo.yaml` (phase 6) has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
+| `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |

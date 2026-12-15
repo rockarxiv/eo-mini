@@ -517,7 +517,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts, projects, setup or update. Leave it out for the list.
+    /// drive, pipelines, scripts, projects, setup, update, reference or shipped-scripts. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -553,6 +553,19 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "update",
         "Updating EO Mini and merging its new pipelines into each repository's eom/.",
         include_str!("../plugin/skills/eom-update/SKILL.md"),
+    ),
+];
+
+/// The references `guide` serves besides the skills, made by the binary
+/// (`crate::reference`), as `eom reference` prints them.
+const REFERENCES: &[(&str, &str)] = &[
+    (
+        "reference",
+        "The reference: every pipeline step kind and field, every verify check and validate code, $return and loop limits, every shipped script and its results, and the project script contract.",
+    ),
+    (
+        "shipped-scripts",
+        "Every shipped script (eom:<name>@<version>) and what each of its results means.",
     ),
 ];
 
@@ -1729,7 +1742,7 @@ impl Server {
 
     #[tool(
         name = "guide",
-        description = "EO Mini's guides, for an agent without its skills: drive, pipelines, scripts, projects or setup. Leave topic out for the list.",
+        description = "EO Mini's guides: drive, pipelines, scripts, projects, setup and update (the skills' text, for an agent without them), and the references: reference (every pipeline step kind and field, every check and finding code, $return and loop limits, each shipped script's results, the project script contract) and shipped-scripts (only the shipped scripts and what each result means). Leave topic out for the list.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn guide(
@@ -1739,13 +1752,31 @@ impl Server {
         let topics: Vec<Value> = GUIDES
             .iter()
             .map(|(t, about, _)| json!({ "topic": t, "about": about }))
+            .chain(
+                REFERENCES
+                    .iter()
+                    .map(|(t, about)| json!({ "topic": t, "about": about })),
+            )
             .collect();
         match p.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             None => result(Ok(json!({ "topics": topics }))),
+            Some("reference") => result(Ok(
+                json!({ "topic": "reference", "text": crate::reference::full() }),
+            )),
+            Some("shipped-scripts") => result(Ok(json!({
+                "topic": "shipped-scripts",
+                "text": crate::reference::scripts_text(None),
+            }))),
             Some(t) => match GUIDES.iter().find(|(name, _, _)| *name == t) {
                 Some((name, _, text)) => result(Ok(json!({ "topic": name, "text": text }))),
                 None => result(Err(anyhow::anyhow!(
-                    "there's no guide {t}; the guides are drive, pipelines, scripts, projects and setup"
+                    "there's no guide {t}; the guides are {}",
+                    GUIDES
+                        .iter()
+                        .map(|(n, _, _)| *n)
+                        .chain(REFERENCES.iter().map(|(n, _)| *n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))),
             },
         }

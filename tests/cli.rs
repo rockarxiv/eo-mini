@@ -378,3 +378,55 @@ fn init_writes_only_delivery_and_template_shows_what_it_wrote() {
     assert_ne!(code(&out), 0);
     assert!(text(&out).contains("eom template list"), "{}", text(&out));
 }
+
+#[test]
+fn reference_prints_the_format_and_every_shipped_script() {
+    let env = Env::new();
+    let repo = env.init();
+    let out = env.eom(&repo, &["reference"]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let all = String::from_utf8_lossy(&out.stdout).to_string();
+    for want in [
+        "## Routing rules",
+        "`$return`",
+        "## Project scripts",
+        "eom:request-reviewers@1",
+    ] {
+        assert!(all.contains(want), "{want}");
+    }
+
+    let out = env.eom(&repo, &["reference", "scripts", "eom:sync@2"]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let sync = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        sync.contains("eom:sync@1 (") && sync.contains("new pipelines use @2"),
+        "{sync}"
+    );
+    assert!(sync.contains("- review_changed: "), "{sync}");
+    assert!(!sync.contains("publish"), "{sync}");
+
+    let out = env.eom(&repo, &["reference", "scripts", "--json"]);
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let publish = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["run"] == "eom:publish@3")
+        .unwrap();
+    assert_eq!(publish["latest"], true);
+    assert!(
+        publish["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["meaning"].is_string())
+    );
+
+    let out = env.eom(&repo, &["reference", "scripts", "nope"]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        text(&out).contains("eom reference scripts"),
+        "{}",
+        text(&out)
+    );
+}

@@ -494,7 +494,7 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
             out.error(
                 step,
                 "not-yet-available",
-                "`isolation: sealed` comes in phase 4; this version runs every worker `in_session`"
+                "`isolation: sealed` isn't available yet; this version runs every worker `in_session`"
                     .into(),
             );
             true
@@ -579,7 +579,7 @@ fn script_results(s: &Step, kind: Kind, ctx: &Context, out: &mut Out) -> Results
                     step,
                     "unknown-script",
                     format!(
-                        "there's no eom/scripts/{name}.yaml; a custom script is a manifest there beside the program it runs (docs/scripts.md)"
+                        "there's no eom/scripts/{name}.yaml; a custom script is a manifest there beside the program it runs (`eom reference` has the format)"
                     ),
                 ),
                 Some(m) if m.used_as.as_use() != want => out.error(
@@ -601,10 +601,12 @@ fn script_results(s: &Step, kind: Kind, ctx: &Context, out: &mut Out) -> Results
                 None => {
                     let versions = scripts::shipped_versions(&name);
                     let msg = if versions.is_empty() {
-                        format!("EO Mini ships no script called `{name}`")
+                        format!(
+                            "EO Mini ships no script called `{name}`; `eom reference scripts` lists the ones it ships"
+                        )
                     } else {
                         format!(
-                            "this eom carries {} of `{name}`, not @{version}",
+                            "this eom carries {} of `{name}`, not @{version}; `eom reference scripts {name}` says what each answers",
                             list(versions.iter().map(|v| format!("@{v}")))
                         )
                     };
@@ -621,7 +623,13 @@ fn script_results(s: &Step, kind: Kind, ctx: &Context, out: &mut Out) -> Results
                 ),
                 Some(m) => {
                     for res in m.results {
-                        r.require(res, format!("`{run}` can answer it"));
+                        r.require(
+                            res,
+                            match crate::reference::meaning(&name, version, res) {
+                                Some(means) => format!("`{run}` can answer it: {means}"),
+                                None => format!("`{run}` can answer it"),
+                            },
+                        );
                     }
                 }
             },
