@@ -66,6 +66,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "entry",
     "history",
     "leftovers",
+    "test_cmd",
     "untrusted",
 ];
 

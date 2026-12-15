@@ -706,3 +706,40 @@ fn an_older_action_file_still_gets_the_history() {
     assert!(h.contains("Heads up: slow."), "{h}");
     assert!(h.contains("- Speed it up"), "{h}");
 }
+
+#[test]
+fn the_implementer_is_told_to_run_the_whole_suite() {
+    let repo = Repo::new(&[]);
+    let yaml = repo.dir.join("eom/project.yaml");
+    let mut config =
+        eom::project::ProjectConfig::parse(&std::fs::read_to_string(&yaml).unwrap()).unwrap();
+    config.test_cmd = Some("make check".into());
+    std::fs::write(&yaml, eom::init::render_project_yaml(&config)).unwrap();
+    git(&repo.dir, &["commit", "-q", "-am", "a test command"]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let v = d.next(&engine);
+    assert!(
+        v["prompt"].as_str().unwrap().contains("whole test suite"),
+        "{v}"
+    );
+    let t = spawned(&v, &key, "implement");
+    let b = engine.brief(&t).unwrap();
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("whole test suite"), "{text}");
+    assert!(text.contains("`make check`"), "{text}");
+    assert!(text.contains("couldn't run"), "{text}");
+
+    // With no test command, the brief says where to find one.
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let t = spawned(&d.next(&engine), &key, "implement");
+    let text = engine.brief(&t).unwrap()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("names no test command"), "{text}");
+}
