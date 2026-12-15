@@ -709,7 +709,24 @@ fn fail(e: anyhow::Error) -> ExitCode {
     ExitCode::from(exit::UNUSABLE as u8)
 }
 
+/// The stack `eom` runs its commands on. A debug build's command dispatch
+/// needs about a megabyte, which is all a Windows main thread gets, so the
+/// work runs on a thread of its own with room to spare.
+const STACK: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("eom".into())
+        .stack_size(STACK)
+        .spawn(run)
+    {
+        // A panic was printed already; exit as a panicking main would.
+        Ok(t) => t.join().unwrap_or(ExitCode::from(101)),
+        Err(_) => run(),
+    }
+}
+
+fn run() -> ExitCode {
     let cli = Cli::parse();
     if let Err(msg) = contract::check(cli.contract_range.as_deref()) {
         eprintln!("eom: {msg}");
