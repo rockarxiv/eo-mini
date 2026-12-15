@@ -170,6 +170,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List an item's logs: each job's run log (what its script got, the git
+    /// and gh commands it ran, what it wrote) and the kept logs of failed
+    /// verify commands.
+    Logs {
+        /// The item, like EOM-12.
+        item: String,
+        /// Print the newest log, without terminal color codes.
+        #[arg(long)]
+        last: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// The log of MCP tool calls EO Mini answered here, newest first: what
     /// each agent sent, what EO Mini answered (briefs, orders, replies to
     /// submit) and how long each took.
@@ -313,6 +325,9 @@ enum Command {
     ScriptRun {
         /// The script and its version, like worktree@1.
         script: String,
+        /// The job's run log, for the git and gh commands the script runs.
+        #[arg(long)]
+        record: Option<PathBuf>,
     },
 }
 
@@ -1018,6 +1033,60 @@ fn run() -> ExitCode {
                     } else {
                         for r in &runs {
                             println!("{}", eom::hosts::describe(r));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Logs { item, last, json } => {
+            let found = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| {
+                    let store = eom::store::Store::open_read_only(&path)?;
+                    let dir = path.parent().unwrap_or(&path).to_path_buf();
+                    eom::runlog::item_logs(&store, &dir, &item)
+                });
+            match found {
+                Ok(logs) if last => match logs.last() {
+                    Some(l) => match std::fs::read(&l.path) {
+                        Ok(bytes) => {
+                            print!(
+                                "{}",
+                                eom::shipped::strip_ansi(&String::from_utf8_lossy(&bytes))
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => fail(e.into()),
+                    },
+                    None => {
+                        println!("{item} has no logs yet.");
+                        ExitCode::SUCCESS
+                    }
+                },
+                Ok(logs) => {
+                    if json {
+                        print_json(&logs);
+                    } else if logs.is_empty() {
+                        println!(
+                            "{item} has no logs yet. Jobs keep a run log, and failed verify commands their whole output, from this version on."
+                        );
+                    } else {
+                        for l in &logs {
+                            println!(
+                                "{} {} {}{} ({} KiB)\n  {}",
+                                eom::ids::format_ms(l.at),
+                                l.what,
+                                l.job
+                                    .as_deref()
+                                    .map(|j| format!("job {j} "))
+                                    .unwrap_or_default(),
+                                l.result.as_deref().unwrap_or_default(),
+                                l.bytes.div_ceil(1024),
+                                l.path.display()
+                            );
                         }
                     }
                     ExitCode::SUCCESS
@@ -1857,12 +1926,12 @@ fn run() -> ExitCode {
             }
         }
 
-        Command::ScriptRun { script } => {
+        Command::ScriptRun { script, record } => {
             let mut input = String::new();
             if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
                 return fail(e.into());
             }
-            match jobs::script_run(&script, &input) {
+            match jobs::script_run(&script, &input, record.as_deref()) {
                 Ok(out) => {
                     println!("{}", serde_json::to_string(&out).expect("serializing"));
                     ExitCode::SUCCESS

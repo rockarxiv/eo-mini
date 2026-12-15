@@ -35,6 +35,7 @@ pub mod project;
 pub mod projects;
 pub mod registry;
 pub mod repos;
+pub mod runlog;
 pub mod sandbox;
 pub mod scan;
 pub mod scripts;

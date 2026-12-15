@@ -59,6 +59,54 @@ fn log_tail(path: &Path, max: u64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// How many failed logs are kept for each log name (`APP-1.tests`, ...).
+const KEEP_FAILED: usize = 10;
+/// The most of a failed log that is kept: its last 4 MiB.
+const KEEP_BYTES: u64 = 4 << 20;
+
+/// Keeps a copy of a failed command's log in `logs/` beside it, named for
+/// the log and the time, so the next run can't overwrite it, and keeps only
+/// the newest [`KEEP_FAILED`] for that log name. Returns the copy's path.
+pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = log.parent()?.join("logs");
+    let stem = log.file_stem()?.to_str()?.to_string();
+    fs::create_dir_all(&dir).ok()?;
+    let mut from = fs::File::open(log).ok()?;
+    let len = from.metadata().ok()?.len();
+    let mut at = crate::ids::now_ms();
+    let mut kept = dir.join(format!("{stem}.{at}.log"));
+    while kept.exists() {
+        at += 1;
+        kept = dir.join(format!("{stem}.{at}.log"));
+    }
+    let mut to = fs::File::create(&kept).ok()?;
+    if len > KEEP_BYTES {
+        from.seek(SeekFrom::Start(len - KEEP_BYTES)).ok()?;
+        writeln!(to, "[… the first {} bytes aren't kept]", len - KEEP_BYTES).ok()?;
+    }
+    std::io::copy(&mut from.take(KEEP_BYTES), &mut to).ok()?;
+    let mut olds: Vec<(i64, PathBuf)> = fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let at = name
+                .strip_prefix(&format!("{stem}."))?
+                .strip_suffix(".log")?
+                .parse()
+                .ok()?;
+            Some((at, e.path()))
+        })
+        .collect();
+    olds.sort();
+    let extra = olds.len().saturating_sub(KEEP_FAILED);
+    for (_, p) in olds.into_iter().take(extra) {
+        let _ = fs::remove_file(p);
+    }
+    Some(kept)
+}
+
 /// Lockfiles: setup inputs when `verify.setup_inputs` names none, and exempt
 /// from the size limit.
 pub const LOCKFILES: &[&str] = &[
@@ -90,11 +138,14 @@ pub fn run(input: &Input) -> Output {
 }
 
 /// A check's outcome, for the entry.
+#[derive(Default)]
 struct Check {
     name: String,
     ok: bool,
     note: String,
     output: Option<String>,
+    /// Where the failed command's whole log is kept.
+    log: Option<String>,
 }
 
 impl Check {
@@ -102,6 +153,9 @@ impl Check {
         let mut v = json!({ "check": self.name, "ok": self.ok, "note": self.note });
         if let Some(o) = &self.output {
             v["output"] = json!(o);
+        }
+        if let Some(l) = &self.log {
+            v["log"] = json!(l);
         }
         v
     }
@@ -242,6 +296,7 @@ fn verify(input: &Input) -> Result<Output> {
                             short(&previous)
                         ),
                         output: None,
+                        log: None,
                     }
                 } else {
                     Check {
@@ -249,6 +304,7 @@ fn verify(input: &Input) -> Result<Output> {
                         ok: true,
                         note: format!("{} file(s) changed", changed.len()),
                         output: None,
+                        log: None,
                     }
                 });
             }
@@ -302,12 +358,14 @@ fn verify(input: &Input) -> Result<Output> {
                             names()
                         ),
                         output: None,
+                        log: None,
                     },
                     Some(_) => Check {
                         name: name.clone(),
                         ok: true,
                         note: format!("{} new file(s)", added.len()),
                         output: None,
+                        log: None,
                     },
                     None => Check {
                         name: name.clone(),
@@ -323,6 +381,7 @@ fn verify(input: &Input) -> Result<Output> {
                             )
                         },
                         output: None,
+                        log: None,
                     },
                 });
             }
@@ -353,6 +412,7 @@ fn verify(input: &Input) -> Result<Output> {
                             )
                         },
                         output: None,
+                        log: None,
                     }
                 } else {
                     Check {
@@ -370,6 +430,7 @@ fn verify(input: &Input) -> Result<Output> {
                                 .join("\n")
                         ),
                         output: None,
+                        log: None,
                     }
                 });
             }
@@ -395,6 +456,7 @@ fn verify(input: &Input) -> Result<Output> {
                             "changes under eom/, which this item may make".into()
                         },
                         output: None,
+                        log: None,
                     }
                 } else {
                     Check {
@@ -405,6 +467,7 @@ fn verify(input: &Input) -> Result<Output> {
                             rule_edits.join(", ")
                         ),
                         output: None,
+                        log: None,
                     }
                 });
             }
@@ -426,6 +489,7 @@ fn verify(input: &Input) -> Result<Output> {
                         )
                     },
                     output: None,
+                    log: None,
                 });
             }
             "tests" => {}
@@ -434,6 +498,7 @@ fn verify(input: &Input) -> Result<Output> {
                 ok: false,
                 note: format!("`{other}` isn't a check this eom runs"),
                 output: None,
+                log: None,
             }),
         }
     }
@@ -464,6 +529,7 @@ fn verify(input: &Input) -> Result<Output> {
                 ok: true,
                 note: "not run, because another check failed".into(),
                 output: None,
+                log: None,
             });
         } else {
             match run_tests(input, v, &commit, &previous)? {
@@ -475,12 +541,23 @@ fn verify(input: &Input) -> Result<Output> {
                         checks.extend(run_hooks(input, v, &commit)?);
                     }
                 }
-                Tests::Blocked { message, output } => {
+                Tests::Blocked {
+                    message,
+                    output,
+                    log,
+                } => {
+                    let failed = Check {
+                        name: "tests".into(),
+                        ok: false,
+                        note: message.clone(),
+                        output: Some(output.clone()),
+                        log: log.clone(),
+                    };
                     result_entry["checks"] = json!(
                         checks
                             .iter()
+                            .chain([&failed])
                             .map(Check::to_json)
-                            .chain([json!({ "check": "tests", "ok": false, "note": message.clone(), "output": output.clone() })])
                             .collect::<Vec<_>>()
                     );
                     result_entry["failed"] = json!(["tests"]);
@@ -488,7 +565,7 @@ fn verify(input: &Input) -> Result<Output> {
                     let text = if output.is_empty() {
                         message
                     } else {
-                        format!("{message}\n{output}")
+                        format!("{message}\n{output}{}", kept_line(&log))
                     };
                     return Ok(Output::failed(text, result_entry));
                 }
@@ -496,12 +573,20 @@ fn verify(input: &Input) -> Result<Output> {
                     item_changed_inputs,
                     message,
                     output,
+                    log,
                 } => {
+                    let failed = Check {
+                        name: "tests".into(),
+                        ok: false,
+                        note: message.clone(),
+                        output: Some(output.clone()),
+                        log: log.clone(),
+                    };
                     result_entry["checks"] = json!(
                         checks
                             .iter()
+                            .chain([&failed])
                             .map(Check::to_json)
-                            .chain([json!({ "check": "tests", "ok": false, "note": message.clone(), "output": output.clone() })])
                             .collect::<Vec<_>>()
                     );
                     result_entry["failed"] = json!(["tests"]);
@@ -509,14 +594,17 @@ fn verify(input: &Input) -> Result<Output> {
                         return Ok(Output {
                             state: serde_json::Value::Null,
                             result: "verify_failed".into(),
-                            comment: Some(format!("{message}\n{output}")),
+                            comment: Some(format!("{message}\n{output}{}", kept_line(&log))),
                             entry: result_entry,
                         });
                     }
                     // The setup command broke on something the item didn't
                     // change: a `setup` failure (plan §12).
                     result_entry["setup_failed"] = json!(true);
-                    return Ok(Output::failed(format!("{message}\n{output}"), result_entry));
+                    return Ok(Output::failed(
+                        format!("{message}\n{output}{}", kept_line(&log)),
+                        result_entry,
+                    ));
                 }
             }
         }
@@ -567,7 +655,7 @@ fn verify(input: &Input) -> Result<Output> {
         .iter()
         .filter(|c| !c.ok)
         .map(|c| match &c.output {
-            Some(o) => format!("{}: {}\n{}", c.name, c.note, o),
+            Some(o) => format!("{}: {}\n{}{}", c.name, c.note, o, kept_line(&c.log)),
             None => format!("{}: {}", c.name, c.note),
         })
         .collect();
@@ -579,6 +667,13 @@ fn verify(input: &Input) -> Result<Output> {
     })
 }
 
+/// The line that says where a failed command's whole log is kept.
+fn kept_line(log: &Option<String>) -> String {
+    log.as_deref()
+        .map(|l| format!("\nThe whole output is kept in {l}."))
+        .unwrap_or_default()
+}
+
 /// A `verify_failed` answer from a check that fails before anything is
 /// committed or compared.
 fn failed_check(name: &str, note: String, output: Option<String>) -> Output {
@@ -587,6 +682,7 @@ fn failed_check(name: &str, note: String, output: Option<String>) -> Output {
         ok: false,
         note: note.clone(),
         output,
+        log: None,
     };
     Output {
         state: serde_json::Value::Null,
@@ -818,12 +914,14 @@ enum Tests {
         item_changed_inputs: bool,
         message: String,
         output: String,
+        log: Option<String>,
     },
     /// The sandbox couldn't start, or blocked what the commands needed: for
     /// the person, not the worker.
     Blocked {
         message: String,
         output: String,
+        log: Option<String>,
     },
 }
 
@@ -917,13 +1015,14 @@ impl Runner<'_> {
     }
 
     /// Runs a command, its output (both streams) to `log`. Returns whether it
-    /// passed, how it exited, and the output.
+    /// passed, how it exited, the output, and where a failed run's whole log
+    /// is kept.
     pub(crate) fn run(
         &self,
         cmd: &str,
         log: &Path,
         network: bool,
-    ) -> Result<(bool, String, String)> {
+    ) -> Result<(bool, String, String, Option<String>)> {
         if let Some(parent) = log.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -941,7 +1040,11 @@ impl Runner<'_> {
             .code()
             .map(|c| format!("exit status {c}"))
             .unwrap_or_else(|| "a signal".to_string());
-        Ok((status.success(), code, text))
+        let kept = (!status.success())
+            .then(|| keep_failed(log))
+            .flatten()
+            .map(|p| p.display().to_string());
+        Ok((status.success(), code, text, kept))
     }
 
     /// Why a failure looks like the sandbox's doing, if it does.
@@ -1033,6 +1136,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
             return Ok(Tests::Blocked {
                 message: format!("{e:#}"),
                 output: String::new(),
+                log: None,
             });
         }
     };
@@ -1052,7 +1156,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         let needed = new || last.as_deref().map(str::trim) != Some(print.as_str());
         if needed {
             let log = v.setup_state.with_extension("log");
-            let (ok, code, output) = runner.run(cmd, &log, true)?;
+            let (ok, code, output, kept) = runner.run(cmd, &log, true)?;
             if !ok {
                 let _ = fs::remove_file(&v.setup_state);
                 if let Some(why) = runner.blocked(&output, true) {
@@ -1061,6 +1165,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                             "the setup command `{cmd}` failed with {code} in the verify checkout: {why}. Output:"
                         ),
                         output: tail(&output, OUTPUT_TAIL),
+                        log: kept,
                     });
                 }
                 let changed = inputs.iter().any(|i| {
@@ -1084,6 +1189,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                     item_changed_inputs: changed,
                     message,
                     output: tail(&output, OUTPUT_TAIL),
+                    log: kept,
                 });
             }
             fs::write(&v.setup_state, &print).context("can't record the setup")?;
@@ -1106,6 +1212,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                 ok: true,
                 note: "eom/project.yaml has no test_cmd, so no tests ran".into(),
                 output: None,
+                log: None,
             },
             setup_note,
         ));
@@ -1114,7 +1221,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         .setup_state
         .with_file_name(format!("{}.tests.log", input.item.key));
     let network = v.sandbox.network;
-    let (ok, code, output) = runner.run(test, &log, network)?;
+    let (ok, code, output, kept) = runner.run(test, &log, network)?;
     if !ok && let Some(why) = runner.blocked(&output, network) {
         return Ok(Tests::Blocked {
             message: format!(
@@ -1122,6 +1229,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                 short(commit)
             ),
             output: tail(&output, OUTPUT_TAIL),
+            log: kept,
         });
     }
     Ok(Tests::Ran(
@@ -1134,6 +1242,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
                 format!("`{test}` failed with {code} on commit {}", short(commit))
             },
             output: (!ok).then(|| tail(&output, OUTPUT_TAIL)),
+            log: kept,
         },
         setup_note,
     ))
@@ -1170,6 +1279,7 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
                 ok: true,
                 note: format!("{} doesn't exist, so it didn't run", file.display()),
                 output: None,
+                log: None,
             });
             continue;
         }
@@ -1191,6 +1301,7 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
                     ok: true,
                     note: format!("EO Mini runs only pre-commit and commit-msg hooks, not {other}"),
                     output: None,
+                    log: None,
                 });
                 continue;
             }
@@ -1203,7 +1314,7 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
         let script = format!("{}{args}", shell_quote(&file.to_string_lossy()));
         let ran = runner.run(&script, &log, false);
         vc.run(&["reset", "--quiet", "--soft", commit])?;
-        let (ok, code, output) = ran?;
+        let (ok, code, output, kept) = ran?;
         checks.push(Check {
             name,
             ok,
@@ -1213,6 +1324,7 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
                 format!("the {hook} hook failed with {code}")
             },
             output: (!ok).then(|| tail(&output, OUTPUT_TAIL)),
+            log: kept,
         });
     }
     Ok(checks)
@@ -1292,7 +1404,7 @@ pub fn dry_run(
             .or(config.setup_cmd.clone())
             .filter(|c| !c.trim().is_empty());
         if let Some(cmd) = setup {
-            let (ok, code, output) = runner.run(&cmd, &state.with_extension("log"), true)?;
+            let (ok, code, output, _) = runner.run(&cmd, &state.with_extension("log"), true)?;
             let mut note = format!(
                 "`{cmd}` {}",
                 if ok {
@@ -1315,7 +1427,7 @@ pub fn dry_run(
         if let Some(test) = config.test_cmd.clone().filter(|c| !c.trim().is_empty()) {
             let network = config.verify.network;
             let log = state.with_file_name("_init.tests.log");
-            let (ok, code, output) = runner.run(&test, &log, network)?;
+            let (ok, code, output, _) = runner.run(&test, &log, network)?;
             let mut note = format!(
                 "`{test}` {}",
                 if ok {
@@ -1354,6 +1466,51 @@ pub fn dry_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_logs_are_kept_newest_first_up_to_the_limit() {
+        let dir = std::env::temp_dir().join(format!("eom-keep-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("APP-1.tests.log");
+        let other = dir.join("APP-10.tests.log");
+        fs::write(&other, "other item").unwrap();
+        keep_failed(&other).unwrap();
+        let mut kept = Vec::new();
+        for i in 0..KEEP_FAILED + 3 {
+            fs::write(&log, format!("\u{1b}[31mrun {i}\u{1b}[0m failed")).unwrap();
+            kept.push(keep_failed(&log).unwrap());
+        }
+        // The copy is the raw log, colors and all.
+        let last = fs::read_to_string(kept.last().unwrap()).unwrap();
+        assert_eq!(
+            last,
+            format!("\u{1b}[31mrun {}\u{1b}[0m failed", KEEP_FAILED + 2)
+        );
+        let names: Vec<String> = fs::read_dir(dir.join("logs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("APP-1.")).count(),
+            KEEP_FAILED
+        );
+        assert_eq!(names.iter().filter(|n| n.starts_with("APP-10.")).count(), 1);
+        assert!(!kept[0].exists() && !kept[2].exists() && kept[3].exists());
+
+        // A huge log keeps its end.
+        let mut body = "x".repeat(KEEP_BYTES as usize + 10);
+        body.push_str("why it failed");
+        fs::write(&log, &body).unwrap();
+        let big = fs::read_to_string(keep_failed(&log).unwrap()).unwrap();
+        assert!(
+            big.starts_with("[… the first 23 bytes aren't kept]"),
+            "{}",
+            &big[..60]
+        );
+        assert!(big.ends_with("why it failed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_long_log_is_read_back_from_its_end_only() {

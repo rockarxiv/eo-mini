@@ -8,10 +8,12 @@ use anyhow::{Context, Result, anyhow, bail};
 
 /// Runs git in `dir` and returns its trimmed stdout. Fails on a non-zero exit.
 pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
+    let started = std::time::Instant::now();
     let out = command(dir)
         .args(args)
         .output()
         .with_context(|| "can't run git; is it installed?".to_string())?;
+    crate::runlog::command("git", args, started, &out);
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
@@ -24,7 +26,9 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// Runs git in `dir`; `None` when it exits non-zero.
 pub fn try_run(dir: &Path, args: &[&str]) -> Option<String> {
+    let started = std::time::Instant::now();
     let out = command(dir).args(args).output().ok()?;
+    crate::runlog::command("git", args, started, &out);
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -260,10 +264,12 @@ impl Safe {
 
     /// Runs git and returns its trimmed stdout; fails on a non-zero exit.
     pub fn run(&self, args: &[&str]) -> Result<String> {
+        let started = std::time::Instant::now();
         let out = self
             .command(args)
             .output()
             .with_context(|| "can't run git; is it installed?".to_string())?;
+        crate::runlog::command("git", args, started, &out);
         if !out.status.success() {
             bail!(
                 "git {} failed: {}",
@@ -276,7 +282,9 @@ impl Safe {
 
     /// Runs git; `None` when it exits non-zero.
     pub fn try_run(&self, args: &[&str]) -> Option<String> {
+        let started = std::time::Instant::now();
         let out = self.command(args).output().ok()?;
+        crate::runlog::command("git", args, started, &out);
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())

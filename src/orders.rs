@@ -2319,6 +2319,9 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                     if let Some(o) = c["output"].as_str().filter(|o| !o.is_empty()) {
                         lines.push(format!("```\n{o}\n```"));
                     }
+                    if let Some(l) = c["log"].as_str() {
+                        lines.push(format!("The whole output is kept in {l}."));
+                    }
                 }
             }
         }

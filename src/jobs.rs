@@ -48,6 +48,12 @@ pub fn log_path(data_dir: &Path, id: &str) -> PathBuf {
     dir(data_dir).join(format!("{id}.log"))
 }
 
+/// The job's run log: its script's input, the commands a shipped script ran
+/// and what the script wrote (see [`crate::runlog`]).
+pub fn script_log_path(data_dir: &Path, id: &str) -> PathBuf {
+    dir(data_dir).join(format!("{id}.script.log"))
+}
+
 /// Whether `id` has the shape of a job id, so it's safe in a file name.
 pub fn valid_id(id: &str) -> bool {
     id.len() > 2
@@ -237,6 +243,24 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     drop(store);
     let input = input_value.to_string();
     let limit = Duration::from_secs(limit.unwrap_or(3600).max(1) as u64);
+    // The run log starts with what the script got, its secrets left out.
+    let run_log = script_log_path(&data_dir, id);
+    let mut shown = spec["input"].clone();
+    if let Some(o) = shown.as_object_mut() {
+        o.remove("secrets");
+    }
+    crate::runlog::append(
+        &run_log,
+        &format!(
+            "# {label}, job {id}\n## input\n{}\n## commands",
+            crate::runlog::cut(
+                &serde_json::to_string_pretty(&shown).unwrap_or_default(),
+                crate::runlog::PART_MAX
+            )
+        ),
+        &secret_values,
+    );
+    let started = std::time::Instant::now();
 
     let cmd = match &custom {
         Some(c) => {
@@ -246,11 +270,36 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         }
         None => {
             let mut cmd = Command::new(eom_bin);
-            cmd.args(["script-run", &format!("{script}@{version}")]);
+            cmd.args(["script-run", &format!("{script}@{version}"), "--record"])
+                .arg(&run_log);
             cmd
         }
     };
-    let res = match run_script(cmd, &label, &input, limit) {
+    let ran = run_script(cmd, &label, &input, limit);
+    crate::runlog::append(
+        &run_log,
+        &match &ran {
+            Ok(r) => format!(
+                "## ended: {} after {} ms\n## stdout\n{}{}\n## stderr\n{}",
+                match (r.code, r.signal) {
+                    (Some(c), _) => format!("exit {c}"),
+                    (None, Some(s)) => format!("signal {s}"),
+                    (None, None) => "a signal".to_string(),
+                },
+                started.elapsed().as_millis(),
+                crate::runlog::cut(r.stdout.trim_end(), crate::runlog::PART_MAX),
+                if r.stdout_cut {
+                    "\n[stdout was cut]"
+                } else {
+                    ""
+                },
+                crate::runlog::cut(r.stderr.trim_end(), crate::runlog::PART_MAX),
+            ),
+            Err(e) => format!("## ended after {} ms: {e:#}", started.elapsed().as_millis()),
+        },
+        &secret_values,
+    );
+    let res = match ran {
         Ok(ran) => {
             let exit_status = ran.code;
             match ran.answer(&secret_values) {
@@ -523,7 +572,7 @@ fn run_script(mut cmd: Command, label: &str, input: &str, limit: Duration) -> Re
 }
 
 /// `eom script-run`: runs a shipped script in this process.
-pub fn script_run(script: &str, stdin: &str) -> Result<Output> {
+pub fn script_run(script: &str, stdin: &str, record: Option<&Path>) -> Result<Output> {
     let (name, version) = script
         .strip_prefix("eom:")
         .unwrap_or(script)
@@ -534,6 +583,20 @@ pub fn script_run(script: &str, stdin: &str) -> Result<Output> {
         .map_err(|_| anyhow!("`{script}` has a version that isn't a number"))?;
     let input: Input =
         serde_json::from_str(stdin).context("the script's input isn't valid JSON")?;
+    if let Some(path) = record {
+        // The git and gh commands go to the job's run log, redacted with the
+        // secrets the script was given.
+        let secrets = serde_json::from_str::<serde_json::Value>(stdin)
+            .ok()
+            .and_then(|v| v["secrets"].as_object().cloned())
+            .map(|o| {
+                o.values()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::runlog::record_to(path, secrets);
+    }
     shipped::run(name, version, &input)
 }
 
