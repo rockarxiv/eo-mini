@@ -235,6 +235,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The model each agent role runs on, per host: list them, or set one.
+    Models {
+        #[command(subcommand)]
+        command: Option<ModelsCommand>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Keep secrets for this project's scripts, in the OS keyring.
     Secret {
         #[command(subcommand)]
@@ -440,6 +447,32 @@ enum RepoCommand {
 }
 
 #[derive(Subcommand)]
+enum ModelsCommand {
+    /// List the model chosen for each role ("session": the session's own model).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose the model a role's worker runs on, as the host spells it.
+    Set {
+        /// The role, like implementer, reviewer or planner.
+        role: String,
+        /// The model, like opus or a full model id; `session` for the session's own.
+        model: String,
+        /// Only for this host: claude or codex (default: both).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+    },
+    /// Go back to the session's own model for a role.
+    Unset {
+        role: String,
+        /// Only for this host: claude or codex (default: both).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretCommand {
     /// Keep a secret. Reads the value from stdin (without echo at a terminal).
     Set {
@@ -584,6 +617,30 @@ fn print_json<T: serde::Serialize>(v: &T) {
     );
 }
 
+/// `eom models` for a person: one line per host and role.
+fn print_models(v: &serde_json::Value) {
+    if let Some(hosts) = v["models"].as_object() {
+        for (host, roles) in hosts {
+            let name = if host == "claude" {
+                "Claude Code"
+            } else {
+                "Codex"
+            };
+            println!("{name}:");
+            if let Some(roles) = roles.as_object() {
+                for (role, model) in roles {
+                    let m = model.as_str().unwrap_or_default();
+                    if m == eom::models::SESSION {
+                        println!("  {role}: the session's own model");
+                    } else {
+                        println!("  {role}: {m}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn fail(e: anyhow::Error) -> ExitCode {
     eprintln!("eom: {e:#}");
     ExitCode::from(exit::UNUSABLE as u8)
@@ -634,6 +691,9 @@ fn main() -> ExitCode {
                             println!("Store {}: {}", m.store.display(), m.status);
                         }
                         println!("{}", commands::version_line());
+                        println!(
+                            "Workers run on the session's own model unless you choose one per role: `eom models` lists them, `eom models set <role> <model>` sets one."
+                        );
                         if let Some(c) = codex {
                             println!("Codex, in {}:", c.repository.display());
                             println!("  {} ({})", c.config.path.display(), c.config.status);
@@ -1403,6 +1463,61 @@ fn main() -> ExitCode {
             }
         }
 
+        Command::Models { command, json } => {
+            let hosts = |h: &Option<String>| -> Vec<&'static str> {
+                match h.as_deref().map(str::trim) {
+                    None | Some("") => eom::models::HOSTS.to_vec(),
+                    Some(h) => eom::models::HOSTS
+                        .iter()
+                        .copied()
+                        .filter(|x| x.eq_ignore_ascii_case(h))
+                        .collect(),
+                }
+            };
+            let res = match &command {
+                None | Some(ModelsCommand::List { .. }) => eom::models::list(),
+                Some(ModelsCommand::Set { role, model, host }) => {
+                    let hs = hosts(host);
+                    if hs.is_empty() {
+                        Err(anyhow::anyhow!(
+                            "there's no host {}; use claude or codex",
+                            host.as_deref().unwrap_or_default()
+                        ))
+                    } else {
+                        eom::models::set(&hs, role, model, None, eom::projects::Channel::Cli)
+                    }
+                }
+                Some(ModelsCommand::Unset { role, host }) => {
+                    let hs = hosts(host);
+                    if hs.is_empty() {
+                        Err(anyhow::anyhow!(
+                            "there's no host {}; use claude or codex",
+                            host.as_deref().unwrap_or_default()
+                        ))
+                    } else {
+                        eom::models::set(
+                            &hs,
+                            role,
+                            eom::models::SESSION,
+                            None,
+                            eom::projects::Channel::Cli,
+                        )
+                    }
+                }
+            };
+            let json = json || matches!(command, Some(ModelsCommand::List { json: true }));
+            match res {
+                Ok(v) => {
+                    if json {
+                        print_json(&v);
+                    } else {
+                        print_models(&v);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
         Command::Secret { command } => {
             let engine = match current_exe()
                 .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))

@@ -144,6 +144,8 @@ Check: `eom validate` says there are no problems.
 
 - **The background timer.** `eom timer install`, run in the repository, adds an OS timer (a launchd agent on macOS, a systemd user timer on Linux) that runs `eom poll --once --notify` every 10 minutes, so pull request checks carry on and a desktop notification arrives when an item needs an agent or the person, with every session closed. Tell the person about it, and run it only if they say yes. On Windows, `eom timer` isn't available yet; the session's monitor still picks up work while Claude Code is open.
 
+- **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
+
 Custom scripts need nothing at install time. When the person wants one, the agent writes it in `eom/scripts/` with the `eom-scripts` skill, on their yes; [`docs/scripts.md`](docs/scripts.md) describes them.
 
 ## 6. Run the doctor
@@ -159,6 +161,7 @@ Check: no `FAIL` lines. Each `warn` line says what to do; fix those you can, and
 Tell the person, in plain words:
 
 - what you installed, and where (`eom --version`, the binary's path);
+- which model each worker runs on (`eom models`);
 - what they still need to do: commit `eom/` (and the Codex files, if you ran step 3b), restart Claude Code or start a new Codex chat, decide on the permission rules, anything `eom doctor` left;
 - whether the sandbox works (`eom doctor`), and what `eom init`'s dry run said;
 - how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …". In Codex, start a chat there and run `$eom-drive`.

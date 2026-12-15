@@ -21,6 +21,8 @@ fn tools_and_their_annotations() {
         names,
         [
             "agent_decide",
+            "agent_model_set",
+            "agent_models",
             "ask",
             "brief",
             "decide",
@@ -67,7 +69,7 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("brief")["readOnlyHint"], true);
     assert_eq!(ann("submit")["idempotentHint"], true);
     assert_eq!(ann("release")["idempotentHint"], true);
-    for t in ["project_list", "project_read", "guide"] {
+    for t in ["project_list", "project_read", "guide", "agent_models"] {
         assert_eq!(ann(t)["readOnlyHint"], true, "{t}");
     }
     for t in [
@@ -77,6 +79,7 @@ fn tools_and_their_annotations() {
         "repo_add",
         "repo_update",
         "repo_remove",
+        "agent_model_set",
     ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
     }
@@ -114,6 +117,8 @@ fn outside_a_project_only_the_project_tools_are_offered() {
     assert_eq!(
         names,
         [
+            "agent_model_set",
+            "agent_models",
             "guide",
             "next",
             "project_create",

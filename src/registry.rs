@@ -22,7 +22,7 @@ use crate::{ids, paths};
 pub const FILE: &str = "registry.db";
 
 /// Migrations only add; never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2];
+const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2, REGISTRY_V3];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -86,6 +86,18 @@ CREATE TABLE changes (
     detail      TEXT NOT NULL DEFAULT '{}',
     quote       TEXT,
     channel     TEXT NOT NULL
+) STRICT;
+"#;
+
+const REGISTRY_V3: &str = r#"
+-- The model the person chose for each agent role on each host (claude or
+-- codex). No row: the subagent runs on the session's own model.
+CREATE TABLE agent_models (
+    host    TEXT NOT NULL,
+    role    TEXT NOT NULL,
+    model   TEXT NOT NULL,
+    set_at  INTEGER NOT NULL,
+    PRIMARY KEY (host, role)
 ) STRICT;
 "#;
 
@@ -952,6 +964,51 @@ impl Registry {
         Ok(())
     }
 
+    /// The models the person chose, by host and role.
+    pub fn agent_models(&self) -> Result<Vec<AgentModel>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host, role, model, set_at FROM agent_models ORDER BY host, role")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentModel {
+                host: r.get(0)?,
+                role: r.get(1)?,
+                model: r.get(2)?,
+                set_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The model the person chose for `role` on `host`, if any.
+    pub fn agent_model(&self, host: &str, role: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model FROM agent_models WHERE host = ?1 AND role = ?2",
+                params![host, role],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets the model for `role` on `host`; `None` goes back to the
+    /// session's own model.
+    pub fn set_agent_model(&self, host: &str, role: &str, model: Option<&str>) -> Result<()> {
+        match model {
+            Some(m) => self.conn.execute(
+                "INSERT INTO agent_models (host, role, model, set_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (host, role) DO UPDATE SET model = excluded.model, set_at = excluded.set_at",
+                params![host, role, m, ids::now_ms()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM agent_models WHERE host = ?1 AND role = ?2",
+                params![host, role],
+            )?,
+        };
+        Ok(())
+    }
+
     /// The changes recorded for a project, oldest first.
     pub fn changes(&self, project_id: &str) -> Result<Vec<Change>> {
         let mut stmt = self.conn.prepare(
@@ -983,6 +1040,15 @@ impl Registry {
             }
         }
     }
+}
+
+/// A model the person chose for an agent role on a host.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentModel {
+    pub host: String,
+    pub role: String,
+    pub model: String,
+    pub set_at: i64,
 }
 
 /// One recorded change to a project or repository.

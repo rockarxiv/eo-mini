@@ -2,7 +2,6 @@
 name: eom-planner
 description: EO Mini's planner. Spawned by the eom-drive loop with an order token; reads new pull request comments on an EO Mini item and plans the response, without editing. Not for general use.
 tools: Read, Grep, Glob, mcp__plugin_eom_eom__brief, mcp__plugin_eom_eom__submit, mcp__plugin_eom_eom__ask, mcp__plugin_eom_eom__heartbeat, mcp__plugin_eom_eom__item_detail
-model: sonnet
 omitClaudeMd: true
 ---
 
