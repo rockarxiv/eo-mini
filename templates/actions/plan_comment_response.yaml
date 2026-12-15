@@ -1,4 +1,4 @@
-# The planner's action (phase 2): read pull request comments and plan the response, without editing.
+# The planner's action: read pull request comments and plan the response, without editing.
 name: plan_comment_response
 description: Read new pull request comments and plan a change, a reply, or nothing.
 results: [planned_change, planned_reply, nothing_to_do]

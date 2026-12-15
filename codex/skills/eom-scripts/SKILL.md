@@ -5,7 +5,7 @@ description: Write or change a project script for EO Mini, a program in eom/scri
 
 # Writing an EO Mini project script
 
-A project script is two files in `eom/scripts/`: the manifest `<name>.yaml`, which says what the script answers and what it needs, and the program it runs, `<name>` by default. A pipeline step runs it with `run: <name>`. `docs/scripts.md` in the EO Mini repository is the contract: the manifest's fields, the JSON the program reads on stdin and the JSON it answers on stdout.
+A project script is two files in `eom/scripts/`: the manifest `<name>.yaml`, which says what the script answers and what it needs, and the program it runs, `<name>` by default. A pipeline step runs it with `run: <name>`. The contract is under "Project scripts" in `eom reference` (or the `guide` tool's `reference` topic): the manifest's fields, the JSON the program reads on stdin and the JSON it answers on stdout. Before writing one, check `eom reference scripts`: a shipped script may already do it.
 
 There's no approval command. The person's yes in chat is the approval, and it covers more than for a pipeline: a script runs outside EO Mini's verify sandbox, with the network and the secrets its manifest declares.
 

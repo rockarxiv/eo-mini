@@ -1028,7 +1028,7 @@ impl Engine {
             });
             added += 1;
         }
-        let header = "# Secret-scan findings the person allowed for every item (plan §4).\n# Each fingerprint is a hash of the rule and the matched text. Commit this file\n# on the base branch; items that start after that skip these findings.\n";
+        let header = "# Secret-scan findings the person allowed for every item.\n# Each fingerprint is a hash of the rule and the matched text. Commit this file\n# on the base branch; items that start after that skip these findings.\n";
         std::fs::write(
             &file,
             format!("{header}{}", serde_yaml_ng::to_string(&allowed)?),
