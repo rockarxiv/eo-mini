@@ -1,7 +1,7 @@
 //! `eom init`: makes a repository an EO Mini project (plan §3, §14 step 4).
 //!
-//! It writes `eom/project.yaml`, `eom/pipelines/minimal.yaml`, `delivery.yaml`
-//! and the default actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`,
+//! It writes `eom/project.yaml`, `eom/pipelines/delivery.yaml` and the
+//! default actions, adds `.eom/` to `.git/info/exclude`, asks about `verify.copy`,
 //! the project's git hooks and commit signing, fills in the verify sandbox's
 //! caches, creates the project's store, and runs the setup and tests once
 //! under the sandbox. It never overwrites a file that's already there, and it
@@ -484,7 +484,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
                 .base_branch
                 .clone()
                 .unwrap_or_else(|| repo.default_branch()),
-            default_pipeline: "minimal".to_string(),
+            default_pipeline: "delivery".to_string(),
             test_cmd,
             setup_cmd,
             verify: VerifyConfig {
@@ -510,10 +510,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
     };
 
     let (delivery, mut delivery_notes) = delivery_pipeline(&repo, opts.ask_before_push);
-    let pipelines: Vec<(&str, String)> = vec![
-        ("minimal.yaml", templates::MINIMAL.to_string()),
-        ("delivery.yaml", delivery),
-    ];
+    let pipelines: Vec<(&str, String)> = vec![("delivery.yaml", delivery)];
     let actions: Vec<(&str, String)> = templates::INIT_ACTIONS
         .iter()
         .map(|(n, s)| (*n, s.to_string()))
@@ -672,7 +669,10 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
 /// `approve-push` only when the person asked to say yes before each push
 /// (plan §4).
 fn delivery_pipeline(repo: &Repo, ask_before_push: bool) -> (String, Vec<String>) {
-    let mut notes = vec!["New items use the `minimal` pipeline, which stays on this computer. `delivery` pushes the item's branch, opens a pull request on GitHub, ready for review, and answers its comments; choose it per item, or set `default_pipeline: delivery` in eom/project.yaml.".to_string()];
+    let mut notes = vec!["New items use the `delivery` pipeline: it pushes the item's branch, opens a pull request on GitHub, ready for review, and answers its comments.".to_string()];
+    if crate::github::origin_slug(repo).is_none() {
+        notes.push("This repository's origin isn't on GitHub, and `delivery` pushes there and opens its pull requests there, so items here will stop at the push. Point origin at a GitHub repository (or set github_repo in eom/project.yaml) and sign in with `gh auth login`.".to_string());
+    }
     if ask_before_push {
         notes.push(
             "`delivery` asks you before each push (its `approve-push` step), as you asked."

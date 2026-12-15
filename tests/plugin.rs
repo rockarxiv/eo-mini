@@ -547,7 +547,7 @@ fn commands_named(body: &str) -> Vec<Vec<String>> {
 #[test]
 fn the_editing_skills_match_in_both_agents_and_name_only_real_commands() {
     let codex = Path::new(env!("CARGO_MANIFEST_DIR")).join("codex");
-    for name in ["eom-pipelines", "eom-scripts"] {
+    for name in ["eom-pipelines", "eom-scripts", "eom-update"] {
         let path = plugin_dir().join("skills").join(name).join("SKILL.md");
         let (fm, body) = front_matter(&path);
         assert_eq!(fm["name"].as_str(), Some(name));

@@ -172,10 +172,7 @@ fn pipelines(row: &RepoRow, has_file: bool) -> Vec<Value> {
         } else {
             templates::DELIVERY.to_string()
         };
-        for (name, src) in [
-            ("minimal", templates::MINIMAL.to_string()),
-            ("delivery", delivery),
-        ] {
+        for (name, src) in [("delivery", delivery)] {
             if let Ok(p) = Pipeline::parse(&src) {
                 out.push(json!({ "name": name, "delivers": delivery_line(name, &p) }));
             }

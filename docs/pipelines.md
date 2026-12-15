@@ -7,7 +7,7 @@ A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order listed
 ## The format
 
 ```yaml
-name: Minimal
+name: Delivery
 max_cycles: 6            # backward moves allowed since a person last decided (default 6)
 agent_tries: 3           # retry and rework choices the driver may make on failed jobs (default 3, 0 turns it off)
 steps:

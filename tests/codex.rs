@@ -103,6 +103,14 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
             ".agents/skills/eom-scripts/agents/openai.yaml",
             "skills/eom-scripts/agents/openai.yaml",
         ),
+        (
+            ".agents/skills/eom-update/SKILL.md",
+            "skills/eom-update/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-update/agents/openai.yaml",
+            "skills/eom-update/agents/openai.yaml",
+        ),
     ] {
         assert_eq!(
             fs::read_to_string(repo.dir.join(dest)).unwrap(),

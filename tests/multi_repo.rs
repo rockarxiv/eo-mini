@@ -293,3 +293,14 @@ fn reviewers_set_up_front_are_asked_for_without_a_question() {
         .unwrap();
     to_watch(&engine, &driver, &web, &c.key, "twice.html", None);
 }
+
+#[test]
+fn a_repository_set_to_the_removed_minimal_pipeline_runs_delivery() {
+    let (api, _gh_api, _web, _gh_web) = two_repos(&["--default-pipeline", "minimal"]);
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+    let mut item = new_item(&driver, "Show the greeting", Some("web"));
+    item.pipeline = None;
+    let b = engine.create_item(&item).unwrap();
+    assert_eq!(engine.item(&b.key).unwrap().pipeline, "delivery");
+}
