@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod browse;
+pub mod calls;
 pub mod claude;
 pub mod codex;
 pub mod commands;

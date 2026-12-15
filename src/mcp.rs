@@ -161,6 +161,26 @@ pub struct TimelineParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CallsParams {
+    /// Only the calls about this item, like EOM-12. Leave out for every call.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Only the calls of this tool, like brief or submit.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// next_cursor from the page before, to read older calls.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Calls on one page: 20 unless you say, 200 at most.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// The whole stored arguments and reply of each call, not their first
+    /// 2,000 bytes.
+    #[serde(default)]
+    pub full: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NoteParams {
     /// The item, like EOM-12.
     pub item: String,
@@ -660,6 +680,53 @@ impl Server {
         result(out)
     }
 
+    /// Logs a call in the project's call log, off the async thread and
+    /// without holding up the reply. Starts this run's `host_runs` row first
+    /// if the handshake couldn't (the session had no project then, or the
+    /// store was busy). Never fails the call.
+    fn log_call(
+        &self,
+        tool: String,
+        args: Value,
+        reply: Value,
+        at: i64,
+        duration_ms: i64,
+        is_error: bool,
+    ) {
+        if !self.set_up() {
+            return;
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(engine) = me.engine() else { return };
+            if me.run.lock().expect("run lock").is_none() {
+                let hello = me.hello.lock().expect("hello lock").clone();
+                if let Some(h) = hello
+                    && let Ok(id) = engine.record_host_run(&h, me.host.as_ref())
+                {
+                    *me.run.lock().expect("run lock") = Some(id);
+                }
+            }
+            let run = me.run.lock().expect("run lock").clone();
+            let driver = me
+                .driver
+                .lock()
+                .expect("driver lock")
+                .clone()
+                .or_else(|| me.watcher.lock().expect("watcher lock").clone());
+            let _ = engine.store.record_call(&crate::calls::Call {
+                at,
+                duration_ms,
+                tool: &tool,
+                run_id: run.as_deref(),
+                driver_id: driver.as_deref(),
+                args: &args,
+                reply: &reply,
+                is_error,
+            });
+        });
+    }
+
     /// Records the call for `eom hosts`. Never fails the call.
     fn note_call(&self, engine: &Engine, tool: &str, meta: Option<&RequestMetaObject>) {
         let run = self.run.lock().expect("run lock").clone();
@@ -996,6 +1063,35 @@ impl Server {
     ) -> Result<CallToolResult, McpError> {
         self.read_engine("item_timeline", None, move |_, engine| {
             engine.item_timeline(&p.key, p.cursor.as_deref(), p.limit)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_calls",
+        description = "The log of tool calls EO Mini answered, newest first: what each caller sent, what EO Mini answered (briefs, orders from next, replies to submit) and how long it took. For looking back at how a run went. Only reads.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn item_calls(
+        &self,
+        Parameters(p): Parameters<CallsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_engine("item_calls", None, move |_, engine| {
+            let before = match p.cursor.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(c) => Some(
+                    c.parse::<i64>()
+                        .map_err(|_| anyhow::anyhow!("`{c}` isn't a cursor from item_calls"))?,
+                ),
+            };
+            let page = engine.store.calls(&crate::calls::CallQuery {
+                item: p.key,
+                tool: p.tool,
+                before,
+                limit: p.limit.unwrap_or(20),
+                full: p.full,
+            })?;
+            Ok(serde_json::to_value(page)?)
         })
         .await
     }
@@ -1678,8 +1774,29 @@ impl ServerHandler for Server {
             }))
             .into());
         }
+        let tool = request.name.to_string();
+        let args = request
+            .arguments
+            .clone()
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
+        let at = crate::ids::now_ms();
+        let started = std::time::Instant::now();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        let out = self.tool_router.call(tcc).await;
+        if !crate::calls::UNLOGGED.contains(&tool.as_str()) {
+            let duration_ms = started.elapsed().as_millis() as i64;
+            let (reply, is_error) = match &out {
+                Ok(rmcp::model::CallToolResponse::Complete(r)) => {
+                    let v = serde_json::to_value(r).unwrap_or(Value::Null);
+                    (crate::calls::reply_value(&v), r.is_error == Some(true))
+                }
+                Ok(_) => (Value::String("(not a complete answer)".into()), false),
+                Err(e) => (crate::calls::error_value(&e.message), true),
+            };
+            self.log_call(tool, args, reply, at, duration_ms, is_error);
+        }
+        out
     }
 
     async fn initialize(
