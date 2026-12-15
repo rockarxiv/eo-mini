@@ -15,6 +15,9 @@ brief: |
   Why you're here:
   {{entry}}
 
+  What happened on this item before, oldest first:
+  {{history}}
+
   {{leftovers}}
 
   When the change is made, submit with result "done" and a commit message.

@@ -12,6 +12,9 @@ brief: |
   Why you're here:
   {{entry}}
 
+  What happened on this item before, oldest first:
+  {{history}}
+
   Read the code in {{workdir}} but don't edit anything.
   Submit "planned_change" with the change to make, "planned_reply" with the replies to post,
   or "nothing_to_do" with the reason.

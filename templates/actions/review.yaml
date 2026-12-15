@@ -15,7 +15,19 @@ brief: |
   Why you're here:
   {{entry}}
 
-  Submit "approved" if the change does what the item asks and is ready to keep.
+  What happened on this item before, oldest first (each implement round's notes and warnings,
+  earlier reviews, failed checks, PR comments, approved plans and the person's answers):
+  {{history}}
+  Check the change against all of it, not only the last round: a warning, a request or
+  a plan from an earlier round still counts unless the person or a later reviewer settled it.
+
+  Also look for anything that breaks the people who already use this code: a public function,
+  type, field, option, flag, command, endpoint, file or setting that is removed or renamed,
+  or whose behaviour, format or defaults change in a way existing callers, data or settings
+  would notice. If you find one the item doesn't clearly ask for, request a change or call ask;
+  don't approve it silently. If the item does ask for it, say so in your summary.
+
+  Submit "approved" if the change does what the item asks, breaks nothing it shouldn't, and is ready to keep.
   Submit "changes_requested" with each change the implementer should make.
   If the person has to decide something, call ask instead of guessing.
 schema:
