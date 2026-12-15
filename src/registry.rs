@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
@@ -229,7 +229,11 @@ fn repo_row(r: &rusqlite::Row) -> rusqlite::Result<RepoRow> {
 impl Registry {
     /// Opens the registry, creating and migrating it as needed.
     pub fn open() -> Result<Registry> {
-        let path = path()?;
+        Registry::open_at(path()?)
+    }
+
+    /// Opens the registry at `path`, creating and migrating it as needed.
+    fn open_at(path: PathBuf) -> Result<Registry> {
         if let Some(dir) = path.parent() {
             paths::ensure_private_dir(dir)?;
         }
@@ -245,7 +249,7 @@ impl Registry {
             let _ = paths::make_private(&path, 0o600);
         }
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        crate::store::use_wal(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let mut reg = Registry { conn, path };
         reg.migrate()?;
@@ -292,14 +296,22 @@ impl Registry {
         if from > REGISTRY_VERSION {
             bail!("the registry is at version {from}, newer than this eom knows; update eom");
         }
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(from as usize) {
-            let tx = self.conn.transaction()?;
+        // Each step reads the version again under the write lock, so two eom
+        // processes opening a new registry at once take turns: the second
+        // sees the first one's work and skips it rather than running it again.
+        loop {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let Some(sql) = MIGRATIONS.get(current as usize) else {
+                return Ok(());
+            };
             tx.execute_batch(sql)
-                .with_context(|| format!("registry migration to version {} failed", i + 1))?;
-            tx.pragma_update(None, "user_version", i as u32 + 1)?;
+                .with_context(|| format!("registry migration to version {} failed", current + 1))?;
+            tx.pragma_update(None, "user_version", current + 1)?;
             tx.commit()?;
         }
-        Ok(())
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectRow>> {
@@ -1017,4 +1029,31 @@ pub fn store_dir_registered(reg: &Registry, dir: &Path) -> Result<bool> {
 pub fn read_project_yaml(top: &Path) -> Option<ProjectConfig> {
     let src = fs::read_to_string(top.join(crate::project::EOM_DIR).join("project.yaml")).ok()?;
     ProjectConfig::parse(&src).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_new_registry_from_several_processes_at_once_migrates_it_once() {
+        for _ in 0..20 {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("eom").join(FILE);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Registry::open_at(path).map(|r| r.version().unwrap())
+                    })
+                })
+                .collect();
+            for open in opens {
+                let version = open.join().unwrap().unwrap();
+                assert_eq!(version, REGISTRY_VERSION);
+            }
+        }
+    }
 }
