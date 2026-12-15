@@ -182,7 +182,7 @@ Steps are listed in order. A route to an earlier step in the list is a **backwar
 
 A watch script's "nothing new" answer, `waiting`, isn't a result. It keeps the item on the step.
 
-**Why an item is here.** Every route records an **entry**: the result that caused it and what came with it. That might be the reviewer's requested changes, the failing CI check and its log excerpt, the conflicting files, the approved plan, the verification output, other PR events still pending, or the person's answer. The next `brief` starts with it as "why you're here". Actions declare which kinds of entry they handle, so `implement` knows the difference between a first run, a failed test, a merge conflict and a reviewer's notes.
+**Why an item is here.** Every route records an **entry**: the result that caused it and what came with it. That might be the reviewer's requested changes, the failing CI check and its log excerpt, the conflicting files, the approved plan, the verification output, other PR events still pending, or the person's answer. The next `brief` starts with it as "why you're here", and gives every earlier entry a worker or the person put on the item, oldest first, as the item's history (`{{history}}`): each implement round's notes and warnings, earlier review requests, failed checks, PR comments, approved plans and the person's answers. Outside text in it stays fenced as untrusted. An action file without `{{history}}` gets it in the brief's `history` field instead. Actions declare which kinds of entry they handle, so `implement` knows the difference between a first run, a failed test, a merge conflict and a reviewer's notes.
 
 **Going back.** A route can name `$return` instead of a step. It means "the step that sent the item here", which the router records on the way in. If no step sent it, `$return` is the step the item was on. If no step sent it and the item never started (a blocked item), `$return` is the pipeline's first step. `eom validate` requires `$return` for the retry-style results (`retry`, `allow_finding`) of any person step reached from more than one step, so a retry goes back to what actually failed or asked; forward results like `approved` route by name.
 
@@ -430,7 +430,7 @@ At run time, a person step shows only the results that can apply: `rework` only 
 
 | Tool | What it does |
 |---|---|
-| `brief(order_token)` | Instructions, the entry ("why you're here"), the person's notes on the item (`person_notes`, guidance only), the item's seeded context, the absolute path of the working directory, the answer schema, and what an earlier attempt left behind (§7). |
+| `brief(order_token)` | Instructions, the entry ("why you're here"), the item's history (every earlier handoff), the person's notes on the item (`person_notes`, guidance only), the item's seeded context, the absolute path of the working directory, the answer schema, and what an earlier attempt left behind (§7). |
 | `item_detail`, `comments_read`, `attachment_read` | Read more of the item on demand. |
 | `submit(order_token, answer)` | Checks the schema. Errors come back as a list with the order kept open. Otherwise records the answer and, on a step with `verify:`, starts the commit-and-verify job and returns `verifying` with the job id; else returns `routed` and where the item went. The same answer sent twice gets the same result. |
 | `ask(order_token, question)` | Ends the order as `needs_input`. |

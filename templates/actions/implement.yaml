@@ -12,8 +12,17 @@ brief: |
   Work only in {{workdir}}, using absolute paths. Don't commit and don't touch the worktree's .git file:
   EO Mini commits your work when you submit, then runs the project's checks on that commit.
 
+  Before you submit, run the project's whole test suite in {{workdir}}, not only the tests near
+  your change: {{test_cmd}}. Fix what fails because of your change. If some tests can't run where
+  you are (no network, a missing tool or service), run everything else, and say in your notes
+  which tests you couldn't run and why. A failure EO Mini's own checks find later costs a whole
+  extra round.
+
   Why you're here:
   {{entry}}
+
+  What happened on this item before, oldest first:
+  {{history}}
 
   {{leftovers}}
 

@@ -64,7 +64,9 @@ pub const PLACEHOLDERS: &[&str] = &[
     "last_verified_commit",
     "review_range",
     "entry",
+    "history",
     "leftovers",
+    "test_cmd",
     "untrusted",
 ];
 
