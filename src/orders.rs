@@ -96,6 +96,28 @@ impl Host {
         matches!(self, Host::Codex | Host::CodexAgents)
     }
 
+    /// The host's name for the models the person chose (`eom models`), or
+    /// `None` when EO Mini doesn't know which host this is.
+    pub fn model_host(self) -> Option<&'static str> {
+        match self {
+            Host::ClaudeCode | Host::ClaudePlugin => Some("claude"),
+            Host::Codex | Host::CodexAgents => Some("codex"),
+            Host::Other => None,
+        }
+    }
+
+    /// What the driver does with the model the person chose for `role`.
+    fn model_rule(self, model: &str, role: &str) -> String {
+        let how = if self.is_codex() {
+            "Pass it as the spawned agent's model"
+        } else {
+            "Pass it as the subagent's model"
+        };
+        format!(
+            "{how}: {model}, the model the person chose for the {role} (`eom models`). If the host says it has no such model, spawn without one so the worker runs on your own model, and tell the person that {model} wasn't found."
+        )
+    }
+
     /// The agent to spawn for a role: the plugin's own definition when the
     /// plugin ships one, otherwise a general subagent that works from the
     /// prompt alone.
@@ -1325,6 +1347,12 @@ impl Engine {
             .unwrap_or_else(|| "implementer".into());
         let agent = host.agent(&role);
         let mut rule = host.spawn_rule(agent);
+        let model = host
+            .model_host()
+            .and_then(|h| crate::models::chosen(h, &role));
+        if let Some(m) = &model {
+            rule = format!("{rule} {}", host.model_rule(m, &role));
+        }
         if let Some(r) = replaces
             .as_ref()
             .filter(|_| previous.as_deref() == Some(driver))
@@ -1345,6 +1373,9 @@ impl Engine {
             "prompt": worker_prompt(&role, &tok),
             "rule": rule,
         });
+        if let Some(m) = model {
+            v["model"] = json!(m);
+        }
         if let Some(r) = replaces {
             v["replaces"] = json!(r);
         }

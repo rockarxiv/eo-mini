@@ -24,6 +24,7 @@ pub mod init;
 pub mod jobs;
 pub mod listen;
 pub mod mcp;
+pub mod models;
 pub mod orders;
 pub mod paths;
 pub mod pause;

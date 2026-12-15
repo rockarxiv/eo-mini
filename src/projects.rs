@@ -31,7 +31,7 @@ pub enum Channel {
 }
 
 impl Channel {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Channel::Mcp => "mcp",
             Channel::Cli => "cli",
@@ -41,10 +41,15 @@ impl Channel {
 
 /// The person's words, required from an agent.
 fn quote(q: Option<&str>, channel: Channel) -> Result<Option<String>> {
+    quote_for(q, channel, "changes the project")
+}
+
+/// The person's words, required from an agent for a change that `what`.
+pub fn quote_for(q: Option<&str>, channel: Channel, what: &str) -> Result<Option<String>> {
     let q = q.map(str::trim).filter(|q| !q.is_empty());
     if channel == Channel::Mcp && q.is_none() {
         bail!(
-            "this changes the project, so it needs the person's own words in quote: show them the change and pass their yes"
+            "this {what}, so it needs the person's own words in quote: show them the change and pass their yes"
         );
     }
     Ok(q.map(str::to_string))

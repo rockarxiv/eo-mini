@@ -1,9 +1,13 @@
 ---
 name: eom-setup
-description: Set up EO Mini beyond one repository: a project with several repositories, letting Codex edit the project's worktree folder, and the scheduled tick that picks up pull request reviews and finished checks every 10 minutes with no chat open. Use only when the person asks for one of these.
+description: Set up EO Mini beyond one repository: which model each worker runs on, a project with several repositories, letting Codex edit the project's worktree folder, and the scheduled tick that picks up pull request reviews and finished checks every 10 minutes with no chat open. Use only when the person asks for one of these.
 ---
 
 # Setting up EO Mini
+
+## Which model each worker runs on
+
+EO Mini's agent files name no model, so each worker runs on this chat's own model unless the person chose one for its role. Ask the person, one role at a time (implementer, reviewer, planner), which model it should run on, with "the same as my session" first, then the models Codex offers. Record a choice with `agent_model_set` (the role, the model as Codex spells it, `host` codex, and their words as `quote`); leave the roles that stay on the session's model unset. `agent_models` lists the choices. From a terminal, `eom models set <role> <model> --host codex` does the same. The choices are kept for this user in EO Mini's registry, never in the repository.
 
 ## A project with several repositories
 

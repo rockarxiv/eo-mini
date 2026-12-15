@@ -147,7 +147,7 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
 }
 
 #[test]
-fn the_agents_name_only_real_tools_and_set_a_model() {
+fn the_agents_name_only_real_tools_and_no_model() {
     let repo = Repo::new(&[]);
     let mut c = Client::start(&repo.dir);
     let tools: Vec<String> = c
@@ -160,7 +160,8 @@ fn the_agents_name_only_real_tools_and_set_a_model() {
         let name = agent.strip_prefix("eom:").unwrap();
         let (fm, body) = front_matter(&plugin_dir().join(format!("agents/{name}.md")));
         assert_eq!(fm["name"].as_str(), Some(name));
-        assert!(fm["model"].as_str().is_some(), "{name} sets its model");
+        // The person picks a model per role (`eom models`); `next` passes it.
+        assert!(fm["model"].is_null(), "{name} names no model");
         assert_eq!(fm["omitClaudeMd"].as_bool(), Some(true), "{name}");
         let listed: Vec<&str> = fm["tools"].as_str().unwrap().split(", ").collect();
         let prefix = format!("{}__", eom::claude::MCP_SERVER);
@@ -182,6 +183,15 @@ fn the_agents_name_only_real_tools_and_set_a_model() {
         }
         assert!(body.contains("Call `brief` first"), "{name}");
         assert!(body.contains("Submit once"), "{name}");
+    }
+    for (rel, body) in eom::codex::FILES {
+        if rel.starts_with(".codex/agents/") {
+            assert!(
+                !body.lines().any(|l| l.trim_start().starts_with("model ")
+                    || l.trim_start().starts_with("model=")),
+                "{rel} names no model"
+            );
+        }
     }
 }
 

@@ -2,7 +2,6 @@
 name: eom-implementer
 description: EO Mini's implementer. Spawned by the eom-drive loop with an order token; does one implement step of an EO Mini item in its worktree. Not for general use.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__plugin_eom_eom__brief, mcp__plugin_eom_eom__submit, mcp__plugin_eom_eom__ask, mcp__plugin_eom_eom__heartbeat, mcp__plugin_eom_eom__item_detail
-model: sonnet
 omitClaudeMd: true
 ---
 

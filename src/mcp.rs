@@ -356,6 +356,8 @@ const WITHOUT_PROJECT: &[&str] = &[
     "repo_add",
     "repo_update",
     "repo_remove",
+    "agent_models",
+    "agent_model_set",
     "guide",
 ];
 
@@ -407,6 +409,19 @@ pub struct ProjectUpdateParams {
     /// Replaces the list.
     #[serde(default)]
     pub home_folders: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentModelSetParams {
+    /// The role, like implementer, reviewer or planner.
+    pub role: String,
+    /// The model as this host spells it, or "session" for the session's own model.
+    pub model: String,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+    /// "claude" or "codex". Defaults to this session's host.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1665,6 +1680,51 @@ impl Server {
             .await;
         self.after_change(&peer).await;
         r
+    }
+
+    #[tool(
+        name = "agent_models",
+        description = "The model each agent role (implementer, reviewer, planner and any other) runs on, for Claude Code and for Codex. \"session\" means the session's own model.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn agent_models(&self) -> Result<CallToolResult, McpError> {
+        self.blocking(|me| {
+            let mut v = crate::models::list()?;
+            v["this_host"] = json!(me.host().model_host());
+            Ok(v)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "agent_model_set",
+        description = "Chooses the model a role's worker runs on, for this session's host unless host is given, on the person's yes, with their words as quote. \"session\" goes back to the session's own model. The choice is the person's, kept outside any repository.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn agent_model_set(
+        &self,
+        Parameters(p): Parameters<AgentModelSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let host = match p.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                Some(h) => crate::models::HOSTS
+                    .iter()
+                    .copied()
+                    .find(|x| x.eq_ignore_ascii_case(h))
+                    .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex"))?,
+                None => me.host().model_host().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "EO Mini can't tell which host this is; pass host: claude or codex"
+                    )
+                })?,
+            };
+            crate::models::set(&[host], &p.role, &p.model, Some(&p.quote), Channel::Mcp)
+        })
+        .await
     }
 
     #[tool(
