@@ -83,6 +83,11 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V13,
     },
+    // Older binaries ignore the call log, so no new contract.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V14,
+    },
 ];
 
 /// The schema version this binary writes.
@@ -281,6 +286,33 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// The call log: every MCP tool call `eom mcp` answered, with what came in,
+/// what went back and how long it took, so a later look at a run can see
+/// the briefs, prompts and replies EO Mini sent its agents (`src/calls.rs`).
+const SCHEMA_V14: &str = r#"
+-- One row per tool call. `args` and `reply` are JSON text, with anything that
+-- looks like a secret redacted and each cut at calls::TEXT_MAX bytes
+-- (`args_bytes` and `reply_bytes` are the sizes before the cut). `run_id` is
+-- the call's `host_runs` row, `driver_id` the session's driver, when known.
+CREATE TABLE calls (
+    id          INTEGER PRIMARY KEY,
+    at          INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    tool        TEXT NOT NULL,
+    run_id      TEXT,
+    driver_id   TEXT,
+    item_id     INTEGER,
+    order_id    INTEGER,
+    is_error    INTEGER NOT NULL DEFAULT 0,
+    args        TEXT NOT NULL DEFAULT '{}',
+    args_bytes  INTEGER NOT NULL DEFAULT 0,
+    reply       TEXT NOT NULL DEFAULT '',
+    reply_bytes INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX calls_item ON calls(item_id, id);
+CREATE INDEX calls_at ON calls(at);
 "#;
 
 /// An item the person paused: nothing new starts for it until they resume it.

@@ -170,6 +170,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The log of MCP tool calls EO Mini answered here, newest first: what
+    /// each agent sent, what EO Mini answered (briefs, orders, replies to
+    /// submit) and how long each took.
+    Calls {
+        /// Only the calls about this item, like EOM-12.
+        item: Option<String>,
+        /// Only the calls of this tool, like brief or submit.
+        #[arg(long)]
+        tool: Option<String>,
+        /// How many calls to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Show only calls older than this call number.
+        #[arg(long)]
+        before: Option<i64>,
+        /// The whole stored text of each call, as JSON.
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the Claude Code permission rules EO Mini proposes here, the
     /// project's worktree folder among them.
     Permissions {
@@ -973,6 +994,48 @@ fn main() -> ExitCode {
                     } else {
                         for r in &runs {
                             println!("{}", eom::hosts::describe(r));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Calls {
+            item,
+            tool,
+            limit,
+            before,
+            full,
+            json,
+        } => {
+            let page = commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| eom::store::Store::open_read_only(&path))
+                .and_then(|s| {
+                    s.calls(&eom::calls::CallQuery {
+                        item,
+                        tool,
+                        before,
+                        limit,
+                        full: full || json,
+                    })
+                });
+            match page {
+                Ok(page) => {
+                    if json {
+                        print_json(&page);
+                    } else if page.calls.is_empty() {
+                        println!(
+                            "No tool calls are logged here yet. Agents' calls are logged from this version on."
+                        );
+                    } else {
+                        for c in &page.calls {
+                            println!("{}", eom::calls::describe(c));
+                        }
+                        if let Some(next) = &page.next_cursor {
+                            println!("Older calls: add --before {next}.");
                         }
                     }
                     ExitCode::SUCCESS
