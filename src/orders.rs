@@ -64,10 +64,22 @@ impl Host {
         }
     }
 
-    /// The same host, knowing whether `eom` runs from EO Mini's Claude Code plugin.
+    /// The same host, knowing whether EO Mini's Claude Code plugin, and so
+    /// its agents, are there: `eom` runs from the plugin, or Claude Code has
+    /// it installed and switched on.
     pub fn with_plugin(self, plugin: bool) -> Host {
         match self {
             Host::ClaudeCode if plugin => Host::ClaudePlugin,
+            other => other,
+        }
+    }
+
+    /// The same host, knowing that `eom` was started by the plugin's shim,
+    /// which only Claude Code runs: a client whose name doesn't say so is
+    /// Claude Code all the same.
+    pub fn started_by_plugin(self, shim: bool) -> Host {
+        match self {
+            Host::ClaudeCode | Host::Other if shim => Host::ClaudePlugin,
             other => other,
         }
     }
@@ -96,7 +108,27 @@ impl Host {
         }
     }
 
+    /// The agent to fall back on when the host says the role's own agent
+    /// isn't there: a general one that works from the prompt alone.
+    pub fn fallback_agent(self) -> &'static str {
+        match self {
+            Host::Codex | Host::CodexAgents => "default",
+            _ => "general-purpose",
+        }
+    }
+
     fn spawn_rule(self, agent: &str) -> String {
+        let fallback = self.fallback_agent();
+        let rule = self.spawn_rule_for(agent);
+        if agent == fallback {
+            return rule;
+        }
+        format!(
+            "{rule} If the host says there is no {agent} agent, spawn {fallback} with the same prompt instead, and tell the person EO Mini's own agents weren't found (`eom doctor` says why)."
+        )
+    }
+
+    fn spawn_rule_for(self, agent: &str) -> String {
         match self {
             Host::ClaudeCode | Host::ClaudePlugin => format!(
                 "Spawn a {agent} subagent with this prompt, word for word. Do not do the work yourself. Call release with its token only when the worker has finished: on Claude Code that is its completion notification, not the notice that it started in the background."
@@ -1299,6 +1331,7 @@ impl Engine {
             "step": order.step,
             "role": role,
             "agent": agent,
+            "fallback_agent": host.fallback_agent(),
             "order": tok,
             "prompt": worker_prompt(&role, &tok),
             "rule": rule,
@@ -2515,6 +2548,11 @@ mod tests {
             "default"
         );
         assert_eq!(Host::ClaudeCode.with_codex_agents(true), Host::ClaudeCode);
+        assert_eq!(Host::Other.started_by_plugin(true), Host::ClaudePlugin);
+        assert_eq!(Host::Other.started_by_plugin(false), Host::Other);
+        assert_eq!(Host::Codex.started_by_plugin(true), Host::Codex);
+        assert_eq!(Host::Codex.fallback_agent(), "default");
+        assert_eq!(Host::ClaudePlugin.fallback_agent(), "general-purpose");
     }
 
     #[test]
