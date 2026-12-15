@@ -249,3 +249,120 @@ fn eom_wait_prints_a_line_for_its_session_and_stops_cleanly() {
         "{doctor}"
     );
 }
+
+const WAITING: &[&str] = &[
+    "eom_working",
+    "awaiting_person",
+    "waiting",
+    "worker_running",
+    "release_pending",
+];
+
+/// Claude Code starts no plugin monitor in a Remote Control session (it
+/// runs `claude --print`), so a Claude Code driver that waits with no
+/// monitor is asked once to start `eom wait` with the Monitor tool, then
+/// once to tell the person none runs; once one runs, `next` says so.
+#[test]
+fn next_asks_a_claude_session_with_no_monitor_to_start_one_then_says_none_runs() {
+    let repo = Repo::new(&[]);
+    let s = Session::start();
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp").env("EOM_HOST_PID", s.pid().to_string());
+    let mut c = Client::spawn(cmd, &repo.dir, "claude-code");
+    let (v, err) = c.call(
+        "item_create",
+        json!({ "title": "Add a greeting", "pipeline": "hold" }),
+    );
+    assert!(!err, "{v}");
+    // Once the worktree is made the item asks the person, and from then on
+    // next says it waits for their answer.
+    let engine = repo.engine();
+    eventually("the person step", || {
+        let _ = engine.tick();
+        step(&engine, "APP-1").as_deref() == Some("look")
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    assert!(
+        v["monitor"].is_null(),
+        "asking the person needs no monitor: {v}"
+    );
+
+    let (v, err) = c.call("next", json!({}));
+    assert!(!err, "{v}");
+    assert_eq!(v["kind"], "awaiting_person", "{v}");
+    assert_eq!(v["monitor"]["running"], false, "{v}");
+    let start = &v["monitor"]["start"];
+    assert_eq!(start["tool"], "Monitor", "{v}");
+    assert_eq!(start["persistent"], true, "{v}");
+    assert_eq!(start["description"], eom::listen::MONITOR_DESCRIPTION);
+    let command = start["command"].as_str().unwrap();
+    assert!(command.ends_with(" wait"), "{command}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(
+        rule.starts_with("No EO Mini monitor runs in this session")
+            && rule.contains("Monitor tool")
+            && rule.contains("eom timer install"),
+        "{v}"
+    );
+
+    // Asked once: the next answer says to tell the person, and not to start
+    // another.
+    let (v, _) = c.call("next", json!({}));
+    assert!(WAITING.contains(&v["kind"].as_str().unwrap()), "{v}");
+    assert_eq!(v["monitor"]["running"], false, "{v}");
+    assert!(v["monitor"]["start"].is_null(), "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(
+        rule.starts_with("Still no EO Mini monitor") && rule.contains("Don't start another"),
+        "{v}"
+    );
+
+    // Then only the answer says it.
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["monitor"]["running"], false, "{v}");
+    assert!(v["monitor"]["note"].is_string(), "{v}");
+    assert!(!v["rule"].as_str().unwrap().contains("monitor runs"), "{v}");
+    let st = text(&eom(&repo.dir, &["status"]));
+    assert!(
+        st.contains("No eom wait monitor is running") && st.contains("nothing wakes the session"),
+        "{st}"
+    );
+
+    // The session starts it, as the Monitor tool would: next says it runs.
+    // Ended on drop, so a failing assert doesn't leave it running.
+    let _wait = Session(
+        Command::new(eom_bin())
+            .args(["wait", "--round-ms", "100"])
+            .env("EOM_HOST_PID", s.pid().to_string())
+            .current_dir(&repo.dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("the monitor to register", || {
+        let (v, _) = c.call("project_status", json!({}));
+        !v["listeners"].as_array().unwrap().is_empty()
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert!(WAITING.contains(&v["kind"].as_str().unwrap()), "{v}");
+    assert_eq!(v["monitor"], json!({ "running": true }), "{v}");
+    assert!(
+        !v["rule"].as_str().unwrap().contains("No EO Mini monitor"),
+        "{v}"
+    );
+}
+
+#[test]
+fn the_monitor_command_names_the_binary_and_a_named_project() {
+    let bin = std::path::Path::new("/opt/it's here/eom");
+    assert_eq!(
+        eom::listen::wait_command(bin, None),
+        "'/opt/it'\\''s here/eom' wait"
+    );
+    assert_eq!(
+        eom::listen::wait_command(bin, Some("web")),
+        "EOM_PROJECT='web' '/opt/it'\\''s here/eom' wait"
+    );
+}

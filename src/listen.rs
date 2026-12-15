@@ -446,6 +446,121 @@ impl Store {
     }
 }
 
+/// What a Claude Code session with no monitor has been told so far, in
+/// this `eom mcp` run. Claude Code starts plugin monitors only in a session
+/// with a terminal: a Remote Control server session runs `claude --print`,
+/// where they never start, so `next` asks the driver to start `eom wait`
+/// itself with the Monitor tool, then says plainly that none runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorAsk {
+    /// Ask the driver to start the monitor with the Monitor tool.
+    Start,
+    /// It was asked and none runs: tell the person, once.
+    Tell,
+    /// The person was told; only say it in the answer.
+    Quiet,
+}
+
+impl MonitorAsk {
+    /// What to say on the next answer after this one was given.
+    pub fn after(self) -> MonitorAsk {
+        match self {
+            MonitorAsk::Start => MonitorAsk::Tell,
+            MonitorAsk::Tell | MonitorAsk::Quiet => MonitorAsk::Quiet,
+        }
+    }
+}
+
+/// The answers to `next` in which the driver waits on something, where a
+/// missing monitor matters.
+const WAITING_KINDS: &[&str] = &[
+    "release_pending",
+    "eom_working",
+    "waiting",
+    "awaiting_person",
+    "worker_running",
+];
+
+/// How the Monitor tool's task is named.
+pub const MONITOR_DESCRIPTION: &str = "EO Mini: a line when an item needs this session (work for an agent, a decision for the person, or an item that ended)";
+
+/// What a session without a monitor misses, for the answer and the person.
+pub const NO_MONITOR_NOTE: &str = "No EO Mini monitor runs in this session. EO Mini still starts its PR checks and jobs while this session is open, but nothing wakes the session when one of them finds something: it notices only when the person writes. `eom timer install` sends the person a desktop notification instead.";
+
+/// The shell command that starts `eom wait` with this binary, for the
+/// Monitor tool (which runs it with bash, Git Bash on Windows). `project`
+/// is the project the session named, passed on as `EOM_PROJECT`.
+pub fn wait_command(bin: &std::path::Path, project: Option<&str>) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    let run = format!("{} wait", quote(&bin.display().to_string()));
+    match project.filter(|p| !p.trim().is_empty()) {
+        Some(p) => format!("EOM_PROJECT={} {run}", quote(p.trim())),
+        None => run,
+    }
+}
+
+impl Engine {
+    /// Adds what a Claude Code driver needs to know about its monitor to an
+    /// answer of `next` in which it waits: `monitor.running`, and when none
+    /// runs, `monitor.start` (the Monitor tool call that starts one) or a
+    /// note, with the rule saying so first. Returns whether this session has
+    /// no monitor, so the caller moves `ask` on; None when the answer isn't
+    /// one in which the driver waits.
+    pub fn add_monitor_advice(
+        &self,
+        driver: &str,
+        answer: &mut serde_json::Value,
+        ask: MonitorAsk,
+        command: &str,
+    ) -> Result<Option<bool>> {
+        use serde_json::json;
+        let kind = answer["kind"].as_str().unwrap_or_default();
+        if !WAITING_KINDS.contains(&kind) {
+            return Ok(None);
+        }
+        if self.has_listener(driver)? {
+            answer["monitor"] = json!({ "running": true });
+            return Ok(Some(false));
+        }
+        let item = answer["item"].as_str().unwrap_or("an item").to_string();
+        let rule = answer["rule"].as_str().unwrap_or_default().to_string();
+        let (monitor, first) = match ask {
+            MonitorAsk::Start => (
+                json!({
+                    "running": false,
+                    "start": {
+                        "tool": "Monitor",
+                        "command": command,
+                        "description": MONITOR_DESCRIPTION,
+                        "persistent": true,
+                    },
+                    "note": NO_MONITOR_NOTE,
+                }),
+                format!(
+                    "No EO Mini monitor runs in this session, so nothing will wake you when {item} needs you (Claude Code doesn't start plugin monitors in every session; a Remote Control server session never starts them). Start it now, once: call the Monitor tool with monitor.start's command and description, and persistent true, then call next again. If you have no Monitor tool, or it refuses, tell the person in one line that no EO Mini monitor runs in this session, so you'll only see what changes when they write, and that `eom timer install` would send them a desktop notification instead. Otherwise:"
+                ),
+            ),
+            MonitorAsk::Tell => (
+                json!({ "running": false, "note": NO_MONITOR_NOTE }),
+                format!(
+                    "Still no EO Mini monitor in this session, so nothing will wake you when {item} needs you. Don't start another. Tell the person in one line that no EO Mini monitor runs here, so you'll only see what changes when they write, and that `eom timer install` would send them a desktop notification instead. Then:"
+                ),
+            ),
+            MonitorAsk::Quiet => (
+                json!({ "running": false, "note": NO_MONITOR_NOTE }),
+                String::new(),
+            ),
+        };
+        answer["monitor"] = monitor;
+        if !first.is_empty() {
+            answer["rule"] = json!(format!("{first} {rule}"));
+        }
+        Ok(Some(true))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
