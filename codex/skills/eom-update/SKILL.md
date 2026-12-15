@@ -16,6 +16,8 @@ An update has two parts: EO Mini itself, then the `eom/` folder of each reposito
 
 Items already running keep the copy of the rules they started with, so nothing here changes them.
 
+Then run `eom models`. Since December 2026 EO Mini's agents name no model, so a worker runs on the session's own model unless the person chose one for its role. If nothing is chosen yet, ask the person, one role at a time (implementer, reviewer, planner), which model it should run on, with "the same as my session" first, and record each other choice with `eom models set <role> <model>` (or the `agent_model_set` tool, with their words as `quote`).
+
 ## 2. Find the repositories
 
 Run `eom project list --json`, then `eom project show <project> --json` for each project (or the `project_list` and `project_read` tools). Each repository has a path. Only a repository with an `eom/` folder at that path needs the next step. One without `eom/` runs the shipped pipelines, so it already has the new ones.
