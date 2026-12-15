@@ -28,6 +28,7 @@ fn tools_and_their_annotations() {
             "decide",
             "guide",
             "heartbeat",
+            "item_calls",
             "item_cancel",
             "item_create",
             "item_detail",
@@ -62,6 +63,7 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("item_list")["readOnlyHint"], true);
     assert_eq!(ann("item_preview")["readOnlyHint"], true);
     assert_eq!(ann("item_timeline")["readOnlyHint"], true);
+    assert_eq!(ann("item_calls")["readOnlyHint"], true);
     assert_eq!(ann("item_note")["destructiveHint"], false);
     assert_eq!(ann("item_create")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["destructiveHint"], false);
