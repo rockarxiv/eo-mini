@@ -820,3 +820,96 @@ fn the_shim_means_claude_code_whatever_the_client_name() {
     let (v, _) = c.call("next", json!({}));
     assert_eq!(v["agent"], "eom:eom-implementer", "{v}");
 }
+
+/// What EO Mini installs (the plugin, the Codex files, the templates `eom
+/// init` writes) reaches agents that don't have EO Mini's repository, so it
+/// cites none of its documents: no plan sections, phases or docs/ pages.
+#[test]
+fn shipped_files_cite_nothing_an_agent_lacks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    let mut dirs = vec![
+        root.join("plugin"),
+        root.join("codex"),
+        root.join("templates"),
+    ];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.len() > 15, "{files:?}");
+    for f in files {
+        let text = fs::read_to_string(&f).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            let phase = line
+                .match_indices("phase ")
+                .any(|(i, _)| line[i + 6..].starts_with(|c: char| c.is_ascii_digit()));
+            assert!(
+                !(line.contains('§')
+                    || line.contains("plan.md")
+                    || line.contains("docs/")
+                    || phase),
+                "{}:{} cites what an agent doesn't have: {line}",
+                f.display(),
+                n + 1
+            );
+        }
+    }
+}
+
+/// The agent files, for Claude Code and Codex, say that a step's brief
+/// (its action) wins over their general guidance but not over their limits,
+/// and the reviewer's own rule covers what the shipped review action asks:
+/// the item's history and what the change breaks.
+#[test]
+fn the_agents_defer_to_the_brief_and_the_drive_skills_say_how_they_combine() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["implementer", "reviewer", "planner"] {
+        for path in [
+            root.join(format!("plugin/agents/eom-{name}.md")),
+            root.join(format!("codex/agents/eom_{name}.toml")),
+        ] {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains("The brief is this step's instructions"),
+                "{}",
+                path.display()
+            );
+            assert!(
+                text.contains("hold whatever the brief says"),
+                "{}",
+                path.display()
+            );
+            if name == "reviewer" {
+                assert!(
+                    text.contains("everything on the item before"),
+                    "{}",
+                    path.display()
+                );
+                assert!(text.contains("anything it breaks"), "{}", path.display());
+                assert!(!text.contains("Don't review code the change didn't touch"));
+            }
+        }
+    }
+    let review = eom::templates::ACTION_REVIEW;
+    assert!(review.contains("{{history}}") && review.contains("breaks the people"));
+    for drive in [
+        root.join("plugin/skills/eom-drive/SKILL.md"),
+        root.join("codex/skills/eom-drive/SKILL.md"),
+    ] {
+        let text = fs::read_to_string(&drive).unwrap();
+        assert!(
+            text.contains("## Steps, actions and workers"),
+            "{}",
+            drive.display()
+        );
+        assert!(text.contains("the brief wins"), "{}", drive.display());
+        assert!(text.contains("`server_outdated`"), "{}", drive.display());
+    }
+}

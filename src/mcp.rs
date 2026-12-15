@@ -51,7 +51,9 @@ An item held because an item it waited on ended without success starts only with
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
 To check what an item would start from before making it, call item_preview with the same repo and pipeline. \
-Add or change projects and repositories only on the person's yes, with their words as quote. guide has the full guides.";
+Add or change projects and repositories only on the person's yes, with their words as quote. \
+If an answer has server_outdated, eom was updated after this server started: tell the person once to restart the session. \
+guide has the full guides, and its reference topic the pipeline, action and script formats.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ItemCreateParams {
@@ -593,7 +595,51 @@ pub struct Server {
     plugin_installed: bool,
     /// What `next` has told a Claude Code driver with no monitor so far.
     monitor_ask: Arc<Mutex<crate::listen::MonitorAsk>>,
+    /// The binary file this server started from, as it was then, to notice
+    /// an update replacing it while the session goes on.
+    started_as: Option<Stamp>,
     tool_router: ToolRouter<Server>,
+}
+
+/// What identifies a binary file's contents cheaply: its size, its
+/// modification time and, on Unix, its inode (an update swaps the file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ino: u64,
+}
+
+impl Stamp {
+    pub fn of(path: &Path) -> Option<Stamp> {
+        let m = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&m);
+        #[cfg(not(unix))]
+        let ino = 0;
+        Some(Stamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            ino,
+        })
+    }
+}
+
+/// What `next` adds when the binary this server started from was replaced
+/// (an update, a rebuild): the session still runs the old one until it
+/// restarts.
+pub fn outdated_notice(bin: &Path, started_as: Option<&Stamp>) -> Option<Value> {
+    let started_as = started_as?;
+    if Stamp::of(bin).as_ref() == Some(started_as) {
+        return None;
+    }
+    Some(json!({
+        "binary": bin,
+        "rule": format!(
+            "{} was updated or replaced after this session's EO Mini server started, so this session still runs the old eom, with its old tools, guides and rules. Tell the person once, in a line, to restart this session (or reconnect the eom MCP server) to use the new one; keep driving meanwhile.",
+            bin.display()
+        ),
+    }))
 }
 
 fn result(r: Result<Value>) -> Result<CallToolResult, McpError> {
@@ -608,6 +654,7 @@ impl Server {
     /// A server for a session started in `cwd`; `project` is `--project`.
     pub fn new(cwd: PathBuf, eom_bin: PathBuf, project: Option<&str>) -> Server {
         let place = Place::find(&cwd, project, None);
+        let started_as = Stamp::of(&eom_bin);
         Server {
             start: cwd,
             flag: project.map(str::to_string),
@@ -623,6 +670,7 @@ impl Server {
             plugin: crate::claude::from_plugin(),
             plugin_installed: crate::claude::plugin_agents_installed(),
             monitor_ask: Arc::new(Mutex::new(crate::listen::MonitorAsk::Start)),
+            started_as,
             tool_router: Self::tool_router(),
         }
     }
@@ -986,6 +1034,11 @@ impl Server {
             )?;
             if !watcher && matches!(host, Host::ClaudeCode | Host::ClaudePlugin) {
                 me.monitor_advice(engine, &driver, &mut answer);
+            }
+            if let Some(notice) = outdated_notice(&me.eom_bin, me.started_as.as_ref())
+                && let Some(obj) = answer.as_object_mut()
+            {
+                obj.insert("server_outdated".into(), notice);
             }
             Ok(answer)
         })
