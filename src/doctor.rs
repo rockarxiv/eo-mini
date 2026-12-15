@@ -810,7 +810,7 @@ fn monitor_checks(p: &Project, checks: &mut Vec<Check>) {
                 items.len()
             ),
             format!(
-                "Run /eom:eom-drive in a Claude Code session (2.1.105 or later); the plugin starts the monitor with it. If it still doesn't run, look in {log}. Without it, sessions use `eom job wait`."
+                "Run /eom:eom-drive in a Claude Code session in a terminal (2.1.105 or later); the plugin starts the monitor with it. Claude Code never starts plugin monitors in a Remote Control session or with -p; there, `next` asks the session to start `eom wait` with the Monitor tool. If it still doesn't run, look in {log}. Without it, PR checks still run while a session is open, but nothing wakes it; `eom timer install` sends desktop notifications instead."
             ),
         ));
     }

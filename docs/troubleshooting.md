@@ -74,11 +74,11 @@ Item worktrees are in the project's worktree folder, outside the repository, so 
 
 The `eom-wait` monitor starts when the session runs `/eom:eom-drive`. Check it:
 
-1. `eom status` says how many monitors run. "No eom wait monitor is running" means none started: plugin monitors need Claude Code 2.1.105 or later, and the plugin must be installed (`eom doctor`). Run `/eom:eom-drive` again in the session.
+1. `eom status` says how many monitors run. "No eom wait monitor is running" means none started: plugin monitors need Claude Code 2.1.105 or later, and the plugin must be installed (`eom doctor`). Run `/eom:eom-drive` again in the session. Claude Code never starts plugin monitors in a Remote Control session or one started with `-p`; there `next` asks the session to start `eom wait` with the Monitor tool, and the session tells you if it can't. A permission prompt for that command may show; allow it.
 2. A monitor "in a session that drives no item" runs in another session than the one that owns the item. Lines still reach it when the owner's session has none; carry on from there with `next`, or restart the owner's session.
 3. `wait.log`, in the folder that holds the project's store (`eom status` prints it), records each line and any error.
 
-Without a monitor nothing is lost: `next` tells the session to wait with `eom job wait`, and calling `next` again any time picks the work up.
+Without a monitor nothing is lost: while the session is open its EO Mini server still starts PR checks and jobs every 5 seconds, `next` tells the session to wait with `eom job wait`, and calling `next` again any time picks the work up. What's missing is the wake-up: a new PR comment is noticed only when you next write to the session. `eom timer install` sends a desktop notification instead.
 
 ## `eom self-update` fails
 

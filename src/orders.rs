@@ -1178,10 +1178,12 @@ impl Engine {
                 .pr_number
                 .map(|n| format!("PR #{n}"))
                 .unwrap_or_else(|| "the PR".into());
-            format!(
-                "{pr} on GitHub: EO Mini checks it again in {}",
-                span((at.unwrap_or(now) - now).max(0))
-            )
+            let wait = (at.unwrap_or(now) - now).max(0);
+            if wait == 0 {
+                format!("{pr} on GitHub: EO Mini is checking it now")
+            } else {
+                format!("{pr} on GitHub: EO Mini checks it again in {}", span(wait))
+            }
         } else if item.parked {
             format!("the person: it has no route for its last result; `eom log {key}` shows it")
         } else if item.state == "blocked" && !self.held_on(item.id)?.is_empty() {

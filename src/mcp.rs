@@ -521,6 +521,8 @@ pub struct Server {
     bound: Arc<Mutex<Option<String>>>,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
+    /// What `next` has told a Claude Code driver with no monitor so far.
+    monitor_ask: Arc<Mutex<crate::listen::MonitorAsk>>,
     tool_router: ToolRouter<Server>,
 }
 
@@ -549,6 +551,7 @@ impl Server {
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
+            monitor_ask: Arc::new(Mutex::new(crate::listen::MonitorAsk::Start)),
             tool_router: Self::tool_router(),
         }
     }
@@ -852,17 +855,42 @@ impl Server {
             } else {
                 me.driver_id(engine)?
             };
-            engine.next(
+            let host = me.host();
+            let mut answer = engine.next(
                 &driver,
                 &NextOpts {
                     item: p.item.as_deref(),
                     force: p.force,
-                    host: me.host(),
+                    host,
                     watcher,
                 },
-            )
+            )?;
+            if !watcher && matches!(host, Host::ClaudeCode | Host::ClaudePlugin) {
+                me.monitor_advice(engine, &driver, &mut answer);
+            }
+            Ok(answer)
         })
         .await
+    }
+
+    /// Tells a Claude Code driver that waits whether a monitor runs for it,
+    /// and when none does, how to start one with the Monitor tool (Claude
+    /// Code doesn't start plugin monitors in a Remote Control session),
+    /// then, once, to tell the person. Never fails the call.
+    fn monitor_advice(&self, engine: &Engine, driver: &str, answer: &mut Value) {
+        let named = self
+            .bound
+            .lock()
+            .expect("bound lock")
+            .clone()
+            .or_else(|| self.flag.clone());
+        let command = crate::listen::wait_command(&self.eom_bin, named.as_deref());
+        let mut ask = self.monitor_ask.lock().expect("monitor lock");
+        match engine.add_monitor_advice(driver, answer, *ask, &command) {
+            Ok(Some(true)) => *ask = ask.after(),
+            Ok(Some(false)) => *ask = crate::listen::MonitorAsk::Start,
+            _ => {}
+        }
     }
 
     #[tool(

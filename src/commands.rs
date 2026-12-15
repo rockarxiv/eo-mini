@@ -24,6 +24,9 @@ pub mod exit {
     pub const CONTRACT: i32 = 3;
 }
 
+/// What runs and what doesn't while items are open and no monitor runs.
+pub const NO_MONITOR_STATUS: &str = "PR checks and jobs can still run: an agent session's EO Mini server starts them every 5 seconds while it is open (and the OS timer every 10 minutes, if installed). But nothing wakes the session when one finds something, such as a new PR comment; it sees the result only when you write to it. Claude Code doesn't start the plugin's monitor in a Remote Control session; there `next` asks the session to start it with the Monitor tool.";
+
 /// The project at `dir`, or a message saying why there isn't one.
 pub fn require_project(dir: &Path) -> Result<Project> {
     match Project::find(dir) {
@@ -433,6 +436,9 @@ pub fn print_status(st: &Status) {
         println!(
             "No eom wait monitor is running, so no line will wake a session when an item needs it."
         );
+        if !st.items.is_empty() {
+            println!("{}", NO_MONITOR_STATUS);
+        }
     } else {
         println!(
             "{} eom wait monitor(s) running{}.",

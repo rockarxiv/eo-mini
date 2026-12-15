@@ -121,10 +121,28 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
     let monitors = read_json(&root.join("monitors/monitors.json"));
     let m = &monitors.as_array().expect("monitors.json is a list")[0];
     assert_eq!(m["command"], "\"${CLAUDE_PLUGIN_ROOT}/bin/eom\" wait");
-    assert_eq!(m["when"], "on-skill-invoke:eom-drive");
+    // Claude Code names a plugin's skill `<plugin>:<skill>` when it is
+    // invoked, and starts the monitor only when `when` names it that way
+    // ("on-skill-invoke:eom-drive" never matched).
+    assert_eq!(
+        m["when"],
+        format!(
+            "on-skill-invoke:{}:eom-drive",
+            manifest["name"].as_str().unwrap()
+        )
+    );
+    assert_eq!(
+        m["description"],
+        eom::listen::MONITOR_DESCRIPTION,
+        "the monitor next asks for has the plugin monitor's description"
+    );
     assert!(
         skill.contains("EO Mini:"),
         "the skill says what a wake line looks like"
+    );
+    assert!(
+        skill.contains("Monitor tool") && skill.contains("monitor.start"),
+        "the skill says how to start the monitor where Claude Code doesn't"
     );
 }
 
