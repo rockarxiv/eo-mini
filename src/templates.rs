@@ -24,19 +24,20 @@ pub const ACTIONS: &[(&str, &str)] = &[
 pub const INIT_ACTIONS: &[(&str, &str)] = ACTIONS;
 
 /// `delivery.yaml` with an `approve-push` person step between `sync` and
-/// `publish`, for a public repository: the person says yes before each push
-/// (plan §8). Edited as text, so the template's comments stay.
+/// `publish`, for a repository where the person asked to say yes before
+/// each push (`eom init --ask-before-push`, or `ask_before_push` in the
+/// registry). Off by default (plan §4). Edited as text, so the template's comments stay.
 pub fn delivery_with_approve_push() -> String {
     let out = DELIVERY.replacen(
         "      synced: publish\n",
-        "      synced: approve-push               # a public repository: the person says yes before each push\n",
+        "      synced: approve-push               # you asked to say yes before each push\n",
         1,
     );
     out.replacen(
         "  - id: publish\n",
         "  - id: approve-push
     kind: person
-    question: \"The work is verified and ready to push to the public repository. Push it?\"
+    question: \"The work is verified and scanned. Push it?\"
     results: [approved, rework, abandon]
     routes: { approved: publish, rework: implement, abandon: abandoned }
 

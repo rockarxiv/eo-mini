@@ -323,3 +323,18 @@ fn migrate_brings_every_store_up_to_date() {
     let out = env.eom(env.tmp.path(), &["migrate"]);
     assert_eq!(code(&out), 0, "{}", text(&out));
 }
+
+#[test]
+fn init_pushes_without_asking_unless_told_to_ask() {
+    let env = Env::new();
+    let repo = env.init();
+    let delivery = std::fs::read_to_string(repo.join("eom/pipelines/delivery.yaml")).unwrap();
+    assert!(!delivery.contains("approve-push"), "{delivery}");
+    assert!(delivery.contains("eom:publish@3"), "{delivery}");
+
+    std::fs::remove_file(repo.join("eom/pipelines/delivery.yaml")).unwrap();
+    let out = env.eom(&repo, &["init", "--yes", "--ask-before-push"]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let delivery = std::fs::read_to_string(repo.join("eom/pipelines/delivery.yaml")).unwrap();
+    assert!(delivery.contains("id: approve-push"), "{delivery}");
+}

@@ -39,6 +39,9 @@ pub struct InitOptions {
     pub no_dry_run: bool,
     /// Git hooks to run as a verify check, without asking.
     pub run_hooks: Vec<String>,
+    /// Write `delivery.yaml` with the `approve-push` step, so each push
+    /// waits for the person's yes.
+    pub ask_before_push: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,7 +283,7 @@ key_prefix: {prefix}   # item keys look like {prefix}-12
 base_branch: {base}   # items branch from here
 default_pipeline: {pipeline}   # the pipeline in eom/pipelines/ that new items use
 github_repo: {github}   # owner/name on GitHub, for pull requests; read from origin's URL when null
-regular_pr_without_drafts: {regular}   # where GitHub doesn't allow draft PRs, open a regular one without asking you first
+regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: where GitHub doesn't allow draft PRs, open a regular one without asking you first
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
 verify:
@@ -506,7 +509,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
         config
     };
 
-    let (delivery, mut delivery_notes) = delivery_pipeline(&repo);
+    let (delivery, mut delivery_notes) = delivery_pipeline(&repo, opts.ask_before_push);
     let pipelines: Vec<(&str, String)> = vec![
         ("minimal.yaml", templates::MINIMAL.to_string()),
         ("delivery.yaml", delivery),
@@ -664,30 +667,32 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
     })
 }
 
-/// `delivery.yaml` for this repository, and what to tell the person: with
-/// `approve-push` when origin is a public GitHub repository, or when GitHub
-/// can't say whether it is (plan §4).
-fn delivery_pipeline(repo: &Repo) -> (String, Vec<String>) {
-    let mut notes = vec!["New items use the `minimal` pipeline, which stays on this computer. `delivery` pushes the item's branch, opens a draft pull request on GitHub and answers its comments; choose it per item, or set `default_pipeline: delivery` in eom/project.yaml.".to_string()];
-    let Some(slug) = crate::github::origin_slug(repo) else {
-        return (templates::DELIVERY.to_string(), notes);
-    };
-    let path = format!("repos/{slug}");
-    let private = crate::github::gh(
-        &["api", &path, "--jq", ".private"],
-        std::time::Duration::from_secs(10),
-    );
-    match private.as_deref() {
-        Some("true") => (templates::DELIVERY.to_string(), notes),
-        Some("false") => {
-            notes.push(format!("{slug} is public, so `delivery` asks you before each push (its `approve-push` step)."));
-            (templates::delivery_with_approve_push(), notes)
-        }
-        _ => {
-            notes.push(format!("GitHub didn't say whether {slug} is public, so `delivery` asks you before each push (its `approve-push` step); remove that step from eom/pipelines/delivery.yaml if the repository is private."));
-            (templates::delivery_with_approve_push(), notes)
-        }
+/// `delivery.yaml` for this repository, and what to tell the person. It
+/// pushes each verified, scanned commit and opens a PR on its own; with
+/// `approve-push` only when the person asked to say yes before each push
+/// (plan §4).
+fn delivery_pipeline(repo: &Repo, ask_before_push: bool) -> (String, Vec<String>) {
+    let mut notes = vec!["New items use the `minimal` pipeline, which stays on this computer. `delivery` pushes the item's branch, opens a pull request on GitHub, ready for review, and answers its comments; choose it per item, or set `default_pipeline: delivery` in eom/project.yaml.".to_string()];
+    if ask_before_push {
+        notes.push(
+            "`delivery` asks you before each push (its `approve-push` step), as you asked."
+                .to_string(),
+        );
+        return (templates::delivery_with_approve_push(), notes);
     }
+    let public = crate::github::origin_slug(repo).and_then(|slug| {
+        let path = format!("repos/{slug}");
+        crate::github::gh(
+            &["api", &path, "--jq", ".private"],
+            std::time::Duration::from_secs(10),
+        )
+        .filter(|p| p == "false")
+        .map(|_| slug)
+    });
+    if let Some(slug) = public {
+        notes.push(format!("{slug} is public. `delivery` pushes each verified commit on its own once the secret scan passes; run `eom init --ask-before-push` instead if you want to say yes before each push."));
+    }
+    (templates::DELIVERY.to_string(), notes)
 }
 
 /// Where the dry run ran: Windows has no verify sandbox yet.

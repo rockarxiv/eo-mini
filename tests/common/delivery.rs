@@ -25,7 +25,8 @@ pub fn review(engine: &Engine, driver: &Driver, key: &str) {
         .unwrap();
 }
 
-/// A new delivery item, through its draft PR and `mark-ready`, watching.
+/// A new delivery item, through its regular PR and the one-time reviewers
+/// question (answered "none"), watching.
 pub fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> String {
     let key = engine
         .create_item(&NewItem {
@@ -42,9 +43,10 @@ pub fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> S
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(engine, &tok, "Write hello.txt");
     review(engine, driver, &key);
-    wait_for_step(engine, &key, "mark-ready");
-    decide(engine, &key, "ready");
-    // ready-pr, then reply-pr with nothing pending, then the watch.
+    // The repository's reviewers were never set, so the person is asked once.
+    wait_for_step(engine, &key, "choose-reviewers");
+    decide(engine, &key, "no_reviewers");
+    // request-reviewers again (now "none"), reply-pr with nothing pending, the watch.
     wait_for_step(engine, &key, "watch-pr");
     assert_eq!(gh.pr(1)["draft"], false);
     run_now(engine, &key, "watch");

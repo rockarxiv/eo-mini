@@ -183,7 +183,8 @@ fn a_session_outside_any_repository_sets_up_a_project_and_files_an_item() {
         "{lines:?}"
     );
     assert!(
-        lines[1].contains("draft pull request") && lines[1].contains("asks you before each push"),
+        lines[1].contains("pull request, ready for review")
+            && !lines[1].contains("asks you before each push"),
         "{lines:?}"
     );
 

@@ -52,13 +52,18 @@ impl RepoCtx {
             .or_else(|| crate::github::origin_slug(&self.repo))
     }
 
-    /// Whether the shipped `delivery` asks before each push here: unless
-    /// the registry says it needn't.
+    /// Whether the shipped `delivery` asks before each push here: only when
+    /// the person asked for that in the registry (`ask_before_push`).
     pub fn approve_push(&self) -> bool {
-        !self
-            .row
+        self.row
             .as_ref()
-            .is_some_and(|r| r.settings.push_without_asking)
+            .is_some_and(|r| r.settings.ask_before_push)
+    }
+
+    /// Who reviews the PRs EO Mini opens here, as the person said: missing
+    /// until they say, empty for nobody.
+    pub fn reviewers(&self) -> Option<Vec<String>> {
+        self.row.as_ref().and_then(|r| r.settings.reviewers.clone())
     }
 }
 
