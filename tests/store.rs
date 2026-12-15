@@ -294,3 +294,24 @@ fn holds_the_phase_1_data_model() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].item.as_deref(), Some("EOM-1"));
 }
+
+#[test]
+fn creating_a_store_from_several_processes_at_once_migrates_it_once() {
+    for _ in 0..20 {
+        let (_tmp, path) = fresh();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let creates: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::create(&path).map(|s| s.schema_version().unwrap())
+                })
+            })
+            .collect();
+        for create in creates {
+            let version = create.join().unwrap().unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+        }
+    }
+}

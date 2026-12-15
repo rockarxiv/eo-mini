@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::contract::CONTRACT;
@@ -550,6 +550,26 @@ pub struct Event {
     pub data: serde_json::Value,
 }
 
+/// Turns on WAL mode, which every connection to a store or the registry
+/// uses. On a new database, SQLite answers "database is locked" to a second
+/// connection making the same switch at the same moment without waiting the
+/// busy timeout, so this waits and tries again for up to five seconds. Once
+/// the file is in WAL mode, which is kept in the file, the switch is a no-op.
+pub(crate) fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mut tries = 0;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && tries < 100 =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Store {
     /// Creates a new store (`0600`, in a `0700` folder) and runs every migration.
     pub fn create(path: &Path) -> Result<Store> {
@@ -586,7 +606,7 @@ impl Store {
         )
         .with_context(|| format!("can't open the store at {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        use_wal(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Store {
             conn,
@@ -682,9 +702,18 @@ impl Store {
                 "the store is at schema {from}, newer than this eom knows ({SCHEMA_VERSION}); update eom"
             );
         }
-        for (i, m) in MIGRATIONS.iter().enumerate().skip(from as usize) {
-            let version = i as u32 + 1;
-            let tx = self.conn.transaction()?;
+        // Each step reads the schema again under the write lock, so two eom
+        // processes migrating the same store at once take turns: the second
+        // sees the first one's work and skips it rather than running it again.
+        loop {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let Some(m) = MIGRATIONS.get(current as usize) else {
+                break;
+            };
+            let version = current + 1;
             tx.execute_batch(m.sql)
                 .with_context(|| format!("migration to schema {version} failed"))?;
             tx.execute(
