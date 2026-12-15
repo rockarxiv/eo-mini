@@ -725,3 +725,88 @@ fn the_command_check_would_catch_a_made_up_command() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+/// Claude Code with the plugin installed, but `eom mcp` started some other
+/// way (no shim): the plugin's agents are still named, with a fallback.
+#[test]
+fn an_installed_plugin_names_its_agents_without_the_shim() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("plugins")).unwrap();
+    fs::write(
+        home.path().join("plugins/installed_plugins.json"),
+        json!({ "version": 2, "plugins": { "eom@eo-mini": [
+            { "installPath": plugin_dir().to_string_lossy(), "version": "0.1.0" }
+        ] } })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp")
+        .env("CLAUDE_CONFIG_DIR", home.path())
+        .env_remove("EOM_PLUGIN_ROOT");
+    let mut c = Client::spawn(cmd, &repo.dir, "claude-code");
+    let (_, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err);
+    let engine = repo.engine();
+    eventually("the implement step", || {
+        let _ = engine.tick();
+        step(&engine, "APP-1").as_deref() == Some("implement")
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["kind"], "spawn_subagent", "{v}");
+    assert_eq!(v["agent"], "eom:eom-implementer", "{v}");
+    assert_eq!(v["fallback_agent"], "general-purpose", "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(
+        rule.contains(
+            "If the host says there is no eom:eom-implementer agent, spawn general-purpose"
+        ),
+        "{rule}"
+    );
+
+    // Switched off in the user's settings: the plugin's agents aren't there.
+    fs::write(
+        home.path().join("settings.json"),
+        json!({ "enabledPlugins": { "eom@eo-mini": false } }).to_string(),
+    )
+    .unwrap();
+    let repo = Repo::new(&[]);
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp")
+        .env("CLAUDE_CONFIG_DIR", home.path())
+        .env_remove("EOM_PLUGIN_ROOT");
+    let mut c = Client::spawn(cmd, &repo.dir, "claude-code");
+    let (_, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err);
+    let engine = repo.engine();
+    eventually("the implement step", || {
+        let _ = engine.tick();
+        step(&engine, "APP-1").as_deref() == Some("implement")
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["agent"], "general-purpose", "{v}");
+    assert!(
+        !v["rule"].as_str().unwrap().contains("If the host says"),
+        "{v}"
+    );
+}
+
+/// Started by the shim, the host is Claude Code whatever the client calls itself.
+#[test]
+fn the_shim_means_claude_code_whatever_the_client_name() {
+    let repo = Repo::new(&[]);
+    let config = config_with_binary();
+    let mut cmd = script(&plugin_dir().join("bin/eom"));
+    cmd.arg("mcp").env("EOM_CONFIG_DIR", config.path());
+    let mut c = Client::spawn(cmd, &repo.dir, "some-remote-client");
+    let (_, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
+    assert!(!err);
+    let engine = repo.engine();
+    eventually("the implement step", || {
+        let _ = engine.tick();
+        step(&engine, "APP-1").as_deref() == Some("implement")
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert_eq!(v["agent"], "eom:eom-implementer", "{v}");
+}

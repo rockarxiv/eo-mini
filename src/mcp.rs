@@ -536,6 +536,8 @@ pub struct Server {
     bound: Arc<Mutex<Option<String>>>,
     /// Started by EO Mini's Claude Code plugin, whose agents it can name.
     plugin: bool,
+    /// Claude Code has the plugin installed with its agents, however `eom` started.
+    plugin_installed: bool,
     /// What `next` has told a Claude Code driver with no monitor so far.
     monitor_ask: Arc<Mutex<crate::listen::MonitorAsk>>,
     tool_router: ToolRouter<Server>,
@@ -566,6 +568,7 @@ impl Server {
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
+            plugin_installed: crate::claude::plugin_agents_installed(),
             monitor_ask: Arc::new(Mutex::new(crate::listen::MonitorAsk::Start)),
             tool_router: Self::tool_router(),
         }
@@ -726,7 +729,8 @@ impl Server {
 
     fn host(&self) -> Host {
         Host::from_client(self.client.lock().expect("client lock").as_deref())
-            .with_plugin(self.plugin)
+            .started_by_plugin(self.plugin)
+            .with_plugin(self.plugin_installed)
             .with_codex_agents(self.place().codex_agents)
     }
 

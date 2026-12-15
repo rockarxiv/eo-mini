@@ -329,3 +329,23 @@ fn every_tool_says_whether_it_changes_anything() {
         );
     }
 }
+
+#[test]
+fn codex_agents_in_the_users_own_folder_are_used_too() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("agents")).unwrap();
+    for (rel, body) in eom::codex::FILES {
+        if let Some(name) = rel.strip_prefix(".codex/agents/") {
+            fs::write(home.path().join("agents").join(name), body).unwrap();
+        }
+    }
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp").env("CODEX_HOME", home.path());
+    let mut c = Client::spawn(cmd, &repo.dir, "codex-mcp-client");
+    let (v, err) = c.call("item_create", json!({ "title": "Add a flag" }));
+    assert!(!err, "{v}");
+    let v = spawn_order(&mut c);
+    assert_eq!(v["agent"], "eom_implementer", "{v}");
+    assert_eq!(v["fallback_agent"], "default", "{v}");
+}
