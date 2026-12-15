@@ -355,9 +355,11 @@ pub fn check_pointer(path: &Path, admin: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The last `max` characters of some output, on a character boundary.
+/// The last `max` characters of some output, on a character boundary, with
+/// terminal color and cursor codes taken out so it reads as plain text.
 pub fn tail(s: &str, max: usize) -> String {
-    let s = s.trim_end();
+    let plain = strip_ansi(s);
+    let s = plain.trim_end();
     if s.len() <= max {
         return s.to_string();
     }
@@ -366,4 +368,63 @@ pub fn tail(s: &str, max: usize) -> String {
         start += 1;
     }
     format!("…{}", &s[start..])
+}
+
+/// `s` without terminal escape codes: colors and cursor moves (CSI), titles
+/// and links (OSC), and other two-character escapes. Carriage returns that
+/// redraw a line keep only what was drawn last.
+pub fn strip_ansi(s: &str) -> String {
+    if !s.contains('\u{1b}') && !s.contains('\r') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: parameters and intermediates, then one final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ESC \.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // A carriage return not followed by a newline redraws the line.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => {
+                let start = out.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                out.truncate(start);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod ansi_tests {
+    use super::*;
+
+    #[test]
+    fn color_codes_and_redrawn_lines_are_taken_out() {
+        let raw = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: it broke\r\n\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{7}\n 10%\r 50%\r100% done\n";
+        assert_eq!(strip_ansi(raw), "error: it broke\nlink\n100% done\n");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(tail("\u{1b}[32mok\u{1b}[0m", 10), "ok");
+    }
 }

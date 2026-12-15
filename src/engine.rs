@@ -3732,7 +3732,7 @@ impl Engine {
             return Ok((changed > 0).then_some(true));
         }
         // What the runner itself printed before it went says why, when it
-        // printed anything (a script's own output is captured, not logged).
+        // printed anything (a script's own output goes to its run log).
         let said = fs::read_to_string(jobs::log_path(&self.data_dir, &job.id))
             .ok()
             .map(|l| crate::shipped::tail(l.trim(), 500))

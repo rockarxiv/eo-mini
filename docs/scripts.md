@@ -78,7 +78,7 @@ One JSON object on stdin:
 
 ### What it answers
 
-One JSON object on stdout, and nothing else there (write logs to stderr), then exit with status 0:
+One JSON object on stdout, and nothing else there (write logs to stderr; both go to the job's run log, which `eom logs <item>` lists), then exit with status 0:
 
 ```json
 { "result": "dirty", "comment": "3 files need formatting", "entry": { "files": ["a.rs"] }, "state": {} }

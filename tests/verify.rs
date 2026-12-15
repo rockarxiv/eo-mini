@@ -197,12 +197,29 @@ fn a_verify_failed_loop_ends_at_attempts_exhausted() {
         .unwrap()
         .to_string();
     assert!(engine.item(&key).unwrap().last_verified_commit.is_none());
+    // The failed run's whole log is kept, so the next run can't overwrite it.
+    let tests = payload["verification"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "tests")
+        .unwrap()
+        .clone();
+    let kept = std::path::PathBuf::from(tests["log"].as_str().expect("a kept log"));
+    assert!(
+        std::fs::read_to_string(&kept)
+            .unwrap()
+            .contains("the FAIL file is present"),
+        "{}",
+        kept.display()
+    );
 
     // The next worker hears why, and what the worktree holds.
     let tok = lease(&engine, &driver, &key, "implement");
     let b = engine.brief(&tok).unwrap();
     let why = b["why_here"].as_str().unwrap();
     assert!(why.contains("the FAIL file is present"), "{why}");
+    assert!(why.contains("The whole output is kept in"), "{why}");
     let instructions = b["instructions"].as_str().unwrap();
     assert!(
         instructions.contains("Unverified commits"),
@@ -234,6 +251,40 @@ fn a_verify_failed_loop_ends_at_attempts_exhausted() {
     assert_eq!(payload["last_result"], "verify_failed", "{payload}");
     let log = text(&eom(&repo.dir, &["log", &key]));
     assert!(log.contains("attempts_exhausted"), "{log}");
+    // Each failed run's log is kept on its own.
+    let kept_logs = std::fs::read_dir(kept.parent().unwrap())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{key}.tests."))
+        })
+        .count();
+    assert_eq!(kept_logs, 3);
+    let logs = text(&eom(&repo.dir, &["logs", &key]));
+    assert!(logs.contains(&kept.display().to_string()), "{logs}");
+    // Each job keeps a run log: what the script got, the git commands it
+    // ran with what they printed, and its answer.
+    let listed: Value =
+        serde_json::from_str(&text(&eom(&repo.dir, &["logs", &key, "--json"]))).unwrap();
+    let run_log = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "job" && l["what"] == "verify")
+        .expect("a verify job's run log");
+    let body = std::fs::read_to_string(run_log["path"].as_str().unwrap()).unwrap();
+    for part in [
+        "## input",
+        "\n$ git ",
+        "[exit 0, ",
+        "## stdout",
+        "verify_failed",
+    ] {
+        assert!(body.contains(part), "{part} missing from:\n{body}");
+    }
 
     // The person hears why the item stopped, not just the choices.
     let d = engine

@@ -114,6 +114,7 @@ impl Gh {
 
     /// Runs `gh` with these arguments and returns what it printed.
     pub fn exec(&self, args: &[&str]) -> Result<String> {
+        let started = std::time::Instant::now();
         let out = Command::new("gh")
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
@@ -121,6 +122,7 @@ impl Gh {
             .stdin(Stdio::null())
             .output()
             .context("can't run gh; is the GitHub CLI installed?")?;
+        crate::runlog::command("gh", args, started, &out);
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(GhError(if err.is_empty() {
