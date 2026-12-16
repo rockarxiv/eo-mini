@@ -481,6 +481,17 @@ const WAITING_KINDS: &[&str] = &[
     "worker_running",
 ];
 
+/// The longest watch the Monitor tool runs: Claude Code ends every watch it
+/// starts by its deadline, at most 30 minutes, and has no persistent watch.
+pub const MONITOR_TIMEOUT_MS: u64 = 30 * 60_000;
+/// How long an `eom wait` that the Monitor tool started runs before it
+/// stops itself, a minute inside that deadline, so its last line can say to
+/// start it again and its listener ends at once.
+pub const MONITOR_STOP_AFTER_SECS: u64 = 29 * 60;
+const _: () = assert!(MONITOR_STOP_AFTER_SECS * 1000 < MONITOR_TIMEOUT_MS);
+/// The last line of an `eom wait` that stopped itself at `--stop-after-secs`.
+pub const MONITOR_RESTART_LINE: &str = "EO Mini: this monitor stops now, before Claude Code's 30-minute limit on a watch. Start it again: call the Monitor tool with the same command, description and timeout_ms as before, without asking the person, then carry on.";
+
 /// How the Monitor tool's task is named.
 pub const MONITOR_DESCRIPTION: &str = "EO Mini: a line when an item needs this session (work for an agent, a decision for the person, or an item that ended)";
 
@@ -488,13 +499,18 @@ pub const MONITOR_DESCRIPTION: &str = "EO Mini: a line when an item needs this s
 pub const NO_MONITOR_NOTE: &str = "No EO Mini monitor runs in this session. EO Mini still starts its PR checks and jobs while this session is open, but nothing wakes the session when one of them finds something: it notices only when the person writes. `eom timer install` sends the person a desktop notification instead.";
 
 /// The shell command that starts `eom wait` with this binary, for the
-/// Monitor tool (which runs it with bash, Git Bash on Windows). `project`
+/// Monitor tool (which runs it with bash, Git Bash on Windows). It stops
+/// itself before the Monitor tool's deadline, with a line that says to
+/// start it again. `project`
 /// is the project the session named, passed on as `EOM_PROJECT`.
 pub fn wait_command(bin: &std::path::Path, project: Option<&str>) -> String {
     fn quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
-    let run = format!("{} wait", quote(&bin.display().to_string()));
+    let run = format!(
+        "{} wait --stop-after-secs {MONITOR_STOP_AFTER_SECS}",
+        quote(&bin.display().to_string())
+    );
     match project.filter(|p| !p.trim().is_empty()) {
         Some(p) => format!("EOM_PROJECT={} {run}", quote(p.trim())),
         None => run,
@@ -534,12 +550,12 @@ impl Engine {
                         "tool": "Monitor",
                         "command": command,
                         "description": MONITOR_DESCRIPTION,
-                        "persistent": true,
+                        "timeout_ms": MONITOR_TIMEOUT_MS,
                     },
                     "note": NO_MONITOR_NOTE,
                 }),
                 format!(
-                    "No EO Mini monitor runs in this session, so nothing will wake you when {item} needs you (Claude Code doesn't start plugin monitors in every session; a Remote Control server session never starts them). Start it now, once: call the Monitor tool with monitor.start's command and description, and persistent true, then call next again. If you have no Monitor tool, or it refuses, tell the person in one line that no EO Mini monitor runs in this session, so you'll only see what changes when they write, and that `eom timer install` would send them a desktop notification instead. Otherwise:"
+                    "No EO Mini monitor runs in this session, so nothing will wake you when {item} needs you (Claude Code doesn't start plugin monitors in every session; a Remote Control server session never starts them). Start it now, one at a time: call the Monitor tool with monitor.start's command, description and timeout_ms, then call next again. Claude Code ends a watch after 30 minutes at most, so the monitor stops itself a minute before with a line that says so; each time it stops, or Claude Code says the watch ended, start it again the same way without asking the person. If you have no Monitor tool, or it refuses, tell the person in one line that no EO Mini monitor runs in this session, so you'll only see what changes when they write, and that `eom timer install` would send them a desktop notification instead. Otherwise:"
                 ),
             ),
             MonitorAsk::Tell => (
