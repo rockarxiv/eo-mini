@@ -585,3 +585,38 @@ fn a_switched_off_plugin_is_said_so() {
     assert!(t.contains("plugin (eom@eo-mini) is switched off"), "{t}");
     assert!(!t.contains("has no `eom` MCP server"), "{t}");
 }
+
+#[test]
+fn with_the_plugin_the_worktree_folder_notes_name_the_user_install() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    install_plugin(home.path(), true);
+    let run = |args: &[&str]| {
+        Command::new(eom_bin())
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("CODEX_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let want = "eom install --agent codex --user --allow-worktree-folder";
+
+    let out = run(&["install", "--agent", "codex", "--user", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let r: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["codex"].clone();
+    assert!(r["worktree_folder"]["allowed_in"].is_null(), "{r}");
+    assert!(r["notes"].to_string().contains(want), "{r}");
+    // Nothing in the repository.
+    assert!(!repo.dir.join(".codex").exists());
+
+    let t = text(&run(&["doctor"]));
+    assert!(
+        t.contains("Codex's sandbox can't write in the worktree folder"),
+        "{t}"
+    );
+    assert!(t.contains(want), "{t}");
+    assert!(
+        !t.contains("eom install --agent codex --allow-worktree-folder"),
+        "{t}"
+    );
+}

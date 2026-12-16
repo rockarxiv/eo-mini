@@ -273,11 +273,13 @@ fn write_files<'a>(
 
 /// The project's worktree folder, for the repository at `top`, and whether
 /// Codex may write there; with `allow_folder` (the person's yes) it adds the
-/// folder to the user's Codex config. A note says what's left.
+/// folder to the user's Codex config. A note says what's left, naming
+/// `command`, the install command for the route in use.
 fn worktree_folder(
     top: &Path,
     user_config: &Path,
     allow_folder: bool,
+    command: &str,
     notes: &mut Vec<String>,
 ) -> Result<Option<FolderLine>> {
     let folder = match crate::project::Project::find(top) {
@@ -299,7 +301,7 @@ fn worktree_folder(
     }
     if allowed_in.is_none() {
         notes.push(format!(
-            "Codex's workers edit item worktrees in {}, outside the repository, which the sandbox doesn't let them write yet. With the person's yes, run `eom install --agent codex --allow-worktree-folder` to add it to sandbox_workspace_write.writable_roots in {}.",
+            "Codex's workers edit item worktrees in {}, outside the repository, which the sandbox doesn't let them write yet. With the person's yes, run `{command} --allow-worktree-folder` to add it to sandbox_workspace_write.writable_roots in {}.",
             folder.display(),
             user_config.display()
         ));
@@ -354,7 +356,13 @@ pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
     let trusted = trusted(&user_config, &top);
     let eom_on_path = on_path("eom");
     let mut notes = Vec::new();
-    let worktree_folder = worktree_folder(&top, &user_config, allow_folder, &mut notes)?;
+    let worktree_folder = worktree_folder(
+        &top,
+        &user_config,
+        allow_folder,
+        "eom install --agent codex",
+        &mut notes,
+    )?;
     if !trusted {
         notes.push(format!(
             "Codex reads {CONFIG} only in a project it trusts. Open {} in Codex and trust it when asked.",
@@ -409,7 +417,13 @@ pub fn install_user(dir: &Path, allow_folder: bool) -> Result<UserInstallReport>
     let eom_on_path = on_path("eom");
     let mut notes = Vec::new();
     let worktree_folder = match Repo::discover(dir) {
-        Ok(repo) => worktree_folder(&repo.toplevel, &user_config, allow_folder, &mut notes)?,
+        Ok(repo) => worktree_folder(
+            &repo.toplevel,
+            &user_config,
+            allow_folder,
+            "eom install --agent codex --user",
+            &mut notes,
+        )?,
         Err(_) => None,
     };
     if allow_folder && worktree_folder.is_none() {

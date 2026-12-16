@@ -355,7 +355,14 @@ fn codex_checks(p: &Project, checks: &mut Vec<Check>) {
                     "Codex's sandbox can't write in the worktree folder {}, so its workers can't edit item worktrees",
                     worktrees.folder.display()
                 ),
-                "With the person's yes, run `eom install --agent codex --allow-worktree-folder`, which adds it to writable_roots in their Codex config.",
+                format!(
+                    "With the person's yes, run `{}`, which adds it to writable_roots in their Codex config.",
+                    if plugin_on && s.server.is_none() {
+                        "eom install --agent codex --user --allow-worktree-folder"
+                    } else {
+                        "eom install --agent codex --allow-worktree-folder"
+                    }
+                ),
             )),
         }
     }

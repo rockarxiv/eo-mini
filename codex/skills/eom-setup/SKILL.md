@@ -22,7 +22,7 @@ A project can hold several repositories, each with a description that says what 
 
 Item worktrees are in the project's worktree folder (`project_read` gives it), outside the repositories, so the session can start in any folder. The agent host has to allow that folder, or workers can't edit there:
 
-- **Codex:** `eom install --agent codex --allow-worktree-folder` adds the folder to `sandbox_workspace_write.writable_roots` in the person's own Codex config.
+- **Codex:** `eom install --agent codex --allow-worktree-folder` adds the folder to `sandbox_workspace_write.writable_roots` in the person's own Codex config. With EO Mini's Codex plugin, the command is `eom install --agent codex --user --allow-worktree-folder`, run in a repository of the project.
 - **Claude Code:** `eom permissions` shows the rules, the folder among them as an extra folder (`permissions.additionalDirectories`). `eom permissions --write` adds them to `.claude/settings.local.json` in the folder the session starts in; `eom permissions --write --user` adds them to the person's own settings, which every session reads.
 
 Tell the person what the change lets workers do, and run it only on their yes. `eom doctor` then says whether each host it finds may edit the folder.
