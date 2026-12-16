@@ -108,10 +108,9 @@ mod tests {
 
     #[test]
     fn the_log_is_redacted_capped_and_quoted() {
-        let dir = std::env::temp_dir().join(format!("eom-runlog-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("j.script.log");
-        let _ = fs::remove_file(&path);
+        // Its own folder, removed even when an assertion fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("j.script.log");
         append(&path, "token hunter2 here", &["hunter2".to_string()]);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("hunter2"), "{text}");
@@ -121,7 +120,6 @@ mod tests {
         fs::write(&path, "x".repeat(FILE_MAX as usize)).unwrap();
         append(&path, "more", &[]);
         assert_eq!(fs::metadata(&path).unwrap().len(), FILE_MAX);
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
