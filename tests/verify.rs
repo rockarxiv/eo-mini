@@ -196,6 +196,24 @@ touch "$CARGO_TARGET_DIR/built"
 echo "${EOM_JOBS:-none} ${CARGO_BUILD_JOBS:-none} ${CMAKE_BUILD_PARALLEL_LEVEL:-none}" >> "$EOM_BUILD_DIR/runs"
 "#;
 
+/// Waits for the item to reach review, showing where it is and its latest
+/// entry if it doesn't.
+fn reach_review(engine: &eom::engine::Engine, key: &str, when: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let _ = engine.tick();
+        if step(engine, key).as_deref() == Some("review") && !busy(engine, key) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (kind, payload) = last_entry(engine, key);
+    panic!(
+        "{key} didn't reach review {when}: it's at {:?}; latest entry {kind}: {payload:#}",
+        step(engine, key)
+    );
+}
+
 /// Sends the item back from review and submits one more change.
 fn once_more(engine: &eom::engine::Engine, driver: &Driver, repo: &Repo, key: &str, n: u32) {
     let tok = lease(engine, driver, key, "review");
@@ -208,7 +226,7 @@ fn once_more(engine: &eom::engine::Engine, driver: &Driver, repo: &Repo, key: &s
     let tok = lease(engine, driver, key, "implement");
     std::fs::write(repo.worktree(key).join("n.txt"), format!("{n}\n")).unwrap();
     done(engine, &tok, &format!("Change {n}"));
-    wait_for_step(engine, key, "review");
+    reach_review(engine, key, &format!("after change {n}"));
 }
 
 #[test]
@@ -224,7 +242,7 @@ fn a_new_verify_checkout_starts_with_an_empty_build_folder() {
     let tok = lease(&engine, &driver, &key, "implement");
     std::fs::write(repo.worktree(&key).join("n.txt"), "0\n").unwrap();
     done(&engine, &tok, "Change 0");
-    wait_for_step(&engine, &key, "review");
+    reach_review(&engine, &key, "after change 0");
     let (checkout, _) = engine.verify_paths(&key);
     let build = eom::sandbox::build_dir(&checkout);
     assert!(build.join("cargo/built").is_file());
