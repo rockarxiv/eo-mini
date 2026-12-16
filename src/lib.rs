@@ -34,6 +34,7 @@ pub mod pipeline;
 pub mod poll;
 pub mod preview;
 pub mod proc;
+pub mod profiles;
 pub mod project;
 pub mod projects;
 pub mod reference;

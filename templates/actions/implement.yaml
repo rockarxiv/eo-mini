@@ -12,11 +12,13 @@ brief: |
   Work only in {{workdir}}, using absolute paths. Don't commit and don't touch the worktree's .git file:
   EO Mini commits your work when you submit, then runs the project's checks on that commit.
 
-  Before you submit, run the project's whole test suite in {{workdir}}, not only the tests near
-  your change: {{test_cmd}}. Fix what fails because of your change. If some tests can't run where
-  you are (no network, a missing tool or service), run everything else, and say in your notes
-  which tests you couldn't run and why. A failure EO Mini's own checks find later costs a whole
-  extra round.
+  Before you submit, run the tests that cover the code you changed, in {{workdir}}, and fix what
+  fails because of your change. Don't run the whole test suite: after you submit, EO Mini's checks
+  run the item's tests, and CI runs everything on the pull request.
+
+  The item's tests: {{test_cmd}}. Narrow those commands to your change (one test file, module,
+  package or name filter); if the item's tests are none, run no tests. Say in your notes which
+  tests you ran, and which you couldn't run and why (no network, a missing tool or service).
 
   Submit only when your work is finished: if you ran the tests or anything else in the background,
   wait for it to end and read its result first. Don't submit or ask while a command, test run or

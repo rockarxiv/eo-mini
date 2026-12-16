@@ -286,6 +286,7 @@ github_repo: {github}   # owner/name on GitHub, for pull requests; read from ori
 regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: where GitHub doesn't allow draft PRs, open a regular one without asking you first
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
+test_profiles: {profiles}   # named test commands an item can pick in place of the whole suite, like {{core: cargo test -p core}}; `all` (test_cmd) and `none` are built in
 verify:
   copy: {copy}   # untracked files the tests need, copied from the main checkout; never committed
   keep: {keep}   # folders kept between runs in the verify checkout
@@ -309,6 +310,7 @@ commits:
         regular = c.regular_pr_without_drafts,
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
+        profiles = serde_json::to_string(&c.test_profiles).unwrap_or_else(|_| "{}".into()),
         copy = yaml_list(&c.verify.copy),
         keep = yaml_list(&c.verify.keep),
         vsetup = yaml_scalar(verify_setup),
@@ -487,6 +489,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             default_pipeline: "delivery".to_string(),
             test_cmd,
             setup_cmd,
+            test_profiles: Default::default(),
             verify: VerifyConfig {
                 copy,
                 keep: detected.keep.clone(),

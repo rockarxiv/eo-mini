@@ -123,13 +123,17 @@ pub struct Item {
     /// The blocker whose branch it was cut from (a stacked item), by id.
     #[serde(skip)]
     pub stacked_on: Option<i64>,
+    /// The test profiles it picked (`crate::profiles`); none for the whole
+    /// suite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_profiles: Option<Vec<String>>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
     allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at,
-    base_branch, ticket, stacked_on";
+    base_branch, ticket, stacked_on, test_profiles";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -167,6 +171,9 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         base_branch: r.get(31)?,
         ticket: r.get(32)?,
         stacked_on: r.get(33)?,
+        test_profiles: r
+            .get::<_, Option<String>>(34)?
+            .and_then(|t| serde_json::from_str(&t).ok()),
     })
 }
 
@@ -193,6 +200,9 @@ pub struct NewItem {
     /// whole item to finish (EO's `wait: reached`): blocker key → step.
     /// Each key must also be in `blocked_by`.
     pub blocker_steps: std::collections::BTreeMap<String, String>,
+    /// The test profiles its checks and its implementer run, picked by the
+    /// agent filing it; none for the whole suite (`crate::profiles`).
+    pub test_profiles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +221,9 @@ pub struct Created {
     /// Its own base branch, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// The test profiles it runs, when it picked any; else the whole suite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_profiles: Option<Vec<String>>,
     /// False when `request_id` matched an item made earlier.
     pub created: bool,
     pub pipeline: String,
@@ -685,6 +698,7 @@ impl Engine {
             branch: item.branch.clone(),
             branch_prefix: None,
             base_branch: item.base_branch.clone(),
+            test_profiles: item.test_profiles.clone(),
             key: key.to_string(),
             created: false,
             pipeline: item.pipeline,
@@ -796,6 +810,19 @@ impl Engine {
             .clone();
         let mut notes = notes;
         let rules_from = rules_from(&rules);
+        let test_profiles =
+            crate::profiles::choose(&new.test_profiles, &rules.config()?.test_profiles)?;
+        if let Some(p) = &test_profiles {
+            let plan = crate::profiles::Plan::of(Some(p), None, &rules.config()?.test_profiles);
+            notes.push(if plan.commands.is_empty() {
+                "Its checks run no tests (test profile `none`); CI runs the whole suite on its pull request.".to_string()
+            } else {
+                format!(
+                    "Its checks run only {}; CI runs the whole suite on its pull request.",
+                    plan.profiles_text()
+                )
+            });
+        }
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
         let branch_prefix = self.branch_prefix(&ctx)?;
@@ -878,8 +905,8 @@ impl Engine {
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
                     request_id, branch, worktree_path, base_commit, created_at, updated_at, repo,
-                    base_branch, ticket, stacked_on)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)",
+                    base_branch, ticket, stacked_on, test_profiles)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     key,
                     title,
@@ -895,7 +922,8 @@ impl Engine {
                     item_repo,
                     own_base,
                     wanted.ticket(),
-                    stacked_on
+                    stacked_on,
+                    test_profiles.as_ref().map(|p| json!(p).to_string())
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
@@ -922,6 +950,7 @@ impl Engine {
                     "branch": branch,
                     "ticket": wanted.ticket(),
                     "base_branch": own_base,
+                    "test_profiles": test_profiles,
                     "stacked_on": stack.as_ref().filter(|_| stacked_on.is_some()).map(|b| b.key.clone()),
                     "base_commit": base_commit,
                     "rules_from": rules_from,
@@ -958,6 +987,7 @@ impl Engine {
             branch: item.branch.clone(),
             branch_prefix: Some(branch_prefix),
             base_branch: item.base_branch.clone(),
+            test_profiles: item.test_profiles.clone(),
             key,
             created: true,
             pipeline: name,
@@ -2253,6 +2283,16 @@ impl Engine {
         Ok(nonce)
     }
 
+    /// The tests an item runs: its test profiles' commands, or the whole
+    /// suite (`test_cmd`) when it picked none, under the rules it keeps.
+    pub fn test_plan(&self, item: &Item, config: &ProjectConfig) -> crate::profiles::Plan {
+        crate::profiles::Plan::of(
+            item.test_profiles.as_deref(),
+            config.test_cmd.as_deref(),
+            &config.test_profiles,
+        )
+    }
+
     /// Where an item's verify checkout lives, and the file that records its
     /// last successful setup.
     pub fn verify_paths(&self, key: &str) -> (PathBuf, PathBuf) {
@@ -2290,12 +2330,18 @@ impl Engine {
         let (checkout, setup_state) = self.verify_paths(&item.key);
         let mut input = self.script_input(item, &ir.rules, Vec::new(), None)?;
         input.verify_checkout = Some(checkout.clone());
+        let tests = self.test_plan(item, &config);
         input.verify = Some(VerifyInput {
             message: message.to_string(),
             checks: step.verify.clone().unwrap_or_default(),
             last_verified: item.last_verified_commit.clone(),
             setup_state,
-            test_cmd: config.test_cmd.clone(),
+            test_cmd: if tests.is_partial() {
+                tests.command()
+            } else {
+                config.test_cmd.clone()
+            },
+            test_profiles: tests.profiles.clone(),
             setup: config.verify.setup.clone().or(config.setup_cmd.clone()),
             keep: config.verify.keep.clone(),
             setup_inputs: config.verify.setup_inputs.clone(),

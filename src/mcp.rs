@@ -54,6 +54,7 @@ When next answers no_project, call project_list, ask the person which project th
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
 To check what an item would start from before making it, call item_preview with the same repo and pipeline. \
 An item's branch is <prefix>/<KEY>; give item_create branch or ticket (an outside key like PROJ-123) only when the person asks for that name, and base_branch only when they name the branch it starts from and its PR targets. \
+Pick item_create's test_profiles yourself from the repository's test profiles (item_preview lists them): the ones covering what the item changes, none for docs-only work, and leave it out when unsure or the change is broad, which runs the whole suite. \
 blocked_by {item, step} waits until that item reaches the step, and stacks this item's branch and PR on it in the same repository. \
 Change the branch prefix with branch_prefix_set only on the person's yes, with their words as quote. \
 Add or change projects and repositories only on the person's yes, with their words as quote. \
@@ -88,6 +89,9 @@ pub struct ItemCreateParams {
     /// The branch this item starts from and its PR targets, in place of the repository's base_branch. If origin doesn't have it when the PR opens, the PR goes to the repository's base branch.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The tests this item's checks run, picked by you from the repository's test profiles (item_preview lists them): one or more names, run in place of the whole suite. "none" runs no tests (a change to docs or comments only); "all", or leaving this out, runs the whole suite. CI still runs everything on the pull request.
+    #[serde(default)]
+    pub test_profiles: Vec<String>,
 }
 
 /// One item another waits on.
@@ -242,6 +246,9 @@ pub struct PreviewParams {
     /// As for item_create.
     #[serde(default)]
     pub blocked_by: Vec<Blocker>,
+    /// As for item_create: the preview says what they would run.
+    #[serde(default)]
+    pub test_profiles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -309,6 +316,9 @@ pub struct ItemUpdateParams {
     /// The branch it starts from and its PR targets, as in item_create; "" goes back to the repository's base branch. Only while the item hasn't started.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The test profiles its checks run, as in item_create; [] goes back to the whole suite. Any time before it ends; the next check and brief use them.
+    #[serde(default)]
+    pub test_profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -593,6 +603,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: the command that prepares a fresh checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// For a repository without eom/: named test commands an item can pick in place of the whole suite, like {"core": "cargo test -p core", "web": ["npm test", "npm run lint"]}. all and none are built in.
+    #[serde(default)]
+    pub test_profiles: Option<crate::profiles::Profiles>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -631,6 +644,9 @@ pub struct RepoUpdateParams {
     /// An empty string clears it.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// Test profiles to add or change, by name: a command, or a list run in turn; "" removes that profile. Others stay as they are. all and none are built in.
+    #[serde(default)]
+    pub test_profiles: Option<std::collections::BTreeMap<String, crate::profiles::Commands>>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -1022,7 +1038,7 @@ impl Server {
 
     #[tool(
         name = "item_create",
-        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes.",
+        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out).",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
@@ -1049,6 +1065,7 @@ impl Server {
                 branch: p.branch,
                 ticket: p.ticket,
                 base_branch: p.base_branch,
+                test_profiles: p.test_profiles,
             })?;
             Ok(serde_json::to_value(created)?)
         })
@@ -1280,6 +1297,7 @@ impl Server {
                 branch: p.branch,
                 ticket: p.ticket,
                 base_branch: p.base_branch,
+                test_profiles: p.test_profiles,
                 blocked_by,
                 blocker_steps,
                 ..NewItem::default()
@@ -1376,7 +1394,7 @@ impl Server {
 
     #[tool(
         name = "item_update",
-        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\"). Its title and body can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
+        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\"). Its title and body can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles can change until it ends. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1401,6 +1419,7 @@ impl Server {
                     branch: p.branch,
                     ticket: p.ticket,
                     base_branch: p.base_branch,
+                    test_profiles: p.test_profiles,
                 },
                 &p.quote,
                 "mcp",
@@ -1847,6 +1866,7 @@ impl Server {
                         default_pipeline: p.default_pipeline.filter(|v| !v.trim().is_empty()),
                         test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
+                        test_profiles: p.test_profiles.unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -1891,6 +1911,14 @@ impl Server {
                     default_pipeline: p.default_pipeline,
                     test_cmd: p.test_cmd,
                     setup_cmd: p.setup_cmd,
+                    test_profiles: p.test_profiles.map(|m| {
+                        m.into_iter()
+                            .map(|(k, v)| {
+                                let keep = !v.list().is_empty();
+                                (k, keep.then_some(v))
+                            })
+                            .collect()
+                    }),
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {

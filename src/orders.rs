@@ -282,7 +282,7 @@ const AGENT_JUDGES_WATCHER_RULE: &str = "Judge this failure. Read agent_may_deci
 fn worker_prompt(role: &str, tok: &str) -> String {
     let work = match role {
         "implementer" => {
-            "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Run the project's whole test suite before you submit, and say in your notes which tests you couldn't run."
+            "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Before you submit, run only the tests that cover the code you changed, none if the brief says the item's tests are none: EO Mini's checks run the item's tests after you submit, and CI runs everything. Say in your notes which tests you ran and which you couldn't run."
         }
         "reviewer" => "Review the change it names. Don't edit any file.",
         _ => "Read what it names. Don't edit any file.",
@@ -1537,6 +1537,14 @@ impl Engine {
             ),
             None => String::new(),
         };
+        // The item's tests: its test profiles' commands under the rules it
+        // keeps, or the repository's test command as it is now.
+        let tests = match self.item_rules(&item).and_then(|ir| ir.rules.config()) {
+            Ok(c) if item.test_profiles.is_some() => self.test_plan(&item, &c),
+            _ => {
+                crate::profiles::Plan::of(None, ctx.config.test_cmd.as_deref(), &Default::default())
+            }
+        };
         let history = self.history_text(&item, order.entry_id)?;
         let history_in_brief =
             action.brief.contains("{{history}}") || action.brief.contains("{{ history }}");
@@ -1559,7 +1567,7 @@ impl Engine {
             ("review_range", review_range),
             ("entry", entry_text.clone()),
             ("leftovers", leftovers),
-            ("test_cmd", test_cmd_text(ctx.config.test_cmd.as_deref())),
+            ("test_cmd", tests.brief_text()),
             ("untrusted", String::new()),
         ];
         // A brief with its own place for outside text gets the untrusted
@@ -2272,14 +2280,6 @@ fn split_untrusted(text: &str) -> (String, Option<String>) {
         .copied()
         .collect();
     (rest.join("\n"), Some(block))
-}
-
-/// How a brief names the project's test command (`{{test_cmd}}`).
-fn test_cmd_text(cmd: Option<&str>) -> String {
-    match cmd.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => format!("`{c}` (the project's test command)"),
-        None => "the project names no test command in eom/project.yaml, so use the one its README, CI or build files use".to_string(),
-    }
 }
 
 /// The most earlier entries a brief's `{{history}}` lists.

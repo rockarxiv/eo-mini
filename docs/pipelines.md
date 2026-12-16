@@ -82,7 +82,20 @@ Two limits keep an item from looping without a person:
 | `secret-scan` | Nothing the item changed looks like a secret, apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
 | `no-rule-edits` | The commit doesn't touch `eom/`, unless the item was made with `allow_rule_edits: true`. |
 | `agent-config-edits` | Never fails: notes changes to agent settings (like `.claude/` or `AGENTS.md`) for the reviewer and the person. |
-| `tests` | The project's `test_cmd` from `eom/project.yaml` passes, in the verify sandbox. |
+| `tests` | The item's tests pass, in the verify sandbox: the project's `test_cmd` from `eom/project.yaml`, or only the commands of the test profiles the item picked (below). |
+
+#### Test profiles
+
+A repository can name test commands that an item can run in place of its whole suite, under `test_profiles` in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--test-profile NAME=COMMAND` on `eom repo add`/`update`, for a repository without `eom/`). A profile is one command or a list run in order:
+
+```yaml
+test_cmd: cargo test --locked
+test_profiles:
+  core: cargo test --locked -p core
+  web: [npm test, npm run lint]
+```
+
+Two profiles are built in: `all` is `test_cmd`, the whole suite, and `none` runs nothing (a change to docs or comments). The agent filing an item picks one or more profiles in `item_create`'s `test_profiles`, from the ones `item_preview` lists; `item_update` changes them until the item ends, and `[]` goes back to the whole suite. Leaving it out, or picking `all`, runs the whole suite. An unknown name is refused with the names there are, and `none` can't be picked with another. The item's `tests` check then runs only those commands (several profiles run one after another, each once), and its implementer runs only the tests near its change: CI still runs everything on the pull request, and a failure there comes back as usual. A profile the item picked that its rules no longer define runs the whole suite instead. A binary older than these profiles runs the whole suite, but refuses an `eom/` file that sets `test_profiles`.
 
 ## How a step, its action and the worker's agent file fit together
 
@@ -167,7 +180,7 @@ schema:                              # JSON Schema of the answer; `result` must 
 
 `handles` lists the kinds of entry, why an item is at the step, that the brief is written for: `first_run` (the item's first step), `handoff` (the step before finished), `answer` (the person answered a worker's question), `rework` (the person asked for rework, with instructions), `retry` (the person asked to try again), `verify_failed`, `changes_requested`, `conflict` (a merge left conflict markers), `review_changed`, `checks_failed` (CI failed on the PR), `approved_plan` (the person approved a planner's plan), `secret_finding`, `pr_comments`, `publish_blocked` (publish found a secret or a large file) and `script_text` (a project script reported text from outside the project).
 
-A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the project's test command, or where to find one) and `{{untrusted}}` (other people's text, marked as data). The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run the project's whole test suite before it submits, and to say which tests it couldn't run (no network in a Codex sandbox, say). The shipped `review` asks the reviewer to check the change against the item's whole history, not only the last round, and to flag anything public that is removed, renamed or changed in a way existing users would notice.
+A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the item's tests: the commands of the test profiles it picked, `none`, or the project's test command, or where to find one) and `{{untrusted}}` (other people's text, marked as data). The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run only the tests that cover the code it changed before it submits (none for an item whose tests are `none`), not the whole suite, since the `tests` check runs the item's tests and CI runs everything, and to say which tests it ran and which it couldn't run (no network in a Codex sandbox, say). The shipped `review` asks the reviewer to check the change against the item's whole history, not only the last round, and to flag anything public that is removed, renamed or changed in a way existing users would notice.
 
 | Code | Rule |
 |---|---|
@@ -200,6 +213,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `project-missing`, `project-parse` | `eom/project.yaml` is there and in the right format. |
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
+| `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |

@@ -649,6 +649,7 @@ fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_comma
         "default_pipeline",
         "no_project",
         "ask_before_push",
+        "test_profiles",
     ];
     for span in body.split('`').skip(1).step_by(2) {
         let looks_like_a_tool =

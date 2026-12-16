@@ -53,6 +53,38 @@ impl Engine {
         let file = format!("{EOM_DIR}/pipelines/{}.yaml", new.name);
         out["base_commit"] = json!(new.base_commit);
         out["rules_from"] = json!(rules_from(&new.rules));
+        // The test profiles item_create can pick, and what the asked ones run.
+        if let Ok(config) = new.rules.config() {
+            let mut available = serde_json::Map::new();
+            available.insert(
+                crate::profiles::ALL.into(),
+                json!(match config.test_cmd.as_deref().map(str::trim) {
+                    Some(c) if !c.is_empty() => format!("the whole suite: {c}"),
+                    _ => "the whole suite (no test_cmd is set, so nothing runs)".to_string(),
+                }),
+            );
+            available.insert(crate::profiles::NONE.into(), json!("no tests"));
+            for (name, cmds) in &config.test_profiles {
+                if crate::profiles::name_problem(name).is_none() {
+                    available.insert(name.clone(), json!(cmds.list().join(", then ")));
+                }
+            }
+            let mut tests = json!({ "available": available });
+            match crate::profiles::choose(&ask.test_profiles, &config.test_profiles) {
+                Ok(picked) => {
+                    let plan = crate::profiles::Plan::of(
+                        picked.as_deref(),
+                        config.test_cmd.as_deref(),
+                        &config.test_profiles,
+                    );
+                    tests["picked"] =
+                        json!(picked.unwrap_or_else(|| vec![crate::profiles::ALL.to_string()]));
+                    tests["runs"] = json!(plan.commands);
+                }
+                Err(e) => return Ok(refused(format!("{e:#}"), out)),
+            }
+            out["test_profiles"] = tests;
+        }
         out["pipeline"] = json!(new.name);
 
         let mut problems: Vec<String> = Vec::new();

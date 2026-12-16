@@ -1006,6 +1006,17 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
     if c.base_branch.trim().is_empty() {
         out.error(None, "base-branch", "`base_branch` is empty".into());
     }
+    for (name, cmds) in &c.test_profiles {
+        if let Some(why) = crate::profiles::name_problem(name) {
+            out.error(None, "test-profile", format!("in `test_profiles`, {why}"));
+        } else if cmds.list().is_empty() {
+            out.error(
+                None,
+                "test-profile",
+                format!("the test profile `{name}` has no command; give it one, or leave it out"),
+            );
+        }
+    }
     for (name, paths) in [
         ("verify.copy", &c.verify.copy),
         ("verify.keep", &c.verify.keep),

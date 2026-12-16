@@ -716,7 +716,7 @@ fn an_older_action_file_still_gets_the_history() {
 }
 
 #[test]
-fn the_implementer_is_told_to_run_the_whole_suite() {
+fn the_implementer_runs_only_the_tests_near_its_change() {
     let repo = Repo::new(&[]);
     let yaml = repo.dir.join("eom/project.yaml");
     let mut config =
@@ -729,14 +729,20 @@ fn the_implementer_is_told_to_run_the_whole_suite() {
     let key = create(&engine, &d, "x");
     let v = d.next(&engine);
     assert!(
-        v["prompt"].as_str().unwrap().contains("whole test suite"),
+        v["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("only the tests that cover the code you changed"),
         "{v}"
     );
     let t = spawned(&v, &key, "implement");
     let b = engine.brief(&t).unwrap();
     let text = b["instructions"].as_str().unwrap();
-    assert!(text.contains("whole test suite"), "{text}");
-    assert!(text.contains("`make check`"), "{text}");
+    assert!(text.contains("Don't run the whole test suite"), "{text}");
+    assert!(
+        text.contains("`make check` (the project's test command)"),
+        "{text}"
+    );
     assert!(text.contains("couldn't run"), "{text}");
 
     // With no test command, the brief says where to find one.

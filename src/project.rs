@@ -38,6 +38,10 @@ pub struct ProjectConfig {
     /// Run in a new worktree and in the verify checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// Named sets of test commands an item can pick in place of the whole
+    /// suite (`crate::profiles`); `all` and `none` are built in.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub test_profiles: crate::profiles::Profiles,
     #[serde(default)]
     pub verify: VerifyConfig,
     #[serde(default, skip_serializing_if = "CommitsConfig::is_default")]

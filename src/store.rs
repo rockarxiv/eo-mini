@@ -101,6 +101,12 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V16,
     },
+    // The test profiles an item picked. An older binary ignores them and
+    // runs the whole suite, which only checks more.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V17,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -323,6 +329,12 @@ CREATE TABLE outbox (
 /// `wait: reached`). `base_branch` is the item's own base, none for the
 /// repository's; `ticket` the outside ticket its branch was named from;
 /// `stacked_on` the blocker whose branch the item was cut from.
+/// The test profiles an item picked (`crate::profiles`), as a JSON list;
+/// none for the whole suite.
+const SCHEMA_V17: &str = r#"
+ALTER TABLE items ADD COLUMN test_profiles TEXT;
+"#;
+
 const SCHEMA_V16: &str = r#"
 ALTER TABLE items ADD COLUMN base_branch TEXT;
 ALTER TABLE items ADD COLUMN ticket TEXT;
