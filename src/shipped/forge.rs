@@ -261,6 +261,18 @@ impl Gh {
         Ok(v["html_url"].as_str().unwrap_or_default().to_string())
     }
 
+    /// Moves an open PR to another base branch.
+    pub fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
+        let v = self.api(&[
+            "-X",
+            "PATCH",
+            &format!("repos/{}/pulls/{number}", self.repo),
+            "-f",
+            &format!("base={base}"),
+        ])?;
+        parse_pr(v)
+    }
+
     /// Reopens a closed PR.
     pub fn reopen(&self, number: i64) -> Result<Pr> {
         let v = self.api(&[

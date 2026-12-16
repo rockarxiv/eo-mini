@@ -93,7 +93,30 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V15,
     },
+    // An item's own branch name, ticket and base branch, and blockers that
+    // wait for a named step. An older binary ignores them: it reads every
+    // blocker as "wait until it finishes", which only waits longer, and
+    // targets the repository's base branch.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V16,
+    },
 ];
+
+/// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
+/// blocker has reached the step its gate waits for (`wait = 'reached'`).
+pub const BLOCKER_REACHED: &str = "(b.wait = 'reached' AND EXISTS (SELECT 1 FROM entries e WHERE e.item_id = bi.id AND e.step = b.step))";
+
+/// SQL, over the same join: the blocker still holds the item back.
+pub const BLOCKER_OPEN: &str = "(bi.state != 'done' AND NOT (b.wait = 'reached' AND EXISTS (SELECT 1 FROM entries e WHERE e.item_id = bi.id AND e.step = b.step)))";
+
+/// SQL, over the same join: the blocker ended without success before its
+/// gate let the item go.
+pub const BLOCKER_FAILED: &str = "(bi.state = 'done' AND bi.outcome != 'success' AND NOT (b.wait = 'reached' AND EXISTS (SELECT 1 FROM entries e WHERE e.item_id = bi.id AND e.step = b.step)))";
+
+/// SQL, over the same join: what the gate waits for, as "APP-1 to finish"
+/// or "APP-1 to reach review".
+pub const BLOCKER_TEXT: &str = "(CASE WHEN b.wait = 'reached' THEN bi.key || ' to reach ' || b.step ELSE bi.key || ' to finish' END)";
 
 /// The schema version this binary writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -296,6 +319,18 @@ CREATE TABLE outbox (
 /// What the person was shown at each decision: the question EO Mini gave the
 /// driver when it relayed it (`relayed`, JSON), and what the driver says it
 /// put to the person (`shown`, its own words, from `decide`).
+/// Branch settings per item and blockers that wait for a step (EO's
+/// `wait: reached`). `base_branch` is the item's own base, none for the
+/// repository's; `ticket` the outside ticket its branch was named from;
+/// `stacked_on` the blocker whose branch the item was cut from.
+const SCHEMA_V16: &str = r#"
+ALTER TABLE items ADD COLUMN base_branch TEXT;
+ALTER TABLE items ADD COLUMN ticket TEXT;
+ALTER TABLE items ADD COLUMN stacked_on INTEGER;
+ALTER TABLE item_blockers ADD COLUMN wait TEXT NOT NULL DEFAULT 'finished';
+ALTER TABLE item_blockers ADD COLUMN step TEXT;
+"#;
+
 const SCHEMA_V15: &str = r#"
 ALTER TABLE decisions ADD COLUMN relayed TEXT;
 ALTER TABLE decisions ADD COLUMN shown TEXT;
@@ -821,39 +856,52 @@ impl Store {
         Ok(rows)
     }
 
+    /// What a blocked item still waits for, one line per open gate:
+    /// "APP-1 to finish", "APP-2 to reach review".
+    pub fn open_gates(&self, item_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {BLOCKER_TEXT} FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
+             WHERE b.item_id = ?1 AND {BLOCKER_OPEN} ORDER BY bi.id"
+        ))?;
+        let rows = stmt.query_map([item_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Open and blocked items, oldest first, with what each is waiting on.
     pub fn open_items(&self) -> Result<Vec<ItemSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT i.id, i.key, i.title, i.state, i.step,
                     (SELECT d.id FROM decisions d WHERE d.item_id = i.id AND d.state IN ('pending', 'relayed') ORDER BY d.created_at LIMIT 1),
                     (SELECT j.kind FROM jobs j WHERE j.item_id = i.id AND j.state IN ('queued', 'running') ORDER BY j.created_at LIMIT 1),
                     (SELECT o.state FROM orders o WHERE o.item_id = i.id AND o.state IN ('open', 'leased', 'release_pending') ORDER BY o.id DESC LIMIT 1),
-                    (SELECT COUNT(*) FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND bi.state != 'done'),
+                    (SELECT group_concat({BLOCKER_TEXT}, ', ') FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id WHERE b.item_id = i.id AND {BLOCKER_OPEN}),
                     i.watcher_parked_at IS NOT NULL,
                     i.paused_at IS NOT NULL,
                     (SELECT group_concat(bi.key, ', ') FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-                     WHERE b.item_id = i.id AND bi.state = 'done' AND bi.outcome != 'success')
+                     WHERE b.item_id = i.id AND {BLOCKER_FAILED})
              FROM items i
              WHERE i.state IN ('open', 'blocked')
-             ORDER BY i.id",
-        )?;
+             ORDER BY i.id"
+        ))?;
         let rows = stmt.query_map([], |r| {
             let state: String = r.get(3)?;
             let decision: Option<String> = r.get(5)?;
             let job: Option<String> = r.get(6)?;
             let order: Option<String> = r.get(7)?;
-            let blockers: i64 = r.get(8)?;
+            let blockers: Option<String> = r.get(8)?;
             let parked: bool = r.get(9)?;
             let paused: bool = r.get(10)?;
             let failed: Option<String> = r.get(11)?;
             let waiting_on = if paused {
                 "you: it's paused; resume it to carry on".to_string()
-            } else if let (true, 0, Some(f)) = (state == "blocked", blockers, &failed) {
+            } else if let (true, None, Some(f)) = (state == "blocked", &blockers, &failed) {
                 format!(
                     "you: {f} ended without success; start it anyway (item_unblock) or cancel it"
                 )
+            } else if let (true, Some(b)) = (state == "blocked", &blockers) {
+                b.clone()
             } else if state == "blocked" {
-                format!("{blockers} other item(s) to finish")
+                "other items".to_string()
             } else if let Some(d) = decision {
                 format!("you (decision {d})")
             } else if let Some(j) = job {

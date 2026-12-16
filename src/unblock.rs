@@ -12,15 +12,16 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+use crate::store::{BLOCKER_FAILED, BLOCKER_OPEN};
 
 impl Engine {
     /// The blockers of `item_id` that ended without success, by key.
     pub(crate) fn failed_blockers(&self, item_id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT bi.key FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-             WHERE b.item_id = ?1 AND bi.state = 'done' AND bi.outcome != 'success'
-             ORDER BY bi.id",
-        )?;
+             WHERE b.item_id = ?1 AND {BLOCKER_FAILED}
+             ORDER BY bi.id"
+        ))?;
         let rows = stmt.query_map([item_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -29,8 +30,10 @@ impl Engine {
     /// without success: what it is held on. Empty while any is still open.
     pub(crate) fn held_on(&self, item_id: i64) -> Result<Vec<String>> {
         let open: bool = self.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-             WHERE b.item_id = ?1 AND bi.state != 'done')",
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
+                 WHERE b.item_id = ?1 AND {BLOCKER_OPEN})"
+            ),
             [item_id],
             |r| r.get(0),
         )?;
@@ -49,17 +52,10 @@ impl Engine {
         if item.state != "blocked" {
             bail!("{key} isn't waiting on other items; it's {}", item.state);
         }
-        let open: Vec<String> = {
-            let mut stmt = self.conn().prepare(
-                "SELECT bi.key FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-                 WHERE b.item_id = ?1 AND bi.state != 'done' ORDER BY bi.id",
-            )?;
-            let rows = stmt.query_map([item.id], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
+        let open = self.store.open_gates(item.id)?;
         if !open.is_empty() {
             bail!(
-                "{key} still waits on {}, which hasn't ended; it starts by itself once that succeeds",
+                "{key} still waits for {}; it starts by itself once that happens",
                 open.join(", ")
             );
         }

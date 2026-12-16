@@ -147,6 +147,20 @@ pub struct RemoteInput {
     pub watch_state: serde_json::Value,
     #[serde(default)]
     pub last_decision_at: Option<i64>,
+    /// Further branches the PR may target, in order, when the remote
+    /// doesn't have `base_branch`: an item stacked on another targets that
+    /// item's branch, then its own base branch, then the repository's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_fallbacks: Vec<String>,
+    /// The item is stacked on another item's branch: its worktree starts
+    /// from `base_commit`, that item's local branch, rather than from the
+    /// remote's base branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacked: bool,
+    /// The branch, on the remote, of the item this one was stacked on, kept
+    /// after that item merges, so its PR can be moved off it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacked_on_branch: Option<String>,
 }
 
 /// A reply the person approved, for `reply-pr`.
@@ -167,6 +181,60 @@ impl RemoteInput {
     /// The item's branch on the remote.
     pub fn branch<'a>(&'a self, input: &'a Input) -> &'a str {
         self.pr_branch.as_deref().unwrap_or(&input.branch)
+    }
+
+    /// Whether EO Mini moves a PR that targets `current` to `target`: only
+    /// off a branch it chose itself (the stacked-on item's, or one of the
+    /// candidates), so a base the person set by hand stays.
+    pub fn retargets(&self, current: &str, target: &str) -> bool {
+        !target.is_empty()
+            && current != target
+            && (self.stacked_on_branch.as_deref() == Some(current)
+                || (!self.base_fallbacks.is_empty()
+                    && (self.base_branch == current
+                        || self.base_fallbacks.iter().any(|b| b == current))))
+    }
+
+    /// The branch the item's PR targets and its work merges from: the
+    /// first of `base_branch` and `base_fallbacks` the remote has. With no
+    /// fallbacks it's `base_branch`, unasked. The note says when it isn't
+    /// `base_branch`. When the remote can't be asked, `base_branch` stands
+    /// and the step that uses it says what went wrong.
+    pub fn target(&self, repo: &crate::git::Safe) -> (String, Option<String>) {
+        if self.base_fallbacks.is_empty() || self.name.is_empty() {
+            return (self.base_branch.clone(), None);
+        }
+        let all: Vec<&String> = std::iter::once(&self.base_branch)
+            .chain(self.base_fallbacks.iter())
+            .collect();
+        let mut args = vec!["ls-remote".to_string(), "--heads".into(), self.name.clone()];
+        args.extend(all.iter().map(|b| format!("refs/heads/{b}")));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(out) = repo.command(&args).env("GIT_TERMINAL_PROMPT", "0").output() else {
+            return (self.base_branch.clone(), None);
+        };
+        if !out.status.success() {
+            return (self.base_branch.clone(), None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let has = |b: &str| {
+            text.lines()
+                .filter_map(|l| l.split_once('\t'))
+                .any(|(_, name)| name == format!("refs/heads/{b}"))
+        };
+        match all.iter().position(|b| has(b)) {
+            Some(0) => (self.base_branch.clone(), None),
+            Some(i) => (
+                all[i].clone(),
+                Some(format!(
+                    "{} has no branch {}, so the item's work goes to {} instead.",
+                    self.name, self.base_branch, all[i]
+                )),
+            ),
+            // None of them: the last, the repository's base branch, and
+            // the step that needs it says it's missing.
+            None => (all[all.len() - 1].clone(), None),
+        }
     }
 }
 

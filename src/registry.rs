@@ -22,7 +22,7 @@ use crate::{ids, paths};
 pub const FILE: &str = "registry.db";
 
 /// Migrations only add; never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2, REGISTRY_V3];
+const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2, REGISTRY_V3, REGISTRY_V4];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -98,6 +98,20 @@ CREATE TABLE agent_models (
     model   TEXT NOT NULL,
     set_at  INTEGER NOT NULL,
     PRIMARY KEY (host, role)
+) STRICT;
+"#;
+
+const REGISTRY_V4: &str = r#"
+-- The prefix of the branch names EO Mini makes for new items, as the person
+-- chose it: for every project ('' and ''), for one project (its id and ''),
+-- or for one repository of a project (its id and the repository's name).
+-- No row: the next wider one applies, and with none at all the prefix is eom.
+CREATE TABLE branch_prefixes (
+    project_id  TEXT NOT NULL DEFAULT '',
+    repo        TEXT NOT NULL DEFAULT '',
+    prefix      TEXT NOT NULL,
+    set_at      INTEGER NOT NULL,
+    PRIMARY KEY (project_id, repo)
 ) STRICT;
 "#;
 
@@ -965,6 +979,7 @@ impl Registry {
         if n == 0 {
             bail!("the project has no repository named {name}");
         }
+        self.set_branch_prefix(project_id, name, None)?;
         Ok(())
     }
 
@@ -1060,6 +1075,40 @@ impl Registry {
             None => self.conn.execute(
                 "DELETE FROM agent_models WHERE host = ?1 AND role = ?2",
                 params![host, role],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// The branch prefix set for exactly this scope: `("", "")` for every
+    /// project, `(id, "")` for a project, `(id, repo)` for a repository.
+    pub fn branch_prefix_at(&self, project_id: &str, repo: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT prefix FROM branch_prefixes WHERE project_id = ?1 AND repo = ?2",
+                params![project_id, repo],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets or (with `None`) clears the branch prefix for one scope.
+    pub fn set_branch_prefix(
+        &self,
+        project_id: &str,
+        repo: &str,
+        prefix: Option<&str>,
+    ) -> Result<()> {
+        match prefix {
+            Some(p) => self.conn.execute(
+                "INSERT INTO branch_prefixes (project_id, repo, prefix, set_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (project_id, repo) DO UPDATE SET prefix = excluded.prefix, set_at = excluded.set_at",
+                params![project_id, repo, p, ids::now_ms()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM branch_prefixes WHERE project_id = ?1 AND repo = ?2",
+                params![project_id, repo],
             )?,
         };
         Ok(())

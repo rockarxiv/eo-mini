@@ -200,6 +200,20 @@ fn watch(input: &Input) -> Result<Output> {
         return Ok(out);
     }
 
+    // A stacked PR whose blocker merged goes to the base branch now; one
+    // whose base branch is gone from the remote goes to the next that's
+    // there (plan §5, stacked items).
+    let (target, _) = remote.target(&Safe::repo(&input.repo.common_dir));
+    if remote.retargets(&pr.base_ref, &target) {
+        gh.set_base(n, &target)?;
+        news.push(format!(
+            "The PR now targets {target} instead of {}.",
+            pr.base_ref
+        ));
+        base["retargeted"] = json!({ "from": pr.base_ref, "to": target });
+        active = true;
+    }
+
     let me = gh.login()?;
     let marker = format!("<!-- eom:{}:", remote.project_id);
     let seen = ids(&state, "seen");

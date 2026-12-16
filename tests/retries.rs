@@ -162,7 +162,7 @@ fn an_item_still_waiting_on_open_blockers_cant_be_unblocked() {
         .unblock_item(&second, "go", "cli")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("still waits on"), "{e}");
+    assert!(e.contains("still waits for"), "{e}");
 }
 
 #[test]

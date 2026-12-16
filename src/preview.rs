@@ -12,7 +12,11 @@ use crate::project::EOM_DIR;
 use crate::validate::Severity;
 
 impl Engine {
-    pub fn item_preview(&self, repo: Option<&str>, pipeline: Option<&str>) -> Result<Value> {
+    /// `ask` carries what item_create would get: the repository, the
+    /// pipeline, the branch settings and the blockers.
+    pub fn item_preview(&self, ask: &crate::engine::NewItem) -> Result<Value> {
+        let repo = ask.repo.as_deref();
+        let pipeline = ask.pipeline.as_deref();
         let refused = |why: String, mut v: Value| {
             v["ok"] = json!(false);
             v["problems"] = json!([why]);
@@ -30,7 +34,19 @@ impl Engine {
             "base_branch": ctx.config.base_branch,
         });
         let has_origin = ctx.repo.config("remote.origin.url").is_some();
-        let new = match self.resolve_new(ctx, pipeline) {
+        let branch = match self.branch_preview(&ctx, ask) {
+            Ok(b) => b,
+            Err(e) => return Ok(refused(format!("{e:#}"), out)),
+        };
+        for (k, v) in branch.as_object().into_iter().flatten() {
+            out[k] = v.clone();
+        }
+        let own_base = ask
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let new = match self.resolve_new(ctx, pipeline, own_base) {
             Ok(n) => n,
             Err(e) => return Ok(refused(format!("{e:#}"), out)),
         };

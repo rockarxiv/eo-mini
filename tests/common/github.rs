@@ -58,7 +58,28 @@ impl Github {
     }
 
     pub fn save(&self, v: &Value) {
-        std::fs::write(&self.state, serde_json::to_string_pretty(v).unwrap()).unwrap();
+        let tmp = self.state.with_extension("json.test-tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap()).unwrap();
+        std::fs::rename(&tmp, &self.state).unwrap();
+    }
+
+    /// Loads, changes and saves the state while holding the fake `gh`'s
+    /// lock, so a `gh` call running at the same time can't undo the change.
+    pub fn change<T>(&self, f: impl FnOnce(&mut Value) -> T) -> T {
+        let lock = self.state.with_extension("json.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::fs::create_dir(&lock).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake GitHub stayed locked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut st = self.load();
+        let out = f(&mut st);
+        self.save(&st);
+        std::fs::remove_dir(&lock).unwrap();
+        out
     }
 
     pub fn pr(&self, n: i64) -> Value {
@@ -77,77 +98,77 @@ impl Github {
 
     /// Changes PR `n`'s fields, as someone on GitHub would.
     pub fn set_pr(&self, n: i64, f: impl FnOnce(&mut Value)) {
-        let mut st = self.load();
-        let pr = st["prs"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|p| p["number"] == n)
-            .unwrap();
-        f(pr);
-        self.save(&st);
+        self.change(|st| {
+            let pr = st["prs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["number"] == n)
+                .unwrap();
+            f(pr);
+        })
     }
 
     pub fn set(&self, key: &str, v: Value) {
-        let mut st = self.load();
-        st[key] = v;
-        self.save(&st);
+        self.change(|st| {
+            st[key] = v;
+        })
     }
 
     /// Adds a comment to PR `n`: `kind` is "comment" (the conversation),
     /// "review" (with `extra.state`) or "inline" (with `extra.path`/`line`).
     pub fn comment(&self, n: i64, kind: &str, user: &str, body: &str, extra: Value) -> i64 {
-        let mut st = self.load();
-        let id = st["next_comment"].as_i64().unwrap_or(1000);
-        st["next_comment"] = json!(id + 1);
-        let mut c = json!({ "id": id, "kind": kind, "pr": n, "user": user, "body": body });
-        if let Value::Object(m) = extra {
-            for (k, v) in m {
-                c[k] = v;
+        self.change(|st| {
+            let id = st["next_comment"].as_i64().unwrap_or(1000);
+            st["next_comment"] = json!(id + 1);
+            let mut c = json!({ "id": id, "kind": kind, "pr": n, "user": user, "body": body });
+            if let Value::Object(m) = extra {
+                for (k, v) in m {
+                    c[k] = v;
+                }
             }
-        }
-        if !st["comments"].is_array() {
-            st["comments"] = json!([]);
-        }
-        st["comments"].as_array_mut().unwrap().push(c);
-        self.save(&st);
-        id
+            if !st["comments"].is_array() {
+                st["comments"] = json!([]);
+            }
+            st["comments"].as_array_mut().unwrap().push(c);
+            id
+        })
     }
 
     /// Lets `user` push to the repository.
     pub fn add_collaborator(&self, user: &str) {
-        let mut st = self.load();
-        if !st["collaborators"].is_array() {
-            st["collaborators"] = json!([]);
-        }
-        st["collaborators"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(user));
-        self.save(&st);
+        self.change(|st| {
+            if !st["collaborators"].is_array() {
+                st["collaborators"] = json!([]);
+            }
+            st["collaborators"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(user));
+        })
     }
 
     /// Records a finished check run on commit `sha`.
     pub fn check(&self, sha: &str, name: &str, conclusion: &str) {
-        let mut st = self.load();
-        if !st["checks"].is_object() {
-            st["checks"] = json!({});
-        }
-        let runs = st["checks"]
-            .as_object_mut()
-            .unwrap()
-            .entry(sha.to_string())
-            .or_insert(json!([]));
-        let id = runs.as_array().unwrap().len() as i64 + 1 + (sha.len() as i64 * 1000);
-        runs.as_array_mut().unwrap().push(json!({
-            "id": id,
-            "name": name,
-            "status": "completed",
-            "conclusion": conclusion,
-            "html_url": format!("https://github.com/{SLUG}/runs/{id}"),
-            "output": { "title": format!("{name} {conclusion}"), "summary": format!("{name} said: {conclusion}"), "text": "" },
-        }));
-        self.save(&st);
+        self.change(|st| {
+            if !st["checks"].is_object() {
+                st["checks"] = json!({});
+            }
+            let runs = st["checks"]
+                .as_object_mut()
+                .unwrap()
+                .entry(sha.to_string())
+                .or_insert(json!([]));
+            let id = runs.as_array().unwrap().len() as i64 + 1 + (sha.len() as i64 * 1000);
+            runs.as_array_mut().unwrap().push(json!({
+                "id": id,
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "html_url": format!("https://github.com/{SLUG}/runs/{id}"),
+                "output": { "title": format!("{name} {conclusion}"), "summary": format!("{name} said: {conclusion}"), "text": "" },
+            }));
+        })
     }
 
     /// Merges PR `n` on GitHub.

@@ -288,6 +288,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The prefix of new items' branches (<prefix>/<KEY>, eom by default):
+    /// show it, or set it for every project, one project or one repository.
+    BranchPrefix {
+        #[command(subcommand)]
+        command: Option<BranchPrefixCommand>,
+        /// Show this project's and its repositories' prefixes too.
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+    },
     /// Keep secrets for this project's scripts, in the OS keyring.
     Secret {
         #[command(subcommand)]
@@ -572,6 +581,26 @@ enum ModelsCommand {
         /// Only for this host: claude or codex (default: both).
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BranchPrefixCommand {
+    /// Set the prefix: for every project, or with --project for one
+    /// project, or with --project and --repo for one repository.
+    Set {
+        prefix: String,
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+        #[arg(long, value_name = "REPO", requires = "project")]
+        repo: Option<String>,
+    },
+    /// Clear a prefix set with `set`, at the same place.
+    Unset {
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+        #[arg(long, value_name = "REPO", requires = "project")]
+        repo: Option<String>,
     },
 }
 
@@ -1721,6 +1750,47 @@ fn run() -> ExitCode {
             }
         }
 
+        Command::BranchPrefix { command, project } => {
+            use eom::branches::{Scope, set, show};
+            let scope = |p: &Option<String>, r: &Option<String>| match (p, r) {
+                (_, Some(_)) => Scope::Repo,
+                (Some(_), None) => Scope::Project,
+                (None, None) => Scope::Global,
+            };
+            let res = match &command {
+                None => show(project.as_deref()),
+                Some(BranchPrefixCommand::Set {
+                    prefix,
+                    project,
+                    repo,
+                }) => set(
+                    scope(project, repo),
+                    project.as_deref(),
+                    repo.as_deref(),
+                    prefix,
+                    None,
+                    eom::projects::Channel::Cli,
+                ),
+                Some(BranchPrefixCommand::Unset { project, repo }) => set(
+                    scope(project, repo),
+                    project.as_deref(),
+                    repo.as_deref(),
+                    "",
+                    None,
+                    eom::projects::Channel::Cli,
+                ),
+            };
+            match res {
+                Ok(v) => {
+                    print_json(&v);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Models { command, json } => {
             let hosts = |h: &Option<String>| -> Vec<&'static str> {
                 match h.as_deref().map(str::trim) {

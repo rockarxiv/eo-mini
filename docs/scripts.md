@@ -74,7 +74,7 @@ One JSON object on stdin:
 }
 ```
 
-`worktree`, `branch`, the commits and `pr` are null until the item has them. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
+`worktree`, `branch`, the commits and `pr` are null until the item has them. `base_branch` is where the item's work goes: the branch of the item it's stacked on while that one hasn't merged, else the item's own base branch, else the repository's, whichever of these the remote has first. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
 
 #### What it answers
 

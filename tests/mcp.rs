@@ -24,6 +24,7 @@ fn tools_and_their_annotations() {
             "agent_model_set",
             "agent_models",
             "ask",
+            "branch_prefix_set",
             "brief",
             "decide",
             "guide",
@@ -82,6 +83,7 @@ fn tools_and_their_annotations() {
         "repo_update",
         "repo_remove",
         "agent_model_set",
+        "branch_prefix_set",
     ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
     }
@@ -103,6 +105,9 @@ fn tools_and_their_annotations() {
     }
     let create = tools.iter().find(|t| t["name"] == "item_create").unwrap();
     assert!(create["inputSchema"]["properties"]["title"].is_object());
+    for f in ["branch", "ticket", "base_branch", "blocked_by"] {
+        assert!(create["inputSchema"]["properties"][f].is_object(), "{f}");
+    }
 }
 
 #[test]
@@ -121,6 +126,7 @@ fn outside_a_project_only_the_project_tools_are_offered() {
         [
             "agent_model_set",
             "agent_models",
+            "branch_prefix_set",
             "guide",
             "next",
             "project_create",

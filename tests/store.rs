@@ -206,8 +206,11 @@ fn holds_the_phase_1_data_model() {
         [now],
     )
     .unwrap();
-    c.execute("INSERT INTO item_blockers VALUES (2, 1)", [])
-        .unwrap();
+    c.execute(
+        "INSERT INTO item_blockers (item_id, blocker_id) VALUES (2, 1)",
+        [],
+    )
+    .unwrap();
     c.execute(
         "INSERT INTO entries (item_id, step, from_step, result, kind, created_at)
          VALUES (1, 'implement', 'review', 'changes_requested', 'rework', ?1)",

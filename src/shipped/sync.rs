@@ -94,7 +94,8 @@ fn sync(input: &Input, bind_approval: bool) -> Result<Output> {
         merge_from.push((base, "base"));
     } else {
         let name = &remote.name;
-        let base = &remote.base_branch;
+        let (target, _) = remote.target(&wt);
+        let base = &target;
         let base_ref = format!("refs/remotes/{name}/{base}");
         base_ref_for_diff = base_ref.clone();
         let pr_branch = remote.branch(input).to_string();
