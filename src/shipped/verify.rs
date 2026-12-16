@@ -1138,7 +1138,12 @@ pub(crate) fn prepare_checkout(
         fs::remove_dir_all(checkout)
             .with_context(|| format!("can't remove the stale {}", checkout.display()))?;
     }
-    if admin.is_some() && !checkout.exists() {
+    // Git still lists a checkout whose folder is gone. `worktree prune`
+    // usually drops it, but not everywhere (seen on macOS and Windows), so
+    // the new one is added with `--force`, which git says to use for "a
+    // missing but already registered worktree".
+    let registered_but_missing = admin.is_some() && !checkout.exists();
+    if registered_but_missing {
         let _ = repo.try_run(&["worktree", "prune"]);
         admin = None;
     }
@@ -1150,8 +1155,12 @@ pub(crate) fn prepare_checkout(
                 .with_context(|| format!("can't create {}", parent.display()))?;
         }
         let path_s = checkout.to_string_lossy().to_string();
-        repo.run(&["worktree", "add", "--detach", &path_s, commit])
-            .context("can't create the verify checkout")?;
+        let mut add = vec!["worktree", "add", "--detach"];
+        if registered_but_missing {
+            add.push("--force");
+        }
+        add.extend([path_s.as_str(), commit]);
+        repo.run(&add).context("can't create the verify checkout")?;
         admin = find_admin_dir(common, checkout);
     }
     let admin = admin.ok_or_else(|| {
