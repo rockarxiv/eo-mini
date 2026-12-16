@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::edit::ItemEdit;
 use crate::engine::{Engine, NewItem};
 use crate::hosts;
 use crate::jobs;
@@ -46,6 +47,7 @@ The one exception is a failed job that next offers with agent_may_decide: judge 
 Follow items with item_detail or project_status, find older ones with item_list and read a long history with item_timeline. \
 Cancel an item with item_cancel, passing the person's words as quote. \
 When the person wants something told to whoever works an item next, call item_note with their words. \
+To change a filed item's title, body, what it waits for, branch or base branch, call item_update with the person's words; what it waits for, its branch and its base change only before it starts. \
 To stop an item for now without ending it, call item_pause with the person's words, and item_resume when they say to carry on. \
 An item held because an item it waited on ended without success starts only with item_unblock and the person's words. \
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
@@ -278,6 +280,35 @@ pub struct NoteParams {
     pub item: String,
     /// The person's own words for whoever works the item next, quoted.
     pub quote: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ItemUpdateParams {
+    /// The item, like EOM-12.
+    pub item: String,
+    /// The person's own words asking for the change, quoted.
+    pub quote: String,
+    /// The new one-line title. Leave out to keep it.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The new body, in full; it replaces the old one. Leave out to keep it.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Items it should also wait for, as in item_create's blocked_by. Naming an item it already waits for changes what it waits for: its key alone waits for it to finish, {item, step} for it to reach that step. Only while the item hasn't started.
+    #[serde(default)]
+    pub add_blocked_by: Vec<Blocker>,
+    /// Keys of items it should stop waiting for. Only while the item hasn't started; if nothing is left to wait for, it starts.
+    #[serde(default)]
+    pub remove_blocked_by: Vec<String>,
+    /// The branch's whole name, as in item_create; "" goes back to <prefix>/<KEY>. Only while the item hasn't started. Not with ticket.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// An outside ticket's key: the branch becomes <prefix>/<ticket>; "" goes back to <prefix>/<KEY>. Only while the item hasn't started. Not with branch.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The branch it starts from and its PR targets, as in item_create; "" goes back to the repository's base branch. Only while the item hasn't started.
+    #[serde(default)]
+    pub base_branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1339,6 +1370,41 @@ impl Server {
     ) -> Result<CallToolResult, McpError> {
         self.read_engine("item_note", Some(meta), move |_, engine| {
             engine.add_note(&p.item, &p.quote, "mcp")
+        })
+        .await
+    }
+
+    #[tool(
+        name = "item_update",
+        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\"). Its title and body can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn item_update(
+        &self,
+        Parameters(p): Parameters<ItemUpdateParams>,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("item_update", Some(meta), move |_, engine| {
+            let (add_blocked_by, blocker_steps) = blocker_gates(p.add_blocked_by)?;
+            engine.edit_item(
+                &p.item,
+                &ItemEdit {
+                    title: p.title,
+                    body: p.body,
+                    add_blocked_by,
+                    blocker_steps,
+                    remove_blocked_by: p.remove_blocked_by,
+                    branch: p.branch,
+                    ticket: p.ticket,
+                    base_branch: p.base_branch,
+                },
+                &p.quote,
+                "mcp",
+            )
         })
         .await
     }

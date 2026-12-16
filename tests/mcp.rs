@@ -41,6 +41,7 @@ fn tools_and_their_annotations() {
             "item_resume",
             "item_timeline",
             "item_unblock",
+            "item_update",
             "job_wait",
             "next",
             "poll",
@@ -99,6 +100,7 @@ fn tools_and_their_annotations() {
         "item_pause",
         "item_resume",
         "item_unblock",
+        "item_update",
         "agent_decide",
     ] {
         assert_eq!(ann(t)["destructiveHint"], false, "{t}");
