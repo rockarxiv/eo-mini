@@ -1596,7 +1596,7 @@ impl Engine {
             "results": action.results,
             "result_field": action.result_field,
             "answer_schema": action.schema,
-            "rules": "Use only brief, item_detail, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat between them; an order that hears nothing for two hours is given to someone else.",
+            "rules": "Use only brief, item_detail, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat while you wait for them; an order that hears nothing for two hours is given to someone else. Call submit or ask only when nothing you started is still running: wait for every background command, test run, subagent or other process to finish, or stop it, and read its result first. Your order ends when you submit, so anything still running after that is cut off unseen.",
         });
         // An action file written before `{{history}}` existed still gets
         // the item's history, beside its instructions.

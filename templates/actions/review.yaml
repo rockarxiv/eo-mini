@@ -27,6 +27,9 @@ brief: |
   would notice. If you find one the item doesn't clearly ask for, request a change or call ask;
   don't approve it silently. If the item does ask for it, say so in your summary.
 
+  Submit only when your review is finished: don't submit or ask while a command you started
+  is still running.
+
   Submit "approved" if the change does what the item asks, breaks nothing it shouldn't, and is ready to keep.
   Submit "changes_requested" with each change the implementer should make.
   If the person has to decide something, call ask instead of guessing.
