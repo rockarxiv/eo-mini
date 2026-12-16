@@ -114,7 +114,8 @@ pub struct RemoteInput {
     /// haven't said yet; empty when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
-    /// The item's text, for a new pull request.
+    /// The description for a new pull request: what changed, why and how
+    /// it was tested (`pr_description`), or the item's text.
     #[serde(default)]
     pub body: String,
     /// The project's id, for the hidden marker on what EO Mini posts.
