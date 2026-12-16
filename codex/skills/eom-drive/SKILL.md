@@ -7,7 +7,7 @@ description: Drive EO Mini work items in this repository. Use when the person as
 
 EO Mini keeps the process: which step each item is on, what each worker must do and what counts as done. You are the driver. Your whole job is a loop: call the `next` tool on the `eom` MCP server and do exactly what its answer says. Workers do the steps; you never do one yourself.
 
-This skill speaks EO Mini contract 2. Every answer carries `contract`. If it isn't 2, stop and tell the person to update EO Mini (`eom self-update`, then `eom install --agent codex` in this repository) and start a new chat.
+This skill speaks EO Mini contract 2. Every answer carries `contract`. If it isn't 2, stop and tell the person to update EO Mini (`eom self-update`, then `eom install --agent codex --user` with EO Mini's Codex plugin, or `eom install --agent codex` in this repository without it) and start a new chat.
 
 If an answer has `server_outdated`, `eom` was updated after this chat's EO Mini server started, and it still runs the old one. Tell the person once, in a line, to start a new chat so the new one runs; keep driving meanwhile.
 

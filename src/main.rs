@@ -53,6 +53,11 @@ enum Command {
         /// the person's yes.
         #[arg(long, requires = "agent")]
         allow_worktree_folder: bool,
+        /// With `--agent codex`: for the Codex plugin, write only the worker
+        /// agents, to your own Codex folder (~/.codex/agents), and nothing in
+        /// the repository. Once per machine.
+        #[arg(long, requires = "agent")]
+        user: bool,
         #[arg(long)]
         json: bool,
     },
@@ -809,13 +814,23 @@ fn run() -> ExitCode {
         Command::Install {
             agent,
             allow_worktree_folder,
+            user,
             json,
         } => {
+            enum Codex {
+                Repo(eom::codex::InstallReport),
+                User(eom::codex::UserInstallReport),
+            }
             let r = commands::install().and_then(|r| {
                 let codex = match agent {
-                    Some(AgentHost::Codex) => {
-                        Some(eom::codex::install(&cwd, allow_worktree_folder)?)
-                    }
+                    Some(AgentHost::Codex) if user => Some(Codex::User(eom::codex::install_user(
+                        &cwd,
+                        allow_worktree_folder,
+                    )?)),
+                    Some(AgentHost::Codex) => Some(Codex::Repo(eom::codex::install(
+                        &cwd,
+                        allow_worktree_folder,
+                    )?)),
                     None => None,
                 };
                 Ok((r, codex))
@@ -825,8 +840,14 @@ fn run() -> ExitCode {
                     if json {
                         // The same shape `eom self-update` reads, plus `codex` when asked.
                         let mut v = serde_json::to_value(&r).unwrap_or_default();
-                        if let Some(c) = &codex {
-                            v["codex"] = serde_json::to_value(c).unwrap_or_default();
+                        match &codex {
+                            Some(Codex::Repo(c)) => {
+                                v["codex"] = serde_json::to_value(c).unwrap_or_default()
+                            }
+                            Some(Codex::User(c)) => {
+                                v["codex"] = serde_json::to_value(c).unwrap_or_default()
+                            }
+                            None => {}
                         }
                         print_json(&v);
                     } else {
@@ -842,13 +863,8 @@ fn run() -> ExitCode {
                         println!(
                             "Workers run on the session's own model unless you choose one per role: `eom models` lists them, `eom models set <role> <model>` sets one."
                         );
-                        if let Some(c) = codex {
-                            println!("Codex, in {}:", c.repository.display());
-                            println!("  {} ({})", c.config.path.display(), c.config.status);
-                            for f in &c.files {
-                                println!("  {} ({})", f.path.display(), f.status);
-                            }
-                            if let Some(w) = &c.worktree_folder
+                        let print_folder = |w: &Option<eom::codex::FolderLine>| {
+                            if let Some(w) = w
                                 && let Some(file) = &w.allowed_in
                             {
                                 println!(
@@ -858,9 +874,38 @@ fn run() -> ExitCode {
                                     if w.added { ", added now" } else { "" }
                                 );
                             }
-                            for n in &c.notes {
-                                println!("{n}");
+                        };
+                        match codex {
+                            Some(Codex::Repo(c)) => {
+                                println!("Codex, in {}:", c.repository.display());
+                                println!("  {} ({})", c.config.path.display(), c.config.status);
+                                for f in &c.files {
+                                    println!("  {} ({})", f.path.display(), f.status);
+                                }
+                                print_folder(&c.worktree_folder);
+                                for n in &c.notes {
+                                    println!("{n}");
+                                }
                             }
+                            Some(Codex::User(c)) => {
+                                println!(
+                                    "Codex agents, for every repository, in {}:",
+                                    c.agents_folder.display()
+                                );
+                                for f in &c.files {
+                                    println!("  {} ({})", f.path.display(), f.status);
+                                }
+                                if let Some(p) = &c.plugin
+                                    && p.enabled
+                                {
+                                    println!("  The Codex plugin {} is installed", p.key);
+                                }
+                                print_folder(&c.worktree_folder);
+                                for n in &c.notes {
+                                    println!("{n}");
+                                }
+                            }
+                            None => {}
                         }
                     }
                     ExitCode::SUCCESS
@@ -909,6 +954,11 @@ fn run() -> ExitCode {
                                 "Then update the Claude Code plugin: `claude plugin marketplace update {m}`, then `claude plugin update {p}@{m}`, and restart Claude Code.",
                                 m = claude::MARKETPLACE,
                                 p = claude::PLUGIN
+                            );
+                            println!(
+                                "With the Codex plugin: `codex plugin marketplace upgrade {m}`, `codex plugin add {p}@{m}` and `eom install --agent codex --user`; with Codex set up per repository, `eom install --agent codex` in each. Then start a new Codex chat.",
+                                m = eom::codex::MARKETPLACE,
+                                p = eom::codex::PLUGIN
                             );
                         }
                     }

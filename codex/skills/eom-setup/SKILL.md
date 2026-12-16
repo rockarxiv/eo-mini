@@ -33,7 +33,7 @@ EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app chec
 
 ### Before you create it
 
-1. Check that EO Mini is set up here: call `project_status`. If it says EO Mini isn't set up, stop and tell the person to run `eom init` and `eom install --agent codex` first.
+1. Check that EO Mini is set up here: call `project_status`. If it says EO Mini isn't set up, stop and tell the person to run `eom init` first, and to set Codex up if it isn't: EO Mini's Codex plugin with `eom install --agent codex --user` once, or `eom install --agent codex` in this repository.
 2. Tell the person what the task does and what it costs, and ask for their go-ahead. Say it in your own words, with these facts:
    - It runs every 10 minutes while the Codex app is open and the computer is awake, in this local project (not a new worktree).
    - Each run is a short chat on a cheap model, even when there's nothing to do; when there is work, its workers run on their own models as usual.

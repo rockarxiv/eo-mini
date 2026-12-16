@@ -1,0 +1,26 @@
+{
+  "name": "eom",
+  "version": "0.1.0",
+  "description": "EO Mini: lets a Codex chat drive work items through a pipeline of steps, spawning EO Mini's own implementer and reviewer.",
+  "author": {
+    "name": "rockarxiv"
+  },
+  "homepage": "https://github.com/rockarxiv/eo-mini",
+  "repository": "https://github.com/rockarxiv/eo-mini",
+  "license": "Apache-2.0",
+  "keywords": ["pipeline", "workflow", "agents"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "EO Mini",
+    "shortDescription": "Drive work items through a pipeline of steps.",
+    "longDescription": "EO Mini runs work items through your project's pipeline: an implementer, a reviewer, the project's checks and a pull request, with the chat as the engine. It needs the eom binary on PATH and its worker agents, from `eom install --agent codex --user`.",
+    "developerName": "rockarxiv",
+    "category": "Developer Tools",
+    "capabilities": [],
+    "websiteURL": "https://github.com/rockarxiv/eo-mini",
+    "defaultPrompt": [
+      "Use $eom-drive to create an item for this change"
+    ]
+  }
+}
