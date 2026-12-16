@@ -258,6 +258,10 @@ pub struct VerifyInput {
     pub setup_state: PathBuf,
     #[serde(default)]
     pub test_cmd: Option<String>,
+    /// The item's test profiles, when it picked any: `test_cmd` is then
+    /// their commands, not the whole suite (`crate::profiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_profiles: Option<Vec<String>>,
     /// `verify.setup`, or `setup_cmd`.
     #[serde(default)]
     pub setup: Option<String>,

@@ -603,6 +603,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         default_pipeline: "minimal".into(),
         test_cmd: None,
         setup_cmd: None,
+        test_profiles: Default::default(),
         verify: Default::default(),
         commits: Default::default(),
         github_repo: None,
@@ -814,6 +815,25 @@ fn more_project_settings() {
     )
     .1;
     has(&f, "base-branch", None);
+
+    let f = validate::validate_project_config(
+        "project.yaml",
+        "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\ntest_profiles:\n  none: 'true'\n",
+    )
+    .1;
+    has(&f, "test-profile", None);
+    let f = validate::validate_project_config(
+        "repo.yaml",
+        "base_branch: main\ntest_profiles:\n  docs: []\n",
+    )
+    .1;
+    has(&f, "test-profile", None);
+    let (c, f) = validate::validate_project_config(
+        "repo.yaml",
+        "base_branch: main\ntest_profiles:\n  core: cargo test -p core\n  web: [npm test, npm run lint]\n",
+    );
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(c.unwrap().test_profiles.len(), 2);
 }
 
 fn write_eom_dir(root: &std::path::Path) -> std::path::PathBuf {

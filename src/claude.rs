@@ -128,10 +128,20 @@ impl Worktrees {
                 tests.push(t.to_string());
             }
         };
-        add(p.config.test_cmd.as_deref());
+        // The test command and every test profile's commands: an
+        // implementer runs the ones its item picked.
+        let mut add_config = |c: &crate::project::ProjectConfig| {
+            add(c.test_cmd.as_deref());
+            for cmds in c.test_profiles.values() {
+                for cmd in cmds.list() {
+                    add(Some(&cmd));
+                }
+            }
+        };
+        add_config(&p.config);
         for row in p.repo_rows().unwrap_or_default() {
             if let Ok(ctx) = p.repo_ctx(Some(&row.name)) {
-                add(ctx.config.test_cmd.as_deref());
+                add_config(&ctx.config);
             }
         }
         (wt, tests)

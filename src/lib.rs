@@ -35,6 +35,7 @@ pub mod poll;
 pub mod pr_description;
 pub mod preview;
 pub mod proc;
+pub mod profiles;
 pub mod project;
 pub mod projects;
 pub mod reference;

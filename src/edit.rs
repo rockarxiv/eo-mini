@@ -16,6 +16,9 @@
 //!   a worktree they are part of its history. Whether it stacks on a blocker
 //!   is worked out when it starts, from what it waits for then.
 //!
+//! - Its **test profiles**, the tests its checks and its implementer run,
+//!   until it ends: the next check and the next brief use them.
+//!
 //! The whole change is checked before anything is written: an item that
 //! isn't there, the item itself as its own blocker, a blocker to remove that
 //! isn't one, a loop of items waiting on each other, a step the blocker's
@@ -55,6 +58,9 @@ pub struct ItemEdit {
     pub ticket: Option<String>,
     /// The item's own base branch; empty goes back to the repository's.
     pub base_branch: Option<String>,
+    /// The test profiles its checks and implementer run; empty goes back
+    /// to the whole suite.
+    pub test_profiles: Option<Vec<String>>,
 }
 
 impl ItemEdit {
@@ -102,10 +108,14 @@ impl Engine {
         if quote.is_empty() {
             bail!("item_update needs the person's own words asking for the change, quoted");
         }
-        if !edit.content() && !edit.blockers() && !edit.branch_name() && edit.base_branch.is_none()
+        if !edit.content()
+            && !edit.blockers()
+            && !edit.branch_name()
+            && edit.base_branch.is_none()
+            && edit.test_profiles.is_none()
         {
             bail!(
-                "say what to change: title, body, add_blocked_by, remove_blocked_by, branch, ticket or base_branch"
+                "say what to change: title, body, add_blocked_by, remove_blocked_by, branch, ticket, base_branch or test_profiles"
             );
         }
         let item = self.item(key)?;
@@ -231,6 +241,17 @@ impl Engine {
             _ => None,
         };
 
+        // Its test profiles: any time before it ends; the next check and
+        // the next brief use them.
+        let profiles = match &edit.test_profiles {
+            Some(asked) => {
+                let defined = self.item_rules(&item)?.rules.config()?.test_profiles;
+                let picked = crate::profiles::choose(asked, &defined)?;
+                (picked != item.test_profiles).then_some(picked)
+            }
+            None => None,
+        };
+
         // An item starts from one branch: at most one blocker it waits on
         // for a step can be the one it stacks on.
         if gates != before || base.is_some() {
@@ -290,6 +311,16 @@ impl Engine {
                 json!({ "from": item.base_branch, "to": b }),
             );
         }
+        if let Some(p) = &profiles {
+            let text = |p: &Option<Vec<String>>| match p {
+                Some(p) => json!(p),
+                None => json!([crate::profiles::ALL]),
+            };
+            changes.insert(
+                "test_profiles".into(),
+                json!({ "from": text(&item.test_profiles), "to": text(p) }),
+            );
+        }
         if changes.is_empty() {
             return Ok(json!({
                 "status": "unchanged",
@@ -338,6 +369,12 @@ impl Engine {
                 self.conn().execute(
                     "UPDATE items SET base_branch = ?1 WHERE id = ?2",
                     params![b, item.id],
+                )?;
+            }
+            if let Some(p) = &profiles {
+                self.conn().execute(
+                    "UPDATE items SET test_profiles = ?1 WHERE id = ?2",
+                    params![p.as_ref().map(|p| json!(p).to_string()), item.id],
                 )?;
             }
             if gates != before {
@@ -416,6 +453,20 @@ impl Engine {
         });
         if let Some(b) = &after.base_branch {
             out["base_branch"] = json!(b);
+        }
+        if profiles.is_some() {
+            out["test_profiles"] = json!(
+                after
+                    .test_profiles
+                    .clone()
+                    .unwrap_or_else(|| vec![crate::profiles::ALL.to_string()])
+            );
+            if item.state != "blocked" {
+                notes.push(
+                    "Its next check and its implementer's next brief use the new test profiles; checks that already ran stay as they were."
+                        .into(),
+                );
+            }
         }
         if !notes.is_empty() {
             out["notes"] = json!(notes);

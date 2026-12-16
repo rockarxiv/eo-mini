@@ -139,6 +139,10 @@ pub struct RepoSettings {
     pub test_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
+    /// Named sets of test commands an item can pick in place of the whole
+    /// suite (`crate::profiles`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub test_profiles: crate::profiles::Profiles,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -580,6 +584,7 @@ impl Registry {
                 new.name
             );
         }
+        crate::profiles::check_defined(&new.settings.test_profiles)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             if self.project(project_id)?.is_none() {
@@ -729,6 +734,10 @@ pub struct RepoChanges {
     pub test_cmd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
+    /// Test profiles to set, by name; `None` removes that profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_profiles:
+        Option<std::collections::BTreeMap<String, Option<crate::profiles::Commands>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -757,6 +766,9 @@ impl RepoChanges {
         }
         if self.setup_cmd.is_some() {
             v.push("setup_cmd");
+        }
+        if self.test_profiles.is_some() {
+            v.push("test_profiles");
         }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
@@ -945,6 +957,22 @@ impl Registry {
         }
         if let Some(v) = &c.setup_cmd {
             row.settings.setup_cmd = opt(v);
+        }
+        if let Some(changes) = &c.test_profiles {
+            let mut profiles = row.settings.test_profiles.clone();
+            for (name, cmds) in changes {
+                let name = name.trim().to_string();
+                match cmds.as_ref().filter(|c| !c.list().is_empty()) {
+                    Some(c) => {
+                        profiles.insert(name, c.clone());
+                    }
+                    None => {
+                        profiles.remove(&name);
+                    }
+                }
+            }
+            crate::profiles::check_defined(&profiles)?;
+            row.settings.test_profiles = profiles;
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

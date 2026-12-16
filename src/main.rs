@@ -496,6 +496,11 @@ enum RepoCommand {
         /// The setup command a fresh worktree runs, for a repository without eom/.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// A test profile an item can pick in place of the whole suite, as
+        /// NAME=COMMAND, for a repository without eom/. Repeatable; a name
+        /// given twice runs both commands in turn.
+        #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
+        test_profile: Vec<String>,
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
@@ -541,6 +546,10 @@ enum RepoCommand {
         /// "" clears it.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Add or change a test profile, as NAME=COMMAND; NAME= removes it.
+        /// Repeatable; a name given twice runs both commands in turn.
+        #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
+        test_profile: Vec<String>,
         /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
         ask_before_push: Option<bool>,
@@ -1522,6 +1531,7 @@ fn run() -> ExitCode {
                     github_repo,
                     test_cmd,
                     setup_cmd,
+                    test_profile,
                     default_pipeline,
                     ask_before_push,
                     reviewers,
@@ -1529,6 +1539,13 @@ fn run() -> ExitCode {
                     json,
                 },
         } => {
+            let test_profiles = match parse_test_profiles(&test_profile) {
+                Ok(p) => p
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|v| (k, v)))
+                    .collect(),
+                Err(e) => return fail(e),
+            };
             let reviewers = match reviewers.as_deref().map(eom::registry::parse_reviewers) {
                 Some(Err(e)) => return fail(e),
                 Some(Ok(r)) => Some(r),
@@ -1544,6 +1561,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    test_profiles,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -1580,6 +1598,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    test_profile,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -1587,6 +1606,11 @@ fn run() -> ExitCode {
                     json,
                 },
         } => {
+            let test_profiles = match parse_test_profiles(&test_profile) {
+                Ok(p) if p.is_empty() => None,
+                Ok(p) => Some(p),
+                Err(e) => return fail(e),
+            };
             let reviewers = if ask_reviewers_again {
                 Some(None)
             } else {
@@ -1604,6 +1628,7 @@ fn run() -> ExitCode {
                 default_pipeline,
                 test_cmd,
                 setup_cmd,
+                test_profiles,
                 ask_before_push,
                 no_sandbox,
                 reviewers,
@@ -2314,4 +2339,38 @@ fn print_init(r: &init::InitReport) {
     for (i, s) in r.next_steps.iter().enumerate() {
         println!("{}. {s}", i + 1);
     }
+}
+
+/// `--test-profile NAME=COMMAND`, repeated: each name's commands in the
+/// order given; `NAME=` alone removes that profile (`None`).
+fn parse_test_profiles(
+    args: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, Option<eom::profiles::Commands>>> {
+    use eom::profiles::Commands;
+    let mut out: std::collections::BTreeMap<String, Option<Commands>> = Default::default();
+    for a in args {
+        let Some((name, cmd)) = a.split_once('=') else {
+            anyhow::bail!(
+                "--test-profile takes NAME=COMMAND, like core='cargo test -p core'; got {a}"
+            );
+        };
+        let (name, cmd) = (name.trim().to_string(), cmd.trim().to_string());
+        if name.is_empty() {
+            anyhow::bail!("--test-profile needs a name before =, like core='cargo test -p core'");
+        }
+        if cmd.is_empty() {
+            out.insert(name, None);
+            continue;
+        }
+        let entry = out.entry(name).or_insert(None);
+        *entry = Some(match entry.take() {
+            None => Commands::One(cmd),
+            Some(c) => {
+                let mut v = c.list();
+                v.push(cmd);
+                Commands::Many(v)
+            }
+        });
+    }
+    Ok(out)
 }

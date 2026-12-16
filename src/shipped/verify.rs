@@ -1287,16 +1287,35 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         .map(str::trim)
         .filter(|c| !c.is_empty())
     else {
+        let note = match &v.test_profiles {
+            Some(p) => format!(
+                "the item's test profile{} ({}) run{} no tests, so none ran; CI runs the whole suite on the pull request",
+                if p.len() == 1 { "" } else { "s" },
+                quoted(p),
+                if p.len() == 1 { "s" } else { "" }
+            ),
+            None => "eom/project.yaml has no test_cmd, so no tests ran".into(),
+        };
         return Ok(Tests::Ran(
             Check {
                 name: "tests".into(),
                 ok: true,
-                note: "eom/project.yaml has no test_cmd, so no tests ran".into(),
+                note,
                 output: None,
                 log: None,
             },
             setup_note,
         ));
+    };
+    // Only the item's test profiles run: say which, so a pass isn't read as
+    // the whole suite passing.
+    let scope = match &v.test_profiles {
+        Some(p) => format!(
+            " (only the item's test profile{} {}; CI runs the whole suite)",
+            if p.len() == 1 { "" } else { "s" },
+            quoted(p)
+        ),
+        None => String::new(),
     };
     let log = v
         .setup_state
@@ -1318,9 +1337,12 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
             name: "tests".into(),
             ok,
             note: if ok {
-                format!("`{test}` passed")
+                format!("`{test}` passed{scope}")
             } else {
-                format!("`{test}` failed with {code} on commit {}", short(commit))
+                format!(
+                    "`{test}` failed with {code} on commit {}{scope}",
+                    short(commit)
+                )
             },
             output: (!ok).then(|| tail(&output, OUTPUT_TAIL)),
             log: kept,
@@ -1545,6 +1567,15 @@ pub fn dry_run(
             error: Some(format!("{e:#}")),
         },
     }
+}
+
+/// Profile names as the check's note gives them: `a`, `b`.
+fn quoted(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
