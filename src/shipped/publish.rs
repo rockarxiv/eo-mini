@@ -201,14 +201,14 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 1 => Some(body.as_str()),
                 _ => remote.regular_pr.then_some(regular.as_str()),
             };
-            let (pr, draft) = match gh.create_pr(
-                branch,
-                &target,
-                &input.item.title,
-                &body,
-                as_draft,
-                fallback,
-            )? {
+            let title = if remote.title.trim().is_empty() {
+                &input.item.title
+            } else {
+                &remote.title
+            };
+            let (pr, draft) = match gh
+                .create_pr(branch, &target, title, &body, as_draft, fallback)?
+            {
                 Opened::Pr(pr, draft) => (pr, draft),
                 Opened::DraftsUnsupported => {
                     entry["why"] = json!(
