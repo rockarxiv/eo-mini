@@ -11,7 +11,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -61,9 +61,14 @@ impl Log {
     }
 }
 
-/// Runs until a signal, or until stdout is gone (the host ended the monitor).
-pub fn run(cwd: &Path, bin: PathBuf, round: Duration) -> Result<()> {
+/// Runs until a signal, until stdout is gone (the host ended the monitor),
+/// or, with `stop_after`, until that long has passed: then it prints
+/// `MONITOR_RESTART_LINE` and ends its listener, so a monitor the Monitor
+/// tool started (which Claude Code ends at its deadline, 30 minutes at
+/// most) stops before it is killed and wakes the session to start it again.
+pub fn run(cwd: &Path, bin: PathBuf, round: Duration, stop_after: Option<Duration>) -> Result<()> {
     catch_signals();
+    let started = Instant::now();
     let host = proc::host_session();
     let mut engine: Option<Engine> = None;
     let mut listener: Option<String> = None;
@@ -119,6 +124,15 @@ pub fn run(cwd: &Path, bin: PathBuf, round: Duration) -> Result<()> {
             Ok(Ok(false)) => break,
             Ok(Err(err)) => log.line(&format!("error: {err:#}")),
             Err(_) => log.line("error: a round panicked; carrying on"),
+        }
+        if let Some(limit) = stop_after
+            && started.elapsed() >= limit
+        {
+            log.line("stopping before the host's deadline; the line says to start it again");
+            let mut out = std::io::stdout().lock();
+            let _ =
+                writeln!(out, "{}", crate::listen::MONITOR_RESTART_LINE).and_then(|_| out.flush());
+            break;
         }
         let mut slept = Duration::ZERO;
         let step = Duration::from_millis(100).min(round);

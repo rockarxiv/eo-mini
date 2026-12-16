@@ -252,6 +252,11 @@ enum Command {
         /// How often to look, in milliseconds.
         #[arg(long, default_value_t = 5000, hide = true)]
         round_ms: u64,
+        /// Stop after this many seconds with a line that says to start it
+        /// again, for a host that ends a watch at a deadline (Claude Code's
+        /// Monitor tool, 30 minutes at most). Without it, run until stopped.
+        #[arg(long)]
+        stop_after_secs: Option<u64>,
     },
     /// One round while no session is open: start due PR checks and queued
     /// jobs, and say which items need an agent or you. The OS timer runs it.
@@ -1639,11 +1644,15 @@ fn run() -> ExitCode {
             }
         }
 
-        Command::Wait { round_ms } => match current_exe().and_then(|bin| {
+        Command::Wait {
+            round_ms,
+            stop_after_secs,
+        } => match current_exe().and_then(|bin| {
             eom::wait::run(
                 &cwd,
                 bin,
                 std::time::Duration::from_millis(round_ms.max(50)),
+                stop_after_secs.map(std::time::Duration::from_secs),
             )
         }) {
             Ok(()) => ExitCode::SUCCESS,
