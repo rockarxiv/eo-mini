@@ -5,7 +5,8 @@
 //! the custom scripts it runs, programs included)
 //! from the committed `eom/` at the base branch commit its worktree starts
 //! from. Before `eom/` is first committed, it takes them from the working tree
-//! and says so. The item keeps that copy however `eom/` changes afterwards.
+//! and says so, unless the repository keeps `eom/` out of git on purpose
+//! (ignored and untracked), where the working tree is always the source. The item keeps that copy however `eom/` changes afterwards.
 
 use std::collections::BTreeMap;
 use std::fs;

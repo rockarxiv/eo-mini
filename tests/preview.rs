@@ -144,3 +144,65 @@ fn a_pipeline_that_pushes_without_a_remote_is_flagged_but_accepted() {
     assert_eq!(v["push"]["can_push"], true, "{v}");
     assert_eq!(v["push"]["github_repo"], "example/app", "{v}");
 }
+
+/// A repository whose `eom/` was set up by `eom init` but never committed,
+/// and, with `exclude`, listed in `.git/info/exclude` on purpose.
+fn uncommitted_eom(exclude: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "app\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "first"]);
+    let out = eom(&dir, &["init", "--yes", "--key-prefix", "APP"]);
+    assert!(out.status.success(), "{}", text(&out));
+    std::fs::write(dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
+    if exclude {
+        let file = dir.join(".git/info/exclude");
+        let mut lines = std::fs::read_to_string(&file).unwrap_or_default();
+        lines.push_str("/eom/\n");
+        std::fs::write(&file, lines).unwrap();
+    }
+    (tmp, dir)
+}
+
+fn mentions_committing(v: &Value) -> bool {
+    v["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|n| n.contains("Commit eom/"))
+}
+
+#[test]
+fn an_eom_folder_kept_out_of_git_on_purpose_gets_no_commit_advice() {
+    let (_tmp, dir) = uncommitted_eom(true);
+    let mut c = Client::start(&dir);
+    let v = preview(&mut c, json!({ "pipeline": "hold" }));
+    assert_eq!(v["rules_from"], "working_tree", "{v}");
+    assert!(!mentions_committing(&v), "{v}");
+    let (created, err) = c.call("item_create", json!({ "title": "x", "pipeline": "hold" }));
+    assert!(!err, "{created}");
+    assert!(!mentions_committing(&created), "{created}");
+
+    // The status has nothing to commit, and the doctor calls it fine.
+    let out = eom(&dir, &["status"]);
+    assert!(!text(&out).contains("aren't committed"), "{}", text(&out));
+    let out = eom(&dir, &["doctor", "--json"]);
+    let all = text(&out);
+    assert!(all.contains("kept out of git on purpose"), "{all}");
+    assert!(!all.contains("isn't committed yet"), "{all}");
+}
+
+#[test]
+fn an_eom_folder_not_yet_committed_still_gets_the_commit_advice() {
+    let (_tmp, dir) = uncommitted_eom(false);
+    let mut c = Client::start(&dir);
+    let v = preview(&mut c, json!({ "pipeline": "hold" }));
+    assert_eq!(v["rules_from"], "working_tree", "{v}");
+    assert!(mentions_committing(&v), "{v}");
+    let out = eom(&dir, &["doctor", "--json"]);
+    assert!(text(&out).contains("isn't committed yet"), "{}", text(&out));
+}

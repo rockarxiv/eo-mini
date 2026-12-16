@@ -184,6 +184,17 @@ pub struct ProjectInfo {
 /// `eom/project.yaml` before it.
 pub const SETTINGS_FILES: [&str; 2] = ["repo.yaml", "project.yaml"];
 
+/// Whether the repository keeps `eom/` (at `rel`, from the top of the
+/// working tree) out of git on purpose: its settings file is ignored, by a
+/// `.gitignore` or `.git/info/exclude`, and not tracked. Such a repository
+/// runs items on the working tree's rules, and there's nothing to commit.
+pub fn eom_kept_out_of_git(repo: &crate::git::Repo, rel: &str) -> bool {
+    SETTINGS_FILES.iter().any(|f| {
+        let path = format!("{rel}/{f}");
+        repo.is_ignored(&path) && !repo.is_tracked(&path)
+    })
+}
+
 /// What a command finds where it runs.
 pub enum Found {
     NotARepo(String),
