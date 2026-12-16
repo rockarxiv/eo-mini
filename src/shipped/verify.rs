@@ -1150,7 +1150,14 @@ pub(crate) fn prepare_checkout(
                 .with_context(|| format!("can't create {}", parent.display()))?;
         }
         let path_s = checkout.to_string_lossy().to_string();
-        repo.run(&["worktree", "add", "--detach", &path_s, commit])
+        // The folder isn't there now, but git may still list a checkout at
+        // this path whose folder was deleted, and `find_admin_dir` can miss
+        // that one: with the folder gone it can't resolve the path, and git
+        // wrote it another way (`/private/var` for `/var` on macOS, `C:/` on
+        // Windows). `--force` lets git reuse the path, as its own message
+        // for "a missing but already registered worktree" says; with
+        // `--detach` it overrides nothing else.
+        repo.run(&["worktree", "add", "--force", "--detach", &path_s, commit])
             .context("can't create the verify checkout")?;
         admin = find_admin_dir(common, checkout);
     }
@@ -1581,6 +1588,44 @@ fn quoted(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkout whose folder was deleted is made again, even when git
+    /// wrote its path another way than EO Mini names it (macOS writes
+    /// `/private/var` for `/var`); a link in the path does the same here.
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_checkout_is_made_again_under_a_linked_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let repo = real.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let checkout = link.join("verify").join("APP-1");
+        let state = link.join("verify").join("APP-1.setup");
+        let common = repo.join(".git");
+        let (_, new) =
+            prepare_checkout(&common, &repo, &checkout, &commit, &[], &state, &[]).unwrap();
+        assert!(new);
+        fs::remove_dir_all(&checkout).unwrap();
+        let (_, new) =
+            prepare_checkout(&common, &repo, &checkout, &commit, &[], &state, &[]).unwrap();
+        assert!(new);
+        assert!(checkout.join(".git").is_file());
+    }
 
     #[test]
     fn failed_logs_are_kept_newest_first_up_to_the_limit() {

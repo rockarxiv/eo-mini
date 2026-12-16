@@ -264,16 +264,24 @@ fn the_minimal_pipeline_runs_through_next_brief_and_submit() {
 
     let (created, err) = c.call("item_create", json!({ "title": "Add a greeting" }));
     assert!(!err, "{created}");
-    // While the worktree job runs, next says to wait on it.
-    let (v, _) = c.call("next", json!({}));
-    if v["kind"] == "eom_working" {
-        assert!(v["rule"].as_str().unwrap().contains("eom job wait"), "{v}");
+    // While the worktree job runs, next says to wait on it. When the job is
+    // already done, this first call hands out the implement order.
+    let (first, _) = c.call("next", json!({}));
+    if first["kind"] == "eom_working" {
+        assert!(
+            first["rule"].as_str().unwrap().contains("eom job wait"),
+            "{first}"
+        );
     }
     eventually("the implement step", || {
         step(&engine, "APP-1").as_deref() == Some("implement")
     });
 
-    let (v, err) = c.call("next", json!({}));
+    let (v, err) = if first["kind"] == "spawn_subagent" {
+        (first, false)
+    } else {
+        c.call("next", json!({}))
+    };
     assert!(!err, "{v}");
     assert_eq!(v["kind"], "spawn_subagent", "{v}");
     assert_eq!(v["role"], "implementer");
