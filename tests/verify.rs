@@ -188,9 +188,10 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
 }
 
 /// What a check run wrote to the item's build folder, and whether it ran
-/// with a build folder at all.
+/// with a build folder at all. On Windows the folders use `\`, so either
+/// separator counts.
 const BUILD_TEST: &str = r#"if [ -z "${EOM_BUILD_DIR:-}" ]; then echo none > "$EOM_WORKTREE/no-build-dir"; exit 0; fi
-case "$CARGO_TARGET_DIR" in "$EOM_BUILD_DIR"/*) ;; *) echo "CARGO_TARGET_DIR is $CARGO_TARGET_DIR"; exit 1;; esac
+case "$CARGO_TARGET_DIR" in "$EOM_BUILD_DIR"/* | "$EOM_BUILD_DIR"\\*) ;; *) echo "CARGO_TARGET_DIR is $CARGO_TARGET_DIR"; exit 1;; esac
 if [ -e "$EOM_BUILD_DIR/stale" ]; then echo "an earlier checkout's build is still there"; exit 1; fi
 touch "$CARGO_TARGET_DIR/built"
 echo "${EOM_JOBS:-none} ${CARGO_BUILD_JOBS:-none} ${CMAKE_BUILD_PARALLEL_LEVEL:-none}" >> "$EOM_BUILD_DIR/runs"
