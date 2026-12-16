@@ -646,7 +646,16 @@ impl Engine {
         };
         let (pipeline, findings, runnable) = check_pipeline(&rules, &config, &name, &src, &ctx)?;
         let mut notes = Vec::new();
-        if rules.source == snapshot::Source::WorkingTree {
+        let eom_rel = ctx
+            .eom_dir
+            .strip_prefix(&top)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| EOM_DIR.to_string());
+        // A repository that keeps eom/ out of git on purpose has nothing to
+        // commit: its items always run on the working tree's rules.
+        if rules.source == snapshot::Source::WorkingTree
+            && !crate::project::eom_kept_out_of_git(&ctx.repo, &eom_rel)
+        {
             notes.push(format!(
                 "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
             ));
