@@ -62,7 +62,7 @@ A person step's results may not reuse these names.
 
 ### `$return`
 
-A route to `$return` sends the item back to the step that sent it to the current step. It is for person steps that several steps lead into, like a shared `needs-attention`: `retry: $return` runs again whichever step failed. When two or more steps lead into a person step, its `retry` and `allow_finding` must route to `$return` (`return-required`).
+A route to `$return` sends the item back to the step that sent it to the current step. It is for person steps that several steps lead into, like a shared `needs-attention`: `retry: $return` runs again whichever step failed. When an agent step's commit and verify job itself failed (it timed out, died, or its setup broke on something the item didn't change), `retry` runs those checks again on the work the worker submitted, without a new worker, and the item moves on by the worker's answer once they pass; `rework` is the way back to a worker. When two or more steps lead into a person step, its `retry` and `allow_finding` must route to `$return` (`return-required`).
 
 ### Loops: attempts and cycles
 

@@ -294,14 +294,31 @@ fn next_asks_a_claude_session_with_no_monitor_to_start_one_then_says_none_runs()
     assert_eq!(v["monitor"]["running"], false, "{v}");
     let start = &v["monitor"]["start"];
     assert_eq!(start["tool"], "Monitor", "{v}");
-    assert_eq!(start["persistent"], true, "{v}");
+    // The Monitor tool has no `persistent` and ends a watch after 30
+    // minutes at most: the call gives that deadline, and `eom wait` stops
+    // itself a minute inside it.
+    assert!(start.get("persistent").is_none(), "{v}");
+    assert_eq!(start["timeout_ms"], 30 * 60_000, "{v}");
+    assert_eq!(
+        start["timeout_ms"].as_u64().unwrap(),
+        eom::listen::MONITOR_TIMEOUT_MS
+    );
     assert_eq!(start["description"], eom::listen::MONITOR_DESCRIPTION);
     let command = start["command"].as_str().unwrap();
-    assert!(command.ends_with(" wait"), "{command}");
+    assert!(
+        command.ends_with(&format!(
+            " wait --stop-after-secs {}",
+            eom::listen::MONITOR_STOP_AFTER_SECS
+        )),
+        "{command}"
+    );
     let rule = v["rule"].as_str().unwrap();
     assert!(
         rule.starts_with("No EO Mini monitor runs in this session")
             && rule.contains("Monitor tool")
+            && rule.contains("timeout_ms")
+            && rule.contains("start it again")
+            && !rule.contains("persistent")
             && rule.contains("eom timer install"),
         "{v}"
     );
@@ -352,6 +369,65 @@ fn next_asks_a_claude_session_with_no_monitor_to_start_one_then_says_none_runs()
         !v["rule"].as_str().unwrap().contains("No EO Mini monitor"),
         "{v}"
     );
+
+    // Claude Code ends the watch at its deadline: once it's gone, next
+    // asks to start it again, not to give up on it.
+    drop(_wait);
+    eventually("the monitor to go", || {
+        let (v, _) = c.call("project_status", json!({}));
+        v["listeners"].as_array().unwrap().is_empty()
+    });
+    let (v, _) = c.call("next", json!({}));
+    assert!(WAITING.contains(&v["kind"].as_str().unwrap()), "{v}");
+    assert_eq!(v["monitor"]["start"]["tool"], "Monitor", "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(
+        rule.starts_with("No EO Mini monitor runs in this session")
+            && !rule.contains("Don't start another"),
+        "{v}"
+    );
+}
+
+/// The Monitor tool ends every watch by its deadline (30 minutes at most),
+/// so the `eom wait` it starts runs with `--stop-after-secs`: it stops by
+/// itself before that, ends its listener at once, and its last line asks
+/// the session to start it again.
+#[test]
+fn eom_wait_with_a_stop_after_ends_itself_with_a_line_to_start_it_again() {
+    let repo = Repo::new(&[]);
+    let s = Session::start();
+    let mut cmd = Command::new(eom_bin());
+    cmd.arg("mcp").env("EOM_HOST_PID", s.pid().to_string());
+    let mut c = Client::spawn(cmd, &repo.dir, "claude-code");
+    let (v, err) = c.call("project_status", json!({}));
+    assert!(!err, "{v}");
+
+    let mut wait = Command::new(eom_bin())
+        .args(["wait", "--round-ms", "100", "--stop-after-secs", "2"])
+        .env("EOM_HOST_PID", s.pid().to_string())
+        .current_dir(&repo.dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = lines_of(&mut wait);
+    eventually("the monitor to register", || {
+        let (v, _) = c.call("project_status", json!({}));
+        !v["listeners"].as_array().unwrap().is_empty()
+    });
+    let line = lines
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the restart line");
+    assert_eq!(line, eom::listen::MONITOR_RESTART_LINE);
+    assert!(
+        line.starts_with("EO Mini:") && line.contains("Start it again"),
+        "{line}"
+    );
+    let status = wait.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    // Its listener ended with it, so next asks for a new one straight away.
+    let (v, _) = c.call("project_status", json!({}));
+    assert!(v["listeners"].as_array().unwrap().is_empty(), "{v}");
+    assert!(lines.recv_timeout(Duration::from_secs(1)).is_err());
 }
 
 #[test]
@@ -359,10 +435,10 @@ fn the_monitor_command_names_the_binary_and_a_named_project() {
     let bin = std::path::Path::new("/opt/it's here/eom");
     assert_eq!(
         eom::listen::wait_command(bin, None),
-        "'/opt/it'\\''s here/eom' wait"
+        "'/opt/it'\\''s here/eom' wait --stop-after-secs 1740"
     );
     assert_eq!(
         eom::listen::wait_command(bin, Some("web")),
-        "EOM_PROJECT='web' '/opt/it'\\''s here/eom' wait"
+        "EOM_PROJECT='web' '/opt/it'\\''s here/eom' wait --stop-after-secs 1740"
     );
 }

@@ -108,12 +108,9 @@ mod tests {
 
     #[test]
     fn the_log_is_redacted_capped_and_quoted() {
-        // Removed when the test ends, whether it passes or fails.
-        let dir = tempfile::Builder::new()
-            .prefix("eom-runlog-")
-            .tempdir()
-            .unwrap();
-        let path = dir.path().join("j.script.log");
+        // Its own folder, removed even when an assertion fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("j.script.log");
         append(&path, "token hunter2 here", &["hunter2".to_string()]);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("hunter2"), "{text}");

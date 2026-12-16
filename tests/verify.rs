@@ -808,3 +808,135 @@ fn init_tries_the_tests_under_the_sandbox() {
     let worktrees = git(&dir, &["worktree", "list"]);
     assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
 }
+
+/// A verify setup that breaks until `setup-ok` exists in the repository's
+/// git folder, as a full disk would: a failure the item didn't cause, so the
+/// check run itself fails rather than the checks.
+const BROKEN_SETUP: &str = r#"test -e "$(git rev-parse --git-common-dir)/setup-ok" || { echo "no space left on device"; exit 1; }
+"#;
+
+fn broken_setup_project() -> Repo {
+    Repo::with(
+        &[("vsetup.sh", BROKEN_SETUP), ("test.sh", "echo all good\n")],
+        |c| {
+            c.verify.setup = Some("sh vsetup.sh".into());
+            c.test_cmd = Some("sh test.sh".into());
+        },
+    )
+}
+
+/// The item's implement orders, by state.
+fn implement_orders(engine: &eom::engine::Engine, key: &str) -> Vec<String> {
+    let mut stmt = engine
+        .store
+        .conn()
+        .prepare(
+            "SELECT state FROM orders WHERE step = 'implement'
+             AND item_id = (SELECT id FROM items WHERE key = ?1) ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([key], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A worker submits work whose check run then fails on the broken setup.
+/// Returns the item and the commit the run made.
+fn a_failed_check_run(
+    repo: &Repo,
+    engine: &eom::engine::Engine,
+    driver: &Driver,
+) -> (String, String) {
+    let key = create(engine, driver, "Add a");
+    wait_for_step(engine, &key, "implement");
+    let wt = repo.worktree(&key);
+    let tok = lease(engine, driver, &key, "implement");
+    std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+    done(engine, &tok, "Add a");
+    wait_for_step(engine, &key, "needs-attention");
+    let (kind, result, payload) = latest(engine, &key);
+    assert_eq!(result, "failed", "{kind} {payload}");
+    assert!(
+        payload.to_string().contains("no space left on device"),
+        "{payload}"
+    );
+    assert_eq!(implement_orders(engine, &key), ["submitted"]);
+    (key, git(&wt, &["rev-parse", "HEAD"]))
+}
+
+#[test]
+fn retry_after_a_failed_check_run_runs_the_checks_again() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, committed) = a_failed_check_run(&repo, &engine, &driver);
+
+    std::fs::write(repo.dir.join(".git/setup-ok"), "").unwrap();
+    decide(&engine, &key, "retry");
+    // No new worker: the checks run again on the submitted work, and the
+    // item moves on by the worker's own answer.
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+    assert_eq!(
+        engine.item(&key).unwrap().last_verified_commit.as_deref(),
+        Some(committed.as_str())
+    );
+    let ev = events(&engine, &key);
+    assert!(
+        ev.iter()
+            .any(|(k, d)| k == "rechecking" && d["step"] == "implement"),
+        "{ev:#?}"
+    );
+    let tok = lease(&engine, &driver, &key, "review");
+    assert!(!tok.is_empty());
+}
+
+#[test]
+fn the_drivers_retry_after_a_failed_check_run_runs_the_checks_again() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, committed) = a_failed_check_run(&repo, &engine, &driver);
+
+    let v = driver.next(&engine, &key);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    let offered = v["agent_may_decide"]["results"].to_string();
+    assert!(offered.contains("retry"), "{v}");
+    std::fs::write(repo.dir.join(".git/setup-ok"), "").unwrap();
+    engine
+        .agent_decide(
+            v["decision_id"].as_str().unwrap(),
+            "retry",
+            "The disk filled up; the work itself looks fine.",
+            Some(&driver.id),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+    assert_eq!(
+        engine.item(&key).unwrap().last_verified_commit.as_deref(),
+        Some(committed.as_str())
+    );
+}
+
+#[test]
+fn checks_that_fail_again_on_retry_go_to_the_worker() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, _) = a_failed_check_run(&repo, &engine, &driver);
+
+    // The rerun breaks the same way: the person hears it again, still
+    // without a new worker.
+    decide(&engine, &key, "retry");
+    wait_for_step(&engine, &key, "needs-attention");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+
+    // Rework is the way back to a worker, who keeps the earlier work.
+    decide(&engine, &key, "rework");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    assert!(!tok.is_empty());
+    assert!(repo.worktree(&key).join("a.txt").is_file());
+}
