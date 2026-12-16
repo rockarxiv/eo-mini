@@ -114,6 +114,11 @@ pub struct RemoteInput {
     /// haven't said yet; empty when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// The title for a new pull request: the item's outside ticket, or else
+    /// its key, then its title (`pr_description::title`). Empty from an
+    /// older `eom`: the item's title alone.
+    #[serde(default)]
+    pub title: String,
     /// The description for a new pull request: what changed, why and how
     /// it was tested (`pr_description`), or the item's text.
     #[serde(default)]

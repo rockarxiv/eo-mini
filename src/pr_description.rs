@@ -1,9 +1,38 @@
 //! The description of the pull request EO Mini opens for an item: what
 //! changed, why, and how it was tested, from what the item's workers and
 //! checks recorded, rather than the item's raw text (which goes last, folded
-//! away). `eom:publish` adds its own footer and marker after it.
+//! away). `eom:publish` adds its own footer and marker after it. The PR's
+//! title starts with the item's reference: its outside ticket when it has
+//! one, else EO Mini's own key.
 
 use serde_json::Value;
+
+/// What the item is called outside EO Mini: its outside ticket (a Jira key,
+/// say) when one is set, else its own key.
+pub fn reference<'a>(ticket: Option<&'a str>, key: &'a str) -> &'a str {
+    match ticket.map(str::trim) {
+        Some(t) if !t.is_empty() => t,
+        _ => key,
+    }
+}
+
+/// The item's PR title: `<reference>: <title>`, unless the title already
+/// starts with the reference.
+pub fn title(title: &str, reference: &str) -> String {
+    let title = title.trim();
+    let starts = title
+        .get(..reference.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(reference))
+        && !title[reference.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric());
+    if starts || reference.is_empty() {
+        title.to_string()
+    } else {
+        format!("{reference}: {title}")
+    }
+}
 
 /// The most of one piece (a commit message, the notes, a summary, the
 /// item's text) put in the description; GitHub caps a body at 65,536 characters.
@@ -12,8 +41,9 @@ const PIECE_LIMIT: usize = 8000;
 /// What stands in for a piece the secret scan flags.
 const LEFT_OUT: &str = "(Left out: it looks like it holds a secret.)";
 
-/// The description for an item's new PR, from its title, its text, the
-/// commit it publishes and the payloads of its entries, oldest first.
+/// The description for an item's new PR, from its title, its text, its
+/// reference (see [`reference`]), the commit it publishes and the payloads
+/// of its entries, oldest first.
 ///
 /// The implementer's answers carry `commit_message`, `notes` and the
 /// `verification` EO Mini ran on their commit; a reviewer's approval carries
@@ -22,7 +52,7 @@ const LEFT_OUT: &str = "(Left out: it looks like it holds a secret.)";
 pub fn describe(
     title: &str,
     body: &str,
-    key: &str,
+    reference: &str,
     last_verified: Option<&str>,
     payloads: &[Value],
 ) -> String {
@@ -67,7 +97,7 @@ pub fn describe(
     out.push_str(&piece(title.trim()));
     out.push('\n');
     if !body.trim().is_empty() {
-        out.push_str(&format!("\nThe request ({key}) is at the end.\n"));
+        out.push_str(&format!("\nThe request ({reference}) is at the end.\n"));
     }
 
     // The checks on the commit this PR carries: the newest verification
@@ -138,7 +168,7 @@ pub fn describe(
 
     if !body.trim().is_empty() {
         out.push_str(&format!(
-            "\n<details>\n<summary>The request ({key})</summary>\n\n{}\n\n</details>\n",
+            "\n<details>\n<summary>The request ({reference})</summary>\n\n{}\n\n</details>\n",
             piece(body.trim())
         ));
     }
@@ -272,5 +302,31 @@ mod tests {
         let d = describe("T", "", "APP-3", Some("aaa"), &payloads);
         assert!(!d.contains("ghp_"), "{d}");
         assert!(d.contains(LEFT_OUT), "{d}");
+    }
+
+    #[test]
+    fn the_title_starts_with_the_ticket_or_else_the_key() {
+        assert_eq!(reference(Some("PROJ-123"), "EOMINI-5"), "PROJ-123");
+        assert_eq!(reference(Some("  "), "EOMINI-5"), "EOMINI-5");
+        assert_eq!(reference(None, "EOMINI-5"), "EOMINI-5");
+        assert_eq!(
+            title(" Add a greeting ", "PROJ-123"),
+            "PROJ-123: Add a greeting"
+        );
+        // Not twice, whatever the case or what follows it.
+        assert_eq!(
+            title("PROJ-123: Add a greeting", "PROJ-123"),
+            "PROJ-123: Add a greeting"
+        );
+        assert_eq!(
+            title("proj-123 Add a greeting", "PROJ-123"),
+            "proj-123 Add a greeting"
+        );
+        assert_eq!(title("PROJ-123", "PROJ-123"), "PROJ-123");
+        // A longer key that only starts the same way is another one.
+        assert_eq!(
+            title("PROJ-1234 fix", "PROJ-123"),
+            "PROJ-123: PROJ-1234 fix"
+        );
     }
 }

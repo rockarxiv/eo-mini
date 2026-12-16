@@ -234,7 +234,8 @@ fn an_item_opens_a_draft_pr_and_later_laps_push_to_it() {
     assert_eq!(pr["draft"], true, "{pr}");
     assert_eq!(pr["head"], branch.as_str(), "{pr}");
     assert_eq!(pr["base"], "main", "{pr}");
-    assert_eq!(pr["title"], "Add a greeting", "{pr}");
+    // The title starts with the item's key, as it has no outside ticket.
+    assert_eq!(pr["title"], format!("{key}: Add a greeting"), "{pr}");
     let body = pr["body"].as_str().unwrap();
     // It describes the change from the work: the implementer's commit
     // message, the checks EO Mini ran on the pushed commit and the review,
@@ -244,6 +245,10 @@ fn an_item_opens_a_draft_pr_and_later_laps_push_to_it() {
         "{body}"
     );
     assert!(body.contains("## Why"), "{body}");
+    assert!(
+        body.contains(&format!("The request ({key}) is at the end.")),
+        "{body}"
+    );
     assert!(body.contains("## How it was tested"), "{body}");
     assert!(
         body.contains(&format!(
@@ -318,6 +323,45 @@ fn an_item_opens_a_draft_pr_and_later_laps_push_to_it() {
     wait_for_step(&engine, &key, "look");
     let (_, result, payload) = latest(&engine, &key);
     assert_eq!(result, "pushed", "{payload}");
+}
+
+#[test]
+fn an_items_outside_ticket_starts_its_pr_title() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = engine
+        .create_item(&NewItem {
+            title: "Add a greeting".into(),
+            body: "Add a greeting, please.".into(),
+            pipeline: Some("pr".into()),
+            ticket: Some("PROJ-123".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(&engine, &key, "implement");
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    let pr = gh.pr(1);
+    assert_eq!(pr["title"], "PROJ-123: Add a greeting", "{pr}");
+    let body = pr["body"].as_str().unwrap();
+    assert!(
+        body.contains("The request (PROJ-123) is at the end."),
+        "{body}"
+    );
+    assert!(
+        body.contains("<summary>The request (PROJ-123)</summary>"),
+        "{body}"
+    );
 }
 
 #[test]

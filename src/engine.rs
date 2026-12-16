@@ -1662,6 +1662,7 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
+            title: crate::pr_description::title(&item.title, Self::reference(item)),
             body: self.pr_description(item)?,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
@@ -1678,6 +1679,12 @@ impl Engine {
         })
     }
 
+    /// What the item is called outside EO Mini: its outside ticket, or else
+    /// its key.
+    fn reference(item: &Item) -> &str {
+        crate::pr_description::reference(item.ticket.as_deref(), &item.key)
+    }
+
     /// The description for the item's new PR: what changed, why and how it
     /// was tested, from its entries (see `pr_description`).
     fn pr_description(&self, item: &Item) -> Result<String> {
@@ -1692,7 +1699,7 @@ impl Engine {
         Ok(crate::pr_description::describe(
             &item.title,
             &item.body,
-            &item.key,
+            Self::reference(item),
             item.last_verified_commit.as_deref(),
             &payloads,
         ))
