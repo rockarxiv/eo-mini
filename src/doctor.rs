@@ -595,7 +595,11 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         .strip_prefix(&p.repo.toplevel)
         .map(|r| r.to_string_lossy().to_string())
         .unwrap_or_else(|_| EOM_DIR.to_string());
-    if !p.repo.is_tracked(&format!("{rel}/project.yaml")) {
+    if crate::project::eom_kept_out_of_git(&p.repo, &rel) {
+        checks.push(ok(
+            "eom/ is kept out of git on purpose (ignored), so items take their rules from the working tree",
+        ));
+    } else if !p.repo.is_tracked(&format!("{rel}/project.yaml")) {
         checks.push(warn(
             "eom/ isn't committed yet, so items would take their rules from the working tree",
             "Commit eom/.",

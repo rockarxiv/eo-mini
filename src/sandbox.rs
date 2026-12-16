@@ -3,13 +3,15 @@
 //! EO Mini runs the setup and test commands on code an agent wrote, outside
 //! the host's own sandbox. From phase 2 it runs them inside an OS sandbox:
 //! `bwrap` on Linux, `sandbox-exec` on macOS. Inside, the commands can write
-//! only to the verify checkout, a temporary folder, a home folder and build
-//! caches EO Mini owns (one set per project, in its data folder), never to the
-//! person's own caches. The person's home folder and EO Mini's data folder are
-//! hidden, except for what the commands need to read: the repository's git
-//! folder, the toolchains on `PATH`, and what `verify.read` lists. The
-//! environment is cut down to an allowlist, and the network is off unless the
-//! step asks for it (setup when it runs, tests when `verify.network` is set).
+//! only to the verify checkout, the item's build folder, a temporary folder, a
+//! home folder and build caches EO Mini owns (one set per project, in its data
+//! folder), never to the person's own caches. Build jobs are capped
+//! (`verify.jobs`), so a test build doesn't take the whole machine. The
+//! person's home folder and EO Mini's data folder are hidden, except for what
+//! the commands need to read: the repository's git folder, the toolchains on
+//! `PATH`, and what `verify.read` lists. The environment is cut down to an
+//! allowlist, and the network is off unless the step asks for it (setup when
+//! it runs, tests when `verify.network` is set).
 //!
 //! Windows has no sandbox yet: there the commands run as they are, with
 //! everything the person's account can reach, and `eom doctor` warns about it.
@@ -155,6 +157,73 @@ pub struct Settings<'a> {
     pub caches: &'a [String],
     pub env: &'a [String],
     pub read: &'a [PathBuf],
+    /// The item's build folder, writable (`verify.reuse_build`).
+    pub build: Option<&'a Path>,
+    /// The most build jobs at once; `None` for no limit (`verify.jobs`).
+    pub jobs: Option<u32>,
+}
+
+/// The item's build folder, beside its verify checkout: `<KEY>.build` for
+/// `verify/<KEY>`. Check runs on the item reuse it (`verify.reuse_build`),
+/// so only its first one builds from cold. It's the item's own, never shared
+/// with another item, so one item's code can't leave anything in it for
+/// another item's checks; it's emptied whenever the checkout is made anew,
+/// and it goes when the checkout does.
+pub fn build_dir(checkout: &Path) -> PathBuf {
+    let mut name = checkout
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".build");
+    checkout.with_file_name(name)
+}
+
+/// How many build jobs a check run gets when `verify.jobs` isn't set: half
+/// the machine's CPUs, at least one, so a test build's compilers and linkers
+/// leave room for everything else.
+pub fn default_jobs() -> u32 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).max(1) as u32
+}
+
+/// `verify.jobs` as a check run uses it: `None` (unset) is
+/// [`default_jobs`], 0 is no limit.
+pub fn resolve_jobs(jobs: Option<u32>) -> Option<u32> {
+    match jobs {
+        None => Some(default_jobs()),
+        Some(0) => None,
+        Some(n) => Some(n),
+    }
+}
+
+/// The variables that cap build jobs. A value the person passes in
+/// themselves, through `verify.env`, wins.
+pub const JOBS_ENV: &[&str] = &["EOM_JOBS", "CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL"];
+
+/// The environment for the build folder and the job limit: `EOM_BUILD_DIR`
+/// and `CARGO_TARGET_DIR` (its `cargo` folder), and each of [`JOBS_ENV`].
+/// Returns the variables and the folders the commands must be able to write.
+pub fn build_env(build: Option<&Path>, jobs: Option<u32>) -> (Vec<(String, String)>, Vec<PathBuf>) {
+    let mut env = Vec::new();
+    let mut writable = Vec::new();
+    if let Some(b) = build {
+        let cargo = b.join("cargo");
+        env.push(("EOM_BUILD_DIR".to_string(), b.to_string_lossy().to_string()));
+        env.push((
+            "CARGO_TARGET_DIR".to_string(),
+            cargo.to_string_lossy().to_string(),
+        ));
+        writable.push(b.to_path_buf());
+        writable.push(cargo);
+    }
+    if let Some(n) = jobs {
+        for var in JOBS_ENV {
+            env.push((var.to_string(), n.to_string()));
+        }
+    }
+    (env, writable)
 }
 
 /// Builds the spec for a setup or test command in `workdir` (a verify
@@ -221,6 +290,17 @@ pub fn spec(
     for (k, v) in extra_env {
         set(k, v.clone());
     }
+    let (build_vars, build_dirs) = build_env(settings.build, settings.jobs);
+    for (k, v) in build_vars {
+        let passed_in = JOBS_ENV.contains(&k.as_str())
+            && settings.env.iter().any(|e| e == &k)
+            && env.iter().any(|(n, _)| n == &k);
+        if !passed_in {
+            env.retain(|(n, _)| n != &k);
+            env.push((k, v));
+        }
+    }
+    writable.extend(build_dirs);
 
     let mut hidden: Vec<PathBuf> = Vec::new();
     if let Some(h) = &home {
@@ -478,7 +558,7 @@ pub fn blocked_by(output: &str, network: bool) -> Option<&'static str> {
     }
     if output.contains("Read-only file system") {
         return Some(
-            "the command tried to write outside the folders the verify sandbox allows (the checkout, its temporary folder and EO Mini's caches). If a build tool needs a cache, list it under `verify.caches` in eom/project.yaml",
+            "the command tried to write outside the folders the verify sandbox allows (the checkout, its build and temporary folders and EO Mini's caches). If a build tool needs a cache, list it under `verify.caches` in eom/project.yaml",
         );
     }
     None
@@ -547,6 +627,78 @@ mod tests {
         assert_eq!(get("EOM_ITEM").as_deref(), Some("APP-1"));
         assert!(s.writable.contains(&data.join("caches/cargo")));
         assert!(s.hidden.contains(&data));
+    }
+
+    #[test]
+    fn the_build_folder_and_the_job_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let checkout = data.join("verify").join("APP-1");
+        let build = build_dir(&checkout);
+        assert_eq!(build, data.join("verify").join("APP-1.build"));
+        assert_ne!(build, build_dir(&data.join("verify").join("APP-2")));
+
+        assert_eq!(resolve_jobs(Some(0)), None);
+        assert_eq!(resolve_jobs(Some(4)), Some(4));
+        assert_eq!(resolve_jobs(None), Some(default_jobs()));
+        assert!(default_jobs() >= 1);
+
+        let dirs = Dirs::new(&data, "APP-1");
+        let make = |env: &[String], jobs: Option<u32>| {
+            spec(
+                &checkout,
+                tmp.path(),
+                &data,
+                &dirs,
+                &Settings {
+                    env,
+                    build: Some(&build),
+                    jobs,
+                    ..Settings::default()
+                },
+                false,
+                &[],
+            )
+        };
+        let s = make(&[], Some(3));
+        let get = |s: &Spec, k: &str| s.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get(&s, "EOM_BUILD_DIR").unwrap(), build.to_string_lossy());
+        assert_eq!(
+            get(&s, "CARGO_TARGET_DIR").unwrap(),
+            build.join("cargo").to_string_lossy()
+        );
+        for var in JOBS_ENV {
+            assert_eq!(get(&s, var).as_deref(), Some("3"), "{var}");
+        }
+        assert!(s.writable.contains(&build));
+        assert!(s.writable.contains(&build.join("cargo")));
+        // Each variable is set once.
+        assert_eq!(s.env.iter().filter(|(k, _)| k == "EOM_JOBS").count(), 1);
+
+        // No limit, no build folder: none of it is set.
+        let none = spec(
+            &checkout,
+            tmp.path(),
+            &data,
+            &dirs,
+            &Settings::default(),
+            false,
+            &[],
+        );
+        for var in JOBS_ENV
+            .iter()
+            .chain(&["EOM_BUILD_DIR", "CARGO_TARGET_DIR"])
+        {
+            assert!(get(&none, var).is_none(), "{var}");
+        }
+
+        // A limit the person passes in through `verify.env` wins.
+        // SAFETY: no other test reads this variable.
+        unsafe { std::env::set_var("CMAKE_BUILD_PARALLEL_LEVEL", "7") };
+        let s = make(&["CMAKE_BUILD_PARALLEL_LEVEL".to_string()], Some(3));
+        unsafe { std::env::remove_var("CMAKE_BUILD_PARALLEL_LEVEL") };
+        assert_eq!(get(&s, "CMAKE_BUILD_PARALLEL_LEVEL").as_deref(), Some("7"));
+        assert_eq!(get(&s, "CARGO_BUILD_JOBS").as_deref(), Some("3"));
     }
 
     #[test]

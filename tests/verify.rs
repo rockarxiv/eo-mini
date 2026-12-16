@@ -26,6 +26,8 @@ echo "${EOM_VERIFY:-0}:$EOM_ITEM" >> "$log"
 "#;
 const TEST: &str = r#"test -f node_modules/dep/index.js || { echo "node_modules is missing"; exit 1; }
 if [ -e FAIL ]; then echo "the FAIL file is present"; exit 1; fi
+# Each run leaves a line in the item's build folder, with its job limit.
+if [ -n "${EOM_BUILD_DIR:-}" ]; then echo "$EOM_JOBS $CARGO_BUILD_JOBS" >> "$EOM_BUILD_DIR/runs"; fi
 echo "all good"
 "#;
 
@@ -108,6 +110,12 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
     assert_eq!(verify_runs(&a), 1, "{:?}", setup_log(&repo));
     let (checkout, _) = engine.verify_paths(&a);
     assert!(checkout.join("node_modules/dep/index.js").is_file());
+    // The tests built in the item's own build folder, beside the checkout,
+    // with build jobs capped at half the machine's CPUs.
+    let build = eom::sandbox::build_dir(&checkout);
+    let jobs = eom::sandbox::default_jobs();
+    let runs = || std::fs::read_to_string(build.join("runs")).unwrap_or_default();
+    assert_eq!(runs(), format!("{jobs} {jobs}\n"));
 
     // Back to implement: the same checkout keeps node_modules and skips setup.
     let tok = lease(&engine, &driver, &a, "review");
@@ -122,6 +130,8 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
     done(&engine, &tok, "Say hello");
     wait_for_step(&engine, &a, "review");
     assert_eq!(verify_runs(&a), 1, "{:?}", setup_log(&repo));
+    // The second run reused the build folder.
+    assert_eq!(runs().lines().count(), 2, "{}", runs());
     assert_ne!(
         engine.item(&a).unwrap().last_verified_commit.unwrap(),
         commit
@@ -154,6 +164,16 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
     wait_for_step(&engine, &b, "review");
     assert_eq!(verify_runs(&b), 1, "{:?}", setup_log(&repo));
     assert_ne!(engine.verify_paths(&a).0, engine.verify_paths(&b).0);
+    // And its own build folder: an item never builds in another's.
+    let b_build = eom::sandbox::build_dir(&engine.verify_paths(&b).0);
+    assert_eq!(
+        std::fs::read_to_string(b_build.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(runs().lines().count(), 3, "{}", runs());
 
     // Approving ends the item; the verify checkout goes with the worktree.
     let tok = lease(&engine, &driver, &a, "review");
@@ -162,9 +182,91 @@ fn a_node_project_passes_and_each_verify_checkout_sets_itself_up() {
         .unwrap();
     eventually("the cleanup", || {
         let _ = engine.tick();
-        !wt.exists() && !checkout.exists()
+        !wt.exists() && !checkout.exists() && !build.exists()
     });
     wait_for_jobs(&engine, &a);
+}
+
+/// What a check run wrote to the item's build folder, and whether it ran
+/// with a build folder at all.
+const BUILD_TEST: &str = r#"if [ -z "${EOM_BUILD_DIR:-}" ]; then echo none > "$EOM_WORKTREE/no-build-dir"; exit 0; fi
+case "$CARGO_TARGET_DIR" in "$EOM_BUILD_DIR"/*) ;; *) echo "CARGO_TARGET_DIR is $CARGO_TARGET_DIR"; exit 1;; esac
+if [ -e "$EOM_BUILD_DIR/stale" ]; then echo "an earlier checkout's build is still there"; exit 1; fi
+touch "$CARGO_TARGET_DIR/built"
+echo "${EOM_JOBS:-none} ${CARGO_BUILD_JOBS:-none} ${CMAKE_BUILD_PARALLEL_LEVEL:-none}" >> "$EOM_BUILD_DIR/runs"
+"#;
+
+/// Sends the item back from review and submits one more change.
+fn once_more(engine: &eom::engine::Engine, driver: &Driver, repo: &Repo, key: &str, n: u32) {
+    let tok = lease(engine, driver, key, "review");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "changes_requested", "summary": "More.", "changes": ["More"] }),
+        )
+        .unwrap();
+    let tok = lease(engine, driver, key, "implement");
+    std::fs::write(repo.worktree(key).join("n.txt"), format!("{n}\n")).unwrap();
+    done(engine, &tok, &format!("Change {n}"));
+    wait_for_step(engine, key, "review");
+}
+
+#[test]
+fn a_new_verify_checkout_starts_with_an_empty_build_folder() {
+    let repo = Repo::with(&[("build.sh", BUILD_TEST)], |c| {
+        c.test_cmd = Some("sh build.sh".into());
+        c.verify.jobs = Some(3);
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Build twice");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("n.txt"), "0\n").unwrap();
+    done(&engine, &tok, "Change 0");
+    wait_for_step(&engine, &key, "review");
+    let (checkout, _) = engine.verify_paths(&key);
+    let build = eom::sandbox::build_dir(&checkout);
+    assert!(build.join("cargo/built").is_file());
+    let runs = || std::fs::read_to_string(build.join("runs")).unwrap_or_default();
+    // `verify.jobs` sets each tool's limit.
+    assert_eq!(runs(), "3 3 3\n");
+
+    // The same checkout keeps what it built.
+    once_more(&engine, &driver, &repo, &key, 1);
+    assert_eq!(runs().lines().count(), 2, "{}", runs());
+
+    // A checkout made anew can't use what was built for the old one.
+    std::fs::write(build.join("stale"), "").unwrap();
+    std::fs::remove_dir_all(&checkout).unwrap();
+    once_more(&engine, &driver, &repo, &key, 2);
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "handoff", "{payload}");
+    assert!(!build.join("stale").exists());
+    assert_eq!(runs(), "3 3 3\n");
+}
+
+#[test]
+fn reuse_build_off_builds_in_the_checkout_and_jobs_0_sets_no_limit() {
+    let repo = Repo::with(&[("build.sh", BUILD_TEST)], |c| {
+        c.test_cmd = Some(
+            "sh build.sh && test \"${EOM_JOBS:-none}\" = none || { echo \"EOM_JOBS is set\"; exit 1; }"
+                .into(),
+        );
+        c.verify.reuse_build = false;
+        c.verify.jobs = Some(0);
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "No build folder");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("n.txt"), "0\n").unwrap();
+    done(&engine, &tok, "Change 0");
+    wait_for_step(&engine, &key, "review");
+    let (checkout, _) = engine.verify_paths(&key);
+    assert!(!eom::sandbox::build_dir(&checkout).exists());
+    assert!(checkout.join("no-build-dir").is_file());
 }
 
 #[test]
@@ -705,4 +807,136 @@ fn init_tries_the_tests_under_the_sandbox() {
     // The dry run leaves no checkout behind.
     let worktrees = git(&dir, &["worktree", "list"]);
     assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+}
+
+/// A verify setup that breaks until `setup-ok` exists in the repository's
+/// git folder, as a full disk would: a failure the item didn't cause, so the
+/// check run itself fails rather than the checks.
+const BROKEN_SETUP: &str = r#"test -e "$(git rev-parse --git-common-dir)/setup-ok" || { echo "no space left on device"; exit 1; }
+"#;
+
+fn broken_setup_project() -> Repo {
+    Repo::with(
+        &[("vsetup.sh", BROKEN_SETUP), ("test.sh", "echo all good\n")],
+        |c| {
+            c.verify.setup = Some("sh vsetup.sh".into());
+            c.test_cmd = Some("sh test.sh".into());
+        },
+    )
+}
+
+/// The item's implement orders, by state.
+fn implement_orders(engine: &eom::engine::Engine, key: &str) -> Vec<String> {
+    let mut stmt = engine
+        .store
+        .conn()
+        .prepare(
+            "SELECT state FROM orders WHERE step = 'implement'
+             AND item_id = (SELECT id FROM items WHERE key = ?1) ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([key], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A worker submits work whose check run then fails on the broken setup.
+/// Returns the item and the commit the run made.
+fn a_failed_check_run(
+    repo: &Repo,
+    engine: &eom::engine::Engine,
+    driver: &Driver,
+) -> (String, String) {
+    let key = create(engine, driver, "Add a");
+    wait_for_step(engine, &key, "implement");
+    let wt = repo.worktree(&key);
+    let tok = lease(engine, driver, &key, "implement");
+    std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+    done(engine, &tok, "Add a");
+    wait_for_step(engine, &key, "needs-attention");
+    let (kind, result, payload) = latest(engine, &key);
+    assert_eq!(result, "failed", "{kind} {payload}");
+    assert!(
+        payload.to_string().contains("no space left on device"),
+        "{payload}"
+    );
+    assert_eq!(implement_orders(engine, &key), ["submitted"]);
+    (key, git(&wt, &["rev-parse", "HEAD"]))
+}
+
+#[test]
+fn retry_after_a_failed_check_run_runs_the_checks_again() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, committed) = a_failed_check_run(&repo, &engine, &driver);
+
+    std::fs::write(repo.dir.join(".git/setup-ok"), "").unwrap();
+    decide(&engine, &key, "retry");
+    // No new worker: the checks run again on the submitted work, and the
+    // item moves on by the worker's own answer.
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+    assert_eq!(
+        engine.item(&key).unwrap().last_verified_commit.as_deref(),
+        Some(committed.as_str())
+    );
+    let ev = events(&engine, &key);
+    assert!(
+        ev.iter()
+            .any(|(k, d)| k == "rechecking" && d["step"] == "implement"),
+        "{ev:#?}"
+    );
+    let tok = lease(&engine, &driver, &key, "review");
+    assert!(!tok.is_empty());
+}
+
+#[test]
+fn the_drivers_retry_after_a_failed_check_run_runs_the_checks_again() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, committed) = a_failed_check_run(&repo, &engine, &driver);
+
+    let v = driver.next(&engine, &key);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    let offered = v["agent_may_decide"]["results"].to_string();
+    assert!(offered.contains("retry"), "{v}");
+    std::fs::write(repo.dir.join(".git/setup-ok"), "").unwrap();
+    engine
+        .agent_decide(
+            v["decision_id"].as_str().unwrap(),
+            "retry",
+            "The disk filled up; the work itself looks fine.",
+            Some(&driver.id),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "review");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+    assert_eq!(
+        engine.item(&key).unwrap().last_verified_commit.as_deref(),
+        Some(committed.as_str())
+    );
+}
+
+#[test]
+fn checks_that_fail_again_on_retry_go_to_the_worker() {
+    let repo = broken_setup_project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, _) = a_failed_check_run(&repo, &engine, &driver);
+
+    // The rerun breaks the same way: the person hears it again, still
+    // without a new worker.
+    decide(&engine, &key, "retry");
+    wait_for_step(&engine, &key, "needs-attention");
+    assert_eq!(implement_orders(&engine, &key), ["submitted", "submitted"]);
+
+    // Rework is the way back to a worker, who keeps the earlier work.
+    decide(&engine, &key, "rework");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    assert!(!tok.is_empty());
+    assert!(repo.worktree(&key).join("a.txt").is_file());
 }

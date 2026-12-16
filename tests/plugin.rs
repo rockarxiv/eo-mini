@@ -144,6 +144,15 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
         skill.contains("Monitor tool") && skill.contains("monitor.start"),
         "the skill says how to start the monitor where Claude Code doesn't"
     );
+    // The Monitor tool has no `persistent` and ends a watch after 30
+    // minutes at most, so the skill gives `timeout_ms` and says to start it
+    // again each time it stops.
+    assert!(
+        skill.contains("`timeout_ms`")
+            && skill.contains("start it again")
+            && !skill.contains("persistent"),
+        "the skill says to re-arm the monitor and asks for no `persistent` field"
+    );
 }
 
 #[test]

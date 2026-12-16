@@ -67,6 +67,10 @@ const KEEP_BYTES: u64 = 4 << 20;
 /// Keeps a copy of a failed command's log in `logs/` beside it, named for
 /// the log and the time, so the next run can't overwrite it, and keeps only
 /// the newest [`KEEP_FAILED`] for that log name. Returns the copy's path.
+///
+/// A copy's number is never below one already kept for that log name, even
+/// when several copies land in the same millisecond or the clock steps back:
+/// a reused, older number would sort the new copy first and remove it at once.
 pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
     use std::io::{Seek, SeekFrom, Write};
     let dir = log.parent()?.join("logs");
@@ -74,32 +78,51 @@ pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
     fs::create_dir_all(&dir).ok()?;
     let mut from = fs::File::open(log).ok()?;
     let len = from.metadata().ok()?.len();
-    let mut at = crate::ids::now_ms();
+    let kept_copies = |dir: &Path| -> Option<Vec<(i64, PathBuf)>> {
+        let prefix = format!("{stem}.");
+        let mut copies: Vec<(i64, PathBuf)> = fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let at = name
+                    .strip_prefix(&prefix)?
+                    .strip_suffix(".log")?
+                    .parse()
+                    .ok()?;
+                Some((at, e.path()))
+            })
+            .collect();
+        copies.sort();
+        Some(copies)
+    };
+    let newest = kept_copies(&dir)?.last().map(|(at, _)| *at);
+    let mut at = match newest {
+        Some(n) => crate::ids::now_ms().max(n + 1),
+        None => crate::ids::now_ms(),
+    };
     let mut kept = dir.join(format!("{stem}.{at}.log"));
-    while kept.exists() {
-        at += 1;
-        kept = dir.join(format!("{stem}.{at}.log"));
-    }
-    let mut to = fs::File::create(&kept).ok()?;
+    // Another process may keep a copy of the same log at the same moment.
+    let mut to = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&kept)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                at += 1;
+                kept = dir.join(format!("{stem}.{at}.log"));
+            }
+            Err(_) => return None,
+        }
+    };
     if len > KEEP_BYTES {
         from.seek(SeekFrom::Start(len - KEEP_BYTES)).ok()?;
         writeln!(to, "[… the first {} bytes aren't kept]", len - KEEP_BYTES).ok()?;
     }
     std::io::copy(&mut from.take(KEEP_BYTES), &mut to).ok()?;
-    let mut olds: Vec<(i64, PathBuf)> = fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            let at = name
-                .strip_prefix(&format!("{stem}."))?
-                .strip_suffix(".log")?
-                .parse()
-                .ok()?;
-            Some((at, e.path()))
-        })
-        .collect();
-    olds.sort();
+    let olds = kept_copies(&dir)?;
     let extra = olds.len().saturating_sub(KEEP_FAILED);
     for (_, p) in olds.into_iter().take(extra) {
         let _ = fs::remove_file(p);
@@ -932,6 +955,13 @@ pub(crate) struct Runner<'a> {
     pub common_dir: PathBuf,
     pub key: String,
     pub sandbox: Option<(sandbox::Tool, &'a SandboxInput)>,
+    /// The item's build folder the commands build in (`verify.reuse_build`).
+    pub build: Option<PathBuf>,
+    /// The most build jobs at once; `None` for no limit (`verify.jobs`).
+    pub jobs: Option<u32>,
+    /// `verify.env`: the variables whose own value the commands get, a job
+    /// limit among them.
+    pub env: Vec<String>,
 }
 
 impl Runner<'_> {
@@ -953,6 +983,9 @@ impl Runner<'_> {
             common_dir: common_dir.to_path_buf(),
             key: key.to_string(),
             sandbox,
+            build: sb.build_dir.clone(),
+            jobs: sandbox::resolve_jobs(sb.jobs),
+            env: sb.env.clone(),
         })
     }
 
@@ -974,6 +1007,8 @@ impl Runner<'_> {
                         caches: &sb.caches,
                         env: &sb.env,
                         read: &sb.read,
+                        build: self.build.as_deref(),
+                        jobs: self.jobs,
                     },
                     network,
                     &extra,
@@ -985,6 +1020,36 @@ impl Runner<'_> {
                 c.current_dir(&self.checkout);
                 for (k, v) in &extra {
                     c.env(k, v);
+                }
+                // As in the sandbox, a job limit of the person's own wins
+                // only when `verify.env` names it.
+                let (vars, dirs) = sandbox::build_env(self.build.as_deref(), self.jobs);
+                for (k, v) in vars {
+                    let passed_in = sandbox::JOBS_ENV.contains(&k.as_str())
+                        && self.env.iter().any(|e| e == &k)
+                        && std::env::var_os(&k).is_some();
+                    if !passed_in {
+                        c.env(k, v);
+                    }
+                }
+                // With no limit or no build folder, ones from the
+                // environment EO Mini runs in don't count either, as in the
+                // sandbox, which doesn't pass them in.
+                let mut unset: Vec<&str> = Vec::new();
+                if self.jobs.is_none() {
+                    unset.extend(sandbox::JOBS_ENV);
+                }
+                if self.build.is_none() {
+                    unset.extend(["EOM_BUILD_DIR", "CARGO_TARGET_DIR"]);
+                }
+                for k in unset {
+                    if !self.env.iter().any(|e| e == k) {
+                        c.env_remove(k);
+                    }
+                }
+                for d in dirs {
+                    fs::create_dir_all(&d)
+                        .with_context(|| format!("can't create {}", d.display()))?;
                 }
                 c
             }
@@ -1111,6 +1176,15 @@ pub(crate) fn prepare_checkout(
     Ok((vc, new))
 }
 
+/// Removes the build folder's contents, keeping the folder.
+pub(crate) fn empty_build_dir(build: &Path) -> Result<()> {
+    if build.exists() {
+        fs::remove_dir_all(build)
+            .with_context(|| format!("can't empty the build folder {}", build.display()))?;
+    }
+    fs::create_dir_all(build).with_context(|| format!("can't create {}", build.display()))
+}
+
 /// Moves the verify checkout to `commit`, sets it up when needed and runs the
 /// test command there.
 fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Result<Tests> {
@@ -1128,6 +1202,13 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         &v.setup_state,
         &input.copy,
     )?;
+    // A new checkout starts with an empty build folder: nothing built for
+    // an earlier checkout at this path can count for this one. After that,
+    // `checkout --force` gives every file the commit changes a new time, so
+    // the build tools see what changed.
+    if new && let Some(build) = &v.sandbox.build_dir {
+        empty_build_dir(build)?;
+    }
     let runner = match Runner::new(&checkout, common, &input.item.key, &v.sandbox)
         .and_then(|r| r.start().map(|_| r))
     {
@@ -1389,6 +1470,9 @@ pub fn dry_run(
                 .iter()
                 .map(|r| crate::paths::expand_home(r))
                 .collect(),
+            // The dry run's checkout isn't kept, so it builds inside it.
+            build_dir: None,
+            jobs: config.verify.jobs,
         };
         let runner = Runner::new(&checkout, common, "init", &sb)?;
         runner.start()?;
@@ -1469,9 +1553,9 @@ mod tests {
 
     #[test]
     fn failed_logs_are_kept_newest_first_up_to_the_limit() {
-        let dir = std::env::temp_dir().join(format!("eom-keep-failed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        // Its own folder, removed even when an assertion fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let log = dir.join("APP-1.tests.log");
         let other = dir.join("APP-10.tests.log");
         fs::write(&other, "other item").unwrap();
@@ -1509,13 +1593,104 @@ mod tests {
             &big[..60]
         );
         assert!(big.ends_with("why it failed"));
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Copies kept within one millisecond, or after the clock stepped back,
+    /// still sort after the ones already kept, so the newest copy is never
+    /// the one removed.
+    #[test]
+    fn a_new_copy_sorts_after_every_kept_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let log = dir.join("APP-2.tests.log");
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        // A full set of copies numbered after now, as a clock that stepped
+        // back, or many copies in one millisecond, would leave them.
+        let ahead = crate::ids::now_ms() + 60_000;
+        for i in 0..KEEP_FAILED as i64 {
+            fs::write(logs.join(format!("APP-2.tests.{}.log", ahead + i)), "old").unwrap();
+        }
+        fs::write(&log, "the newest failure").unwrap();
+        let kept = keep_failed(&log).unwrap();
+        assert!(kept.exists(), "the new copy was removed");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "the newest failure");
+        assert_eq!(
+            kept.file_name().unwrap().to_string_lossy(),
+            format!("APP-2.tests.{}.log", ahead + KEEP_FAILED as i64)
+        );
+        // The oldest copy made room.
+        assert!(!logs.join(format!("APP-2.tests.{ahead}.log")).exists());
+        assert_eq!(fs::read_dir(&logs).unwrap().count(), KEEP_FAILED);
+
+        // Many copies in a row, faster than the clock moves: each is the
+        // newest, and only the newest are left.
+        let mut all = Vec::new();
+        for i in 0..2 * KEEP_FAILED {
+            fs::write(&log, format!("run {i}")).unwrap();
+            let k = keep_failed(&log).unwrap();
+            assert!(k.exists(), "run {i}'s copy was removed");
+            all.push(k);
+        }
+        for (i, k) in all.iter().enumerate() {
+            assert_eq!(k.exists(), i >= KEEP_FAILED, "run {i}");
+        }
+    }
+
+    #[test]
+    fn without_a_sandbox_the_build_folder_and_job_limit_are_set_the_same_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("APP-1.build");
+        let env_of = |sb: &SandboxInput| {
+            let runner = Runner::new(tmp.path(), tmp.path(), "APP-1", sb).unwrap();
+            let c = runner.command("true", false).unwrap();
+            c.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let get = |env: &[(String, Option<String>)], k: &str| {
+            env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = env_of(&SandboxInput {
+            build_dir: Some(build.clone()),
+            jobs: Some(3),
+            ..SandboxInput::default()
+        });
+        assert!(build.join("cargo").is_dir());
+        assert_eq!(
+            get(&env, "CARGO_TARGET_DIR"),
+            Some(Some(build.join("cargo").to_string_lossy().into_owned()))
+        );
+        for var in sandbox::JOBS_ENV {
+            assert_eq!(get(&env, var), Some(Some("3".into())), "{var}");
+        }
+        // No limit and no build folder: what the environment EO Mini runs in
+        // has for them doesn't reach the commands, unless `verify.env` says.
+        let env = env_of(&SandboxInput {
+            jobs: Some(0),
+            env: vec!["CMAKE_BUILD_PARALLEL_LEVEL".into()],
+            ..SandboxInput::default()
+        });
+        for var in [
+            "EOM_JOBS",
+            "CARGO_BUILD_JOBS",
+            "EOM_BUILD_DIR",
+            "CARGO_TARGET_DIR",
+        ] {
+            assert_eq!(get(&env, var), Some(None), "{var}");
+        }
+        assert_eq!(get(&env, "CMAKE_BUILD_PARALLEL_LEVEL"), None);
     }
 
     #[test]
     fn a_long_log_is_read_back_from_its_end_only() {
-        let dir = std::env::temp_dir().join(format!("eom-log-tail-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let log = dir.join("test.log");
         let mut body = "x".repeat(3 * LOG_READ as usize);
         body.push_str("the reason it failed");
@@ -1524,7 +1699,6 @@ mod tests {
         assert_eq!(t.len() as u64, LOG_READ);
         assert!(t.ends_with("the reason it failed"));
         assert_eq!(log_tail(&dir.join("missing.log"), LOG_READ), "");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

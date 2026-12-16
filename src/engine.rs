@@ -646,7 +646,16 @@ impl Engine {
         };
         let (pipeline, findings, runnable) = check_pipeline(&rules, &config, &name, &src, &ctx)?;
         let mut notes = Vec::new();
-        if rules.source == snapshot::Source::WorkingTree {
+        let eom_rel = ctx
+            .eom_dir
+            .strip_prefix(&top)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| EOM_DIR.to_string());
+        // A repository that keeps eom/ out of git on purpose has nothing to
+        // commit: its items always run on the working tree's rules.
+        if rules.source == snapshot::Source::WorkingTree
+            && !crate::project::eom_kept_out_of_git(&ctx.repo, &eom_rel)
+        {
             notes.push(format!(
                 "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
             ));
@@ -1272,7 +1281,116 @@ impl Engine {
         if ostep != step.id || step.verify.as_ref().is_none_or(|v| v.is_empty()) {
             return Ok(false);
         }
-        let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
+        self.check_again(
+            item,
+            step,
+            &answer,
+            &result,
+            true,
+            "the person allowed the scan's finding",
+        )?;
+        Ok(true)
+    }
+
+    /// After `retry` on a person step that a failed check run sent the item
+    /// to (the commit and verify job itself failed: it timed out, died, or
+    /// its setup broke): runs the checks again on the work the worker
+    /// submitted, without a new worker, answering as the worker did then.
+    /// The worker's work is kept; `rework` is the way back to a worker.
+    /// False when the step's last order didn't end that way, so the step
+    /// opens an order as usual. Runs inside a transaction.
+    fn rerun_checks(&self, item: &Item, step: &Step, from: Option<&str>) -> Result<bool> {
+        if step.verify.as_ref().is_none_or(|v| v.is_empty()) {
+            return Ok(false);
+        }
+        let Some(person) = from else {
+            return Ok(false);
+        };
+        // The entry that took the item to the person step.
+        let stopped: Option<(Option<String>, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT from_step, result, payload FROM entries WHERE item_id = ?1 AND step = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![item.id, person],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(sent_by), stop_result, payload)) = stopped else {
+            return Ok(false);
+        };
+        if sent_by != step.id || stop_result != pipeline::FAILED {
+            return Ok(false);
+        }
+        let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        let Some(job) = payload["job"]
+            .as_str()
+            .map(|j| self.job(j))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        if job.kind != "verify" || job.spec["step"].as_str() != Some(step.id.as_str()) {
+            return Ok(false);
+        }
+        let Some(order_id) = job.order_id else {
+            return Ok(false);
+        };
+        // The worker's answer the checks ran on, with no newer order since.
+        let original: Option<(String, String, Option<String>, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT step, state, answer, result FROM orders WHERE id = ?1 AND item_id = ?2",
+                params![order_id, item.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((ostep, ostate, Some(answer), Some(result))) = original else {
+            return Ok(false);
+        };
+        if ostep != step.id || ostate != "submitted" {
+            return Ok(false);
+        }
+        let newer: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM orders WHERE item_id = ?1 AND id > ?2",
+            params![item.id, order_id],
+            |r| r.get(0),
+        )?;
+        let has_worktree = item
+            .worktree
+            .as_deref()
+            .is_some_and(|w| Path::new(w).is_dir());
+        if newer > 0 || !has_worktree {
+            return Ok(false);
+        }
+        // Not a recheck: a run that broke before its commit left the work
+        // uncommitted, and this commits it, as the first run would have.
+        self.check_again(
+            item,
+            step,
+            &answer,
+            &result,
+            false,
+            "retry after the check run itself failed; the worker's work is kept",
+        )?;
+        Ok(true)
+    }
+
+    /// Queues the commit and verify job again for a worker's earlier answer,
+    /// as a new submitted order, so the checks route by that answer once
+    /// they pass. Runs inside a transaction.
+    fn check_again(
+        &self,
+        item: &Item,
+        step: &Step,
+        answer: &str,
+        result: &str,
+        recheck: bool,
+        why: &str,
+    ) -> Result<()> {
+        let now = self.now();
+        let answer: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
         let token = ids::random_id("t_", 12);
         self.conn().execute(
             "INSERT INTO orders (token_id, item_id, step, entry_id, state, answer, answer_generation, result, created_at, ended_at)
@@ -1286,13 +1404,13 @@ impl Engine {
             .unwrap_or("EO Mini: the worker's change")
             .to_string();
         let fresh = self.item_by_id(item.id)?;
-        let job = self.queue_verify_with(&fresh, Some(new_order), step, &message, true, None)?;
+        let job = self.queue_verify_with(&fresh, Some(new_order), step, &message, recheck, None)?;
         self.event(
             Some(item.id),
             "rechecking",
-            json!({ "job": job, "step": step.id, "why": "the person allowed the scan's finding" }),
+            json!({ "job": job, "step": step.id, "why": why }),
         )?;
-        Ok(true)
+        Ok(())
     }
 
     /// Puts an item on step `to` and starts what that step does.
@@ -1479,6 +1597,10 @@ impl Engine {
             Some(Kind::Agent)
                 if result == "allow_finding"
                     && self.recheck_allowed(&item, &step, payload["decision"].as_str())? => {}
+            // `retry` after a check run that itself failed runs the checks
+            // again on the submitted work; `rework` is the way to a worker.
+            Some(Kind::Agent)
+                if result == pipeline::AGENT_RETRY && self.rerun_checks(&item, &step, from)? => {}
             Some(Kind::Agent) => {
                 let token = ids::random_id("t_", 12);
                 self.conn().execute(
@@ -1662,7 +1784,8 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
-            body: item.body.clone(),
+            title: crate::pr_description::title(&item.title, Self::reference(item)),
+            body: self.pr_description(item)?,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
@@ -1676,6 +1799,32 @@ impl Engine {
             last_decision_at: self.last_decision_at(item.id)?,
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// What the item is called outside EO Mini: its outside ticket, or else
+    /// its key.
+    fn reference(item: &Item) -> &str {
+        crate::pr_description::reference(item.ticket.as_deref(), &item.key)
+    }
+
+    /// The description for the item's new PR: what changed, why and how it
+    /// was tested, from its entries (see `pr_description`).
+    fn pr_description(&self, item: &Item) -> Result<String> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT payload FROM entries WHERE item_id = ?1 ORDER BY id")?;
+        let payloads: Vec<Value> = stmt
+            .query_map([item.id], |r| r.get::<_, String>(0))?
+            .filter_map(|p| p.ok())
+            .map(|p| serde_json::from_str(&p).unwrap_or(Value::Null))
+            .collect();
+        Ok(crate::pr_description::describe(
+            &item.title,
+            &item.body,
+            Self::reference(item),
+            item.last_verified_commit.as_deref(),
+            &payloads,
+        ))
     }
 
     /// The reviewers the person chose at the item's own `reviewers` or
@@ -2199,6 +2348,11 @@ impl Engine {
                     .iter()
                     .map(|r| crate::paths::expand_home(r))
                     .collect(),
+                build_dir: config
+                    .verify
+                    .reuse_build
+                    .then(|| crate::sandbox::build_dir(&checkout)),
+                jobs: config.verify.jobs,
             },
             hooks: config.verify.hooks.clone(),
             sign: config.commits.sign,

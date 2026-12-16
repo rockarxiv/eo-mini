@@ -112,6 +112,17 @@ pub struct VerifyConfig {
     /// lockfiles are exempt.
     #[serde(default = "size_limit")]
     pub size_limit_mb: u64,
+    /// Keep a build folder for each item, beside its verify checkout, that
+    /// the item's check runs reuse (`EOM_BUILD_DIR` points at it, and
+    /// `CARGO_TARGET_DIR` at its `cargo` folder). Off, each run builds from
+    /// cold in the checkout.
+    #[serde(default = "yes")]
+    pub reuse_build: bool,
+    /// The most build jobs a check run starts at once (`CARGO_BUILD_JOBS`,
+    /// `CMAKE_BUILD_PARALLEL_LEVEL`, `EOM_JOBS`); 0 for no limit. Unset, half
+    /// the machine's CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -136,6 +147,8 @@ impl Default for VerifyConfig {
             read: Vec::new(),
             hooks: Vec::new(),
             size_limit_mb: size_limit(),
+            reuse_build: true,
+            jobs: None,
         }
     }
 }
@@ -183,6 +196,17 @@ pub struct ProjectInfo {
 /// The settings files, newest first: `eom/repo.yaml` from phase 6, and
 /// `eom/project.yaml` before it.
 pub const SETTINGS_FILES: [&str; 2] = ["repo.yaml", "project.yaml"];
+
+/// Whether the repository keeps `eom/` (at `rel`, from the top of the
+/// working tree) out of git on purpose: its settings file is ignored, by a
+/// `.gitignore` or `.git/info/exclude`, and not tracked. Such a repository
+/// runs items on the working tree's rules, and there's nothing to commit.
+pub fn eom_kept_out_of_git(repo: &crate::git::Repo, rel: &str) -> bool {
+    SETTINGS_FILES.iter().any(|f| {
+        let path = format!("{rel}/{f}");
+        repo.is_ignored(&path) && !repo.is_tracked(&path)
+    })
+}
 
 /// What a command finds where it runs.
 pub enum Found {
