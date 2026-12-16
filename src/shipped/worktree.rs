@@ -166,9 +166,16 @@ fn create(input: &Input) -> Result<Output> {
 /// From phase 2 a new branch starts from the base branch as the remote has
 /// it, so dependent work starts from merged code (plan §7). `None` when the
 /// repository has no remote.
+///
+/// An item stacked on another starts from that item's local branch, which
+/// `base_commit` already names, so nothing is fetched.
 fn fetch_base(repo: &Safe, input: &Input) -> Option<Result<String>> {
-    let remote = input.remote.as_ref().filter(|r| !r.name.is_empty())?;
-    let tracking = format!("refs/remotes/{}/{}", remote.name, remote.base_branch);
+    let remote = input
+        .remote
+        .as_ref()
+        .filter(|r| !r.name.is_empty() && !r.stacked)?;
+    let (target, _) = remote.target(repo);
+    let tracking = format!("refs/remotes/{}/{target}", remote.name);
     Some(
         repo.run(&[
             "fetch",
@@ -176,7 +183,7 @@ fn fetch_base(repo: &Safe, input: &Input) -> Option<Result<String>> {
             "--no-tags",
             "--no-write-fetch-head",
             &remote.name,
-            &format!("+refs/heads/{}:{tracking}", remote.base_branch),
+            &format!("+refs/heads/{target}:{tracking}"),
         ])
         .and_then(|_| repo.run(&["rev-parse", "--verify", &format!("{tracking}^{{commit}}")])),
     )

@@ -73,9 +73,10 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
         Some(n) => Some(gh.pr(n)?),
         None => gh.find_pr(branch)?,
     };
-    let base_tracking = format!("refs/remotes/{}/{}", remote.name, remote.base_branch);
+    let (target, target_note) = remote.target(&repo);
+    let base_tracking = format!("refs/remotes/{}/{target}", remote.name);
     let branch_tracking = format!("refs/remotes/{}/{branch}", remote.name);
-    fetch(&repo, &remote.name, &remote.base_branch, &base_tracking)?;
+    fetch(&repo, &remote.name, &target, &base_tracking)?;
     let remote_tip = ls_remote(&repo, &remote.name, branch)?;
     if remote_tip.is_some() {
         fetch(&repo, &remote.name, branch, &branch_tracking)?;
@@ -160,9 +161,24 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
         "pushed": to_push,
         "scanned_commits": scanned,
         "branch": branch,
+        "target": target,
     });
+    if let Some(n) = &target_note {
+        entry["target_note"] = json!(n);
+    }
     let (result, pr) = match pr {
         Some(pr) => {
+            // A stacked item's PR goes to its blocker's branch until that
+            // merges, then to the base branch; GitHub keeps whatever base
+            // the PR was opened with, so EO Mini moves it.
+            let pr = if remote.retargets(&pr.base_ref, &target) {
+                let from = pr.base_ref.clone();
+                let moved = gh.set_base(pr.number, &target)?;
+                entry["retargeted"] = json!({ "from": from, "to": target });
+                moved
+            } else {
+                pr
+            };
             let result = match (to_push, pr.draft) {
                 (true, true) => "pushed_draft",
                 (true, false) => "pushed",
@@ -187,7 +203,7 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             };
             let (pr, draft) = match gh.create_pr(
                 branch,
-                &remote.base_branch,
+                &target,
                 &input.item.title,
                 &body,
                 as_draft,

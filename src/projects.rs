@@ -288,6 +288,7 @@ pub fn read(id_or_name: &str) -> Result<Value> {
         "worktree_folder": worktree_folder(&p).ok(),
         "home_folders": p.home_folders,
         "repos": repos,
+        "branch_prefixes": crate::branches::show(Some(&p.id))?,
         "problems": problems,
     }))
 }

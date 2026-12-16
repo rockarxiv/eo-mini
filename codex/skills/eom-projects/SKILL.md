@@ -18,7 +18,7 @@ An EO Mini project is a set of repositories with one item list. Each repository 
 - Match the person's request against each repository's description.
 - When one repository plainly fits, use it as `repo` in `item_create` and tell the person which in one line ("This goes in `web`, the browser client.").
 - When two repositories could fit, or none does, ask the person which one before you call `item_create`. Never guess between them.
-- Work that spans repositories is one item per repository. File them in the order they should merge, and pass the earlier item's key in `blocked_by`, so the later one starts once the earlier one is merged. Say so to the person: "Two items: `api` first, then `web` once that's merged."
+- Work that spans repositories is one item per repository. File them in the order they should merge, and pass the earlier item's key in `blocked_by`, so the later one starts once the earlier one is merged. Say so to the person: "Two items: `api` first, then `web` once that's merged." Within one repository, work that builds on an unmerged item can instead wait for a step of it (`{item, step}`), which stacks the later item's branch and PR on the earlier one.
 
 ## Saying how the work is delivered
 

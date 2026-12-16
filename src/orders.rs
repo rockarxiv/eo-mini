@@ -1255,7 +1255,12 @@ impl Engine {
                 self.held_on(item.id)?.join(", ")
             )
         } else if item.state == "blocked" {
-            "other items to finish".to_string()
+            let gates = self.store.open_gates(item.id)?;
+            if gates.is_empty() {
+                "other items".to_string()
+            } else {
+                gates.join(", ")
+            }
         } else {
             "nothing EO Mini can do on its own".to_string()
         };
@@ -1491,7 +1496,10 @@ impl Engine {
         )?;
         let workdir = item.worktree.clone().unwrap_or_default();
         let ctx = self.item_repo(&item)?;
-        let base_branch = ctx.config.base_branch.clone();
+        let base_branch = self
+            .targets(&item, &ctx.config.base_branch)?
+            .first()
+            .to_string();
         let repo = git::Safe::worktree(&ctx.repo.common_dir, &ctx.top());
         let branch = item.branch.clone().unwrap_or_default();
         let tip = repo.try_run(&[

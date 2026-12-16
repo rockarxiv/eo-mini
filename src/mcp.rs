@@ -51,6 +51,9 @@ An item held because an item it waited on ended without success starts only with
 When next answers no_project, call project_list, ask the person which project they mean, then call project_use. \
 Read project_read before filing work in a project with several repositories, and pass item_create's repo. \
 To check what an item would start from before making it, call item_preview with the same repo and pipeline. \
+An item's branch is <prefix>/<KEY>; give item_create branch or ticket (an outside key like PROJ-123) only when the person asks for that name, and base_branch only when they name the branch it starts from and its PR targets. \
+blocked_by {item, step} waits until that item reaches the step, and stacks this item's branch and PR on it in the same repository. \
+Change the branch prefix with branch_prefix_set only on the person's yes, with their words as quote. \
 Add or change projects and repositories only on the person's yes, with their words as quote. \
 If an answer has server_outdated, eom was updated after this server started: tell the person once to restart the session. \
 guide has the full guides, and its reference topic the pipeline, action and script formats.";
@@ -68,12 +71,87 @@ pub struct ItemCreateParams {
     /// Any string unique to this request; repeating a call with the same one returns the item made the first time.
     #[serde(default)]
     pub request_id: Option<String>,
-    /// Keys of items this one waits on, in any repository of the project.
+    /// Items this one waits on, in any repository of the project: a key waits until that item finishes; {item, step} waits until it reaches that step, and then this item's branch starts from that item's branch and its PR targets it (a stacked PR) when both are in one repository.
     #[serde(default)]
-    pub blocked_by: Vec<String>,
+    pub blocked_by: Vec<Blocker>,
     /// The repository the item is worked in, by its name in the project. Needed when the project has more than one; project_status lists them.
     #[serde(default)]
     pub repo: Option<String>,
+    /// The item's branch name, in full, when the person wants one. Default: <prefix>/<KEY>.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// An outside ticket's key, like a Jira key PROJ-123: the branch becomes <prefix>/<ticket> instead of <prefix>/<KEY>. Not with branch.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The branch this item starts from and its PR targets, in place of the repository's base_branch. If origin doesn't have it when the PR opens, the PR goes to the repository's base branch.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
+/// One item another waits on.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Blocker {
+    /// The item's key: wait until it finishes.
+    Key(String),
+    /// The item and what to wait for.
+    Gate(BlockerGate),
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlockerGate {
+    /// The item's key, like EOM-12.
+    pub item: String,
+    /// `finished` (the default): wait until the item ends with success. `reached`: wait until it enters `step`.
+    #[serde(default)]
+    pub wait: Option<String>,
+    /// The step of that item to wait for; giving it alone means wait reached.
+    #[serde(default)]
+    pub step: Option<String>,
+}
+
+/// `blocked_by` as `NewItem` takes it: the keys, and the step each one that
+/// waits for a step waits for.
+pub fn blocker_gates(
+    list: Vec<Blocker>,
+) -> anyhow::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+    let mut keys = Vec::new();
+    let mut steps = std::collections::BTreeMap::new();
+    for b in list {
+        match b {
+            Blocker::Key(k) => keys.push(k),
+            Blocker::Gate(g) => {
+                let step = g
+                    .step
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match (g.wait.as_deref().map(str::trim), step) {
+                    (None | Some("reached"), Some(step)) => {
+                        steps.insert(g.item.trim().to_string(), step);
+                    }
+                    (Some("reached"), None) => anyhow::bail!(
+                        "blocked_by {}: wait reached needs the step to wait for",
+                        g.item
+                    ),
+                    (None | Some("finished"), None) => {}
+                    (Some("finished"), Some(_)) => anyhow::bail!(
+                        "blocked_by {}: wait finished waits for the whole item, so leave step out, or use wait reached",
+                        g.item
+                    ),
+                    (Some("none"), _) => anyhow::bail!(
+                        "blocked_by {}: EO Mini has no wait none; leave the item out of blocked_by",
+                        g.item
+                    ),
+                    (Some(other), _) => anyhow::bail!(
+                        "blocked_by {}: there's no wait {other:?}; use finished or reached",
+                        g.item
+                    ),
+                }
+                keys.push(g.item);
+            }
+        }
+    }
+    Ok((keys, steps))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -150,6 +228,18 @@ pub struct PreviewParams {
     /// The pipeline's file name without .yaml; as for item_create.
     #[serde(default)]
     pub pipeline: Option<String>,
+    /// As for item_create.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// As for item_create.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// As for item_create.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// As for item_create.
+    #[serde(default)]
+    pub blocked_by: Vec<Blocker>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -360,6 +450,7 @@ const WITHOUT_PROJECT: &[&str] = &[
     "repo_remove",
     "agent_models",
     "agent_model_set",
+    "branch_prefix_set",
     "guide",
 ];
 
@@ -424,6 +515,22 @@ pub struct AgentModelSetParams {
     /// "claude" or "codex". Defaults to this session's host.
     #[serde(default)]
     pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BranchPrefixSetParams {
+    /// Where it applies: "global" (every project), "project" or "repo".
+    pub scope: String,
+    /// The prefix, like the person's Git username; new items' branches are <prefix>/<KEY>. Empty clears it, so the next wider one (or eom) applies.
+    pub prefix: String,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+    /// The project's name or id, for the project and repo scopes. Defaults to this session's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The repository's name in the project, for the repo scope.
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -884,7 +991,7 @@ impl Server {
 
     #[tool(
         name = "item_create",
-        description = "Create a work item and start it on its pipeline. Returns its key and what it waits on.",
+        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes.",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
@@ -898,14 +1005,19 @@ impl Server {
     ) -> Result<CallToolResult, McpError> {
         self.with_engine("item_create", Some(meta), move |me, engine| {
             let driver = me.driver_id(engine).ok();
+            let (blocked_by, blocker_steps) = blocker_gates(p.blocked_by)?;
             let created = engine.create_item(&NewItem {
                 title: p.title,
                 body: p.body.unwrap_or_default(),
                 pipeline: p.pipeline,
                 request_id: p.request_id,
-                blocked_by: p.blocked_by,
+                blocked_by,
+                blocker_steps,
                 driver_id: driver,
                 repo: p.repo,
+                branch: p.branch,
+                ticket: p.ticket,
+                base_branch: p.base_branch,
             })?;
             Ok(serde_json::to_value(created)?)
         })
@@ -1130,7 +1242,17 @@ impl Server {
         Parameters(p): Parameters<PreviewParams>,
     ) -> Result<CallToolResult, McpError> {
         self.read_engine("item_preview", None, move |_, engine| {
-            engine.item_preview(p.repo.as_deref(), p.pipeline.as_deref())
+            let (blocked_by, blocker_steps) = blocker_gates(p.blocked_by)?;
+            engine.item_preview(&NewItem {
+                repo: p.repo,
+                pipeline: p.pipeline,
+                branch: p.branch,
+                ticket: p.ticket,
+                base_branch: p.base_branch,
+                blocked_by,
+                blocker_steps,
+                ..NewItem::default()
+            })
         })
         .await
     }
@@ -1789,6 +1911,37 @@ impl Server {
                 })?,
             };
             crate::models::set(&[host], &p.role, &p.model, Some(&p.quote), Channel::Mcp)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "branch_prefix_set",
+        description = "Sets the prefix of new items' branches (<prefix>/<KEY>, eom by default) for every project, one project or one repository, on the person's yes, with their words as quote; the most specific one wins. An empty prefix clears that one. Items already made keep their branch. project_read shows which applies.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn branch_prefix_set(
+        &self,
+        Parameters(p): Parameters<BranchPrefixSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let scope = crate::branches::Scope::parse(&p.scope)?;
+            let project = match scope {
+                crate::branches::Scope::Global => None,
+                _ => Some(me.project_arg(p.project)?),
+            };
+            crate::branches::set(
+                scope,
+                project.as_deref(),
+                p.repo.as_deref(),
+                &p.prefix,
+                Some(&p.quote),
+                Channel::Mcp,
+            )
         })
         .await
     }

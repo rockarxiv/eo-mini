@@ -15,6 +15,8 @@ If an answer has `server_outdated`, `eom` was updated after this session's EO Mi
 
 - Find the project first: call `next` or `project_status`. On `no_project`, follow that answer below.
 - To start work, call `item_create` with a short title and a body that says what the person wants, in their words. When the project has more than one repository, follow the `eom-projects` skill to pick `repo` and to tell the person how each item will be delivered: in short, `project_read` gives each repository's description; when one plainly fits, use it and tell the person which in a line, and when two could fit or none does, ask. Work that spans repositories is one item per repository, linked with `blocked_by` in the order they should merge. Then call `next`.
+- Pass `branch` only when the person names a branch, and `ticket` when they give an outside ticket (like a Jira key) the branch should be named after; otherwise leave both out and the branch is `<prefix>/<KEY>`. Pass `base_branch` only when they say where the work should start and go. When one piece of work should build on another before that one merges, give the earlier item as `blocked_by: [{item: "APP-1", step: "review"}]`: the later item starts once APP-1 reaches that step, from APP-1's branch, and its PR targets APP-1's branch until APP-1 merges, then moves to the base branch. Tell the person the branch name `item_create` returns.
+- Change the branch prefix only when the person asks, with `branch_prefix_set` (scope `global`, `project` or `repo`), passing their words as `quote`.
 - To see what's going on, call `project_status`. To carry on, call `next`.
 - If `next` answers `owned_elsewhere`, another session drives those items. Tell the person. Take one over with `next` and its `item` only if they ask.
 

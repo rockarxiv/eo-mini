@@ -66,6 +66,7 @@ fn item(title: &str) -> NewItem {
         blocked_by: vec![],
         driver_id: None,
         repo: None,
+        ..NewItem::default()
     }
 }
 

@@ -113,12 +113,23 @@ pub struct Item {
     /// they resume it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_at: Option<String>,
+    /// The item's own base branch, set at `item_create`; none for the
+    /// repository's `base_branch`. Its PR targets it when the remote has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// The outside ticket (a Jira key, say) its branch was named from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    /// The blocker whose branch it was cut from (a stacked item), by id.
+    #[serde(skip)]
+    pub stacked_on: Option<i64>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
-    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at";
+    allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at,
+    base_branch, ticket, stacked_on";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -153,6 +164,9 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         repo: r.get(28)?,
         approved_commit: r.get(29)?,
         paused_at: r.get::<_, Option<i64>>(30)?.map(ids::format_ms),
+        base_branch: r.get(31)?,
+        ticket: r.get(32)?,
+        stacked_on: r.get(33)?,
     })
 }
 
@@ -168,6 +182,17 @@ pub struct NewItem {
     /// The repository, by its name in the project; needed when the project
     /// has more than one (plan §3).
     pub repo: Option<String>,
+    /// The item's branch name, in place of `<prefix>/<KEY>`.
+    pub branch: Option<String>,
+    /// An outside ticket key (a Jira key, say): the branch is
+    /// `<prefix>/<ticket>` in place of `<prefix>/<KEY>`.
+    pub ticket: Option<String>,
+    /// The item's own base branch, in place of the repository's.
+    pub base_branch: Option<String>,
+    /// Blockers that wait for a named step of theirs rather than for the
+    /// whole item to finish (EO's `wait: reached`): blocker key → step.
+    /// Each key must also be in `blocked_by`.
+    pub blocker_steps: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +201,16 @@ pub struct Created {
     /// The repository the item is worked in, when the project is registered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The item's branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The prefix its branch name started from, and where that was set;
+    /// shown when EO Mini chose the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<crate::branches::Prefix>,
+    /// Its own base branch, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
     /// False when `request_id` matched an item made earlier.
     pub created: bool,
     pub pipeline: String,
@@ -555,8 +590,11 @@ impl Engine {
         &self,
         ctx: crate::repos::RepoCtx,
         pipeline: Option<&str>,
+        own_base: Option<&str>,
     ) -> Result<NewRules> {
-        let base = ctx.config.base_branch.clone();
+        let base = own_base
+            .map(str::to_string)
+            .unwrap_or_else(|| ctx.config.base_branch.clone());
         let top = ctx.top();
         let in_repo = if ctx.name.is_empty() {
             String::new()
@@ -568,19 +606,16 @@ impl Engine {
         } else {
             "the repository's settings (repo_update)"
         };
-        let base_commit = git::try_run(
-            &top,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{base}^{{commit}}"),
-            ],
-        )
-        .ok_or_else(|| {
-            anyhow!(
-                "the base branch {base} doesn't exist{in_repo}; create it, or change base_branch in {settings_file}"
-            )
+        let base_commit = crate::branches::branch_commit(&top, &base).ok_or_else(|| {
+            if own_base.is_some() {
+                anyhow!(
+                    "the base branch {base} isn't a branch{in_repo}, here or on origin; fetch it or give another"
+                )
+            } else {
+                anyhow!(
+                    "the base branch {base} doesn't exist{in_repo}; create it, or change base_branch in {settings_file}"
+                )
+            }
         })?;
         let rules = snapshot::take_for(&ctx, Some(&base_commit))?;
         let config = rules.config()?;
@@ -647,6 +682,9 @@ impl Engine {
         Ok(Created {
             waiting_on: self.waiting_on(&item)?,
             repo: item.repo.clone(),
+            branch: item.branch.clone(),
+            branch_prefix: None,
+            base_branch: item.base_branch.clone(),
             key: key.to_string(),
             created: false,
             pipeline: item.pipeline,
@@ -668,7 +706,7 @@ impl Engine {
         if title.chars().count() > 200 || title.contains('\n') {
             bail!("the title must be one line of at most 200 characters; put the rest in the body");
         }
-        let mut blockers: Vec<Item> = Vec::new();
+        let mut blockers: Vec<(Item, Option<String>)> = Vec::new();
         for k in &new.blocked_by {
             let k = k.trim();
             if k.is_empty() {
@@ -677,10 +715,46 @@ impl Engine {
             let b = self
                 .item(k)
                 .map_err(|_| anyhow!("blocked_by names {k}, which isn't an item here"))?;
-            if !blockers.iter().any(|x| x.id == b.id) {
-                blockers.push(b);
+            if !blockers.iter().any(|(x, _)| x.id == b.id) {
+                let step = new
+                    .blocker_steps
+                    .iter()
+                    .find(|(key, _)| key.trim() == k || key.trim() == b.key)
+                    .map(|(_, s)| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(step) = &step {
+                    let steps = self.item_rules(&b)?.pipeline.steps;
+                    if !steps.iter().any(|s| &s.id == step) {
+                        bail!(
+                            "{} has no step {step}; its steps are: {}",
+                            b.key,
+                            steps
+                                .iter()
+                                .map(|s| s.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                }
+                blockers.push((b, step));
             }
         }
+        for k in new.blocker_steps.keys() {
+            if !blockers.iter().any(|(b, _)| {
+                b.key == k.trim() || new.blocked_by.iter().any(|x| x.trim() == k.trim())
+            }) {
+                bail!("a step to wait for is given for {k}, which isn't in blocked_by");
+            }
+        }
+        let wanted =
+            crate::branches::Wanted::from_params(new.branch.as_deref(), new.ticket.as_deref())?;
+        let own_base = new
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(|b| crate::branches::check_name(b).map(|_| b.to_string()))
+            .transpose()?;
         if let Some(found) = self.by_request_id(new.request_id.as_deref())? {
             return self.already_created(&found);
         }
@@ -701,7 +775,7 @@ impl Engine {
             runnable,
             notes,
             ..
-        } = self.resolve_new(ctx, new.pipeline.as_deref())?;
+        } = self.resolve_new(ctx, new.pipeline.as_deref(), own_base.as_deref())?;
         let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
         // A script that's only in the working tree gets the clearer message
         // from check_runnable, so it goes first.
@@ -724,6 +798,44 @@ impl Engine {
         let rules_from = rules_from(&rules);
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
+        let branch_prefix = self.branch_prefix(&ctx)?;
+        let top = ctx.top();
+        if wanted.chosen() {
+            let branch = wanted.name(&branch_prefix.value, "");
+            if let Some(why) = crate::branches::clash(&top, &branch, true) {
+                bail!("{why}");
+            }
+        }
+        // Stacked on a blocker whose step is already reached: the item
+        // starts now, from that blocker's branch.
+        let stack = self.stack_candidate(item_repo.as_deref(), own_base.as_deref(), &blockers)?;
+        let mut base_commit = base_commit;
+        let mut stacked_on: Option<i64> = None;
+        if let Some(b) = &stack
+            && self.gate_met(
+                b,
+                blockers
+                    .iter()
+                    .find(|(x, _)| x.id == b.id)
+                    .and_then(|(_, s)| s.as_deref()),
+            )?
+        {
+            let from = b.branch.clone().unwrap_or_default();
+            match crate::branches::branch_commit(&top, &from) {
+                Some(c) => {
+                    base_commit = c;
+                    stacked_on = Some(b.id);
+                    notes.push(format!(
+                        "It's stacked on {}: its branch starts from {from}, and its PR targets that branch until {} merges.",
+                        b.key, b.key
+                    ));
+                }
+                None => notes.push(format!(
+                    "{}'s branch {from} isn't here, so this item starts from the base branch instead of stacking on it.",
+                    b.key
+                )),
+            }
+        }
         let made = self.tx(|| {
             // Checked again under the write lock, so two calls racing with
             // one request_id both get the one item (review finding 9).
@@ -745,12 +857,29 @@ impl Engine {
             self.store
                 .set_meta("next_item_number", &(n + 1).to_string())?;
             let worktree = self.worktree_root(&ctx).join(&key);
-            let branch = format!("eom/{key}");
+            let branch = wanted.name(&branch_prefix.value, &key);
+            if !wanted.chosen()
+                && let Some(why) = crate::branches::clash(&top, &branch, false)
+            {
+                bail!("{why}");
+            }
+            let taken: Option<String> = self
+                .conn()
+                .query_row(
+                    "SELECT key FROM items WHERE branch = ?1 AND state != 'done' AND COALESCE(repo, '') = ?2",
+                    params![branch, item_repo.clone().unwrap_or_default()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = taken {
+                bail!("{other} is already worked on the branch {branch}; give this item another branch or ticket");
+            }
             let now = self.now();
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
-                    request_id, branch, worktree_path, base_commit, created_at, updated_at, repo)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
+                    request_id, branch, worktree_path, base_commit, created_at, updated_at, repo,
+                    base_branch, ticket, stacked_on)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     key,
                     title,
@@ -763,20 +892,26 @@ impl Engine {
                     worktree.to_string_lossy(),
                     base_commit,
                     now,
-                    item_repo
+                    item_repo,
+                    own_base,
+                    wanted.ticket(),
+                    stacked_on
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
-            let waiting: Vec<&Item> = blockers
-                .iter()
-                .filter(|b| !(b.state == "done" && b.outcome.as_deref() == Some("success")))
-                .collect();
-            for b in &blockers {
+            for (b, step) in &blockers {
                 self.conn().execute(
-                    "INSERT INTO item_blockers (item_id, blocker_id) VALUES (?1, ?2)",
-                    params![id, b.id],
+                    "INSERT INTO item_blockers (item_id, blocker_id, wait, step) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        id,
+                        b.id,
+                        if step.is_some() { "reached" } else { "finished" },
+                        step
+                    ],
                 )?;
             }
+            let mut waiting = self.store.open_gates(id)?;
+            waiting.extend(self.failed_blockers(id)?);
             self.event(
                 Some(id),
                 "item_created",
@@ -784,6 +919,10 @@ impl Engine {
                     "title": title,
                     "pipeline": name,
                     "repo": item_repo,
+                    "branch": branch,
+                    "ticket": wanted.ticket(),
+                    "base_branch": own_base,
+                    "stacked_on": stack.as_ref().filter(|_| stacked_on.is_some()).map(|b| b.key.clone()),
                     "base_commit": base_commit,
                     "rules_from": rules_from,
                     "driver": new.driver_id,
@@ -799,7 +938,7 @@ impl Engine {
                 self.event(
                     Some(id),
                     "item_blocked",
-                    json!({ "blocked_by": waiting.iter().map(|b| b.key.clone()).collect::<Vec<_>>() }),
+                    json!({ "blocked_by": blockers.iter().map(|(b, _)| b.key.clone()).collect::<Vec<_>>(), "waits_for": waiting }),
                 )?;
             }
             Ok(Ok(key))
@@ -816,6 +955,9 @@ impl Engine {
         Ok(Created {
             waiting_on: self.waiting_on(&item)?,
             repo: item.repo.clone(),
+            branch: item.branch.clone(),
+            branch_prefix: Some(branch_prefix),
+            base_branch: item.base_branch.clone(),
             key,
             created: true,
             pipeline: name,
@@ -1499,13 +1641,17 @@ impl Engine {
                 allowed.push(f);
             }
         }
+        let targets = self.targets(item, &config.base_branch)?;
         Ok(RemoteInput {
             name: if has_origin {
                 "origin".into()
             } else {
                 String::new()
             },
-            base_branch: config.base_branch.clone(),
+            base_branch: targets.first().to_string(),
+            base_fallbacks: targets.branches[1..].to_vec(),
+            stacked: targets.stacked,
+            stacked_on_branch: targets.stacked_on_branch.clone(),
             github_repo,
             last_verified: item.last_verified_commit.clone(),
             approved: item.approved_commit.clone(),
@@ -1674,7 +1820,7 @@ impl Engine {
             repo: ctx.top(),
             worktree: item.worktree.clone().map(PathBuf::from),
             branch: item.branch.clone(),
-            base_branch: config.base_branch.clone(),
+            base_branch: self.targets(item, &config.base_branch)?.first().to_string(),
             base_commit: item.base_commit.clone(),
             last_verified_commit: item.last_verified_commit.clone(),
             pushed_commit: item.pushed_commit.clone(),
@@ -1758,7 +1904,10 @@ impl Engine {
     /// The person chose `new_pr`: the next push goes to a new branch on the
     /// remote, which gets a PR of its own. The old PR is left as it is.
     fn start_new_pr(&self, item: &Item) -> Result<Item> {
-        let base = format!("eom/{}", item.key);
+        let base = item
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("eom/{}", item.key));
         let earlier: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM events WHERE item_id = ?1 AND kind = 'new_pr'",
             params![item.id],
@@ -2956,11 +3105,12 @@ impl Engine {
     /// the person, where `retry` starts it anyway.
     fn unblock(&self) -> Result<()> {
         let blocked: Vec<i64> = {
-            let mut stmt = self.conn().prepare(
+            let mut stmt = self.conn().prepare(&format!(
                 "SELECT i.id FROM items i WHERE i.state = 'blocked' AND NOT EXISTS (
                     SELECT 1 FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-                    WHERE b.item_id = i.id AND bi.state != 'done')",
-            )?;
+                    WHERE b.item_id = i.id AND {})",
+                crate::store::BLOCKER_OPEN
+            ))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -2970,14 +3120,7 @@ impl Engine {
                 if item.state != "blocked" {
                     return Ok(());
                 }
-                let abandoned: Vec<String> = {
-                    let mut stmt = self.conn().prepare(
-                        "SELECT bi.key FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-                         WHERE b.item_id = ?1 AND bi.outcome != 'success' ORDER BY bi.id",
-                    )?;
-                    let rows = stmt.query_map([id], |r| r.get(0))?;
-                    rows.collect::<rusqlite::Result<_>>()?
-                };
+                let abandoned = self.failed_blockers(id)?;
                 // A blocker that ended without success needs the person's
                 // word to go on: the pipeline's person step asks them, and a
                 // pipeline without one holds the item until item_unblock
@@ -3018,24 +3161,50 @@ impl Engine {
     ) -> Result<()> {
         let id = item.id;
         // The rules come from the base branch as it is now.
+        let mut stacked: Option<String> = None;
         let note = match self.item_repo(item) {
             Err(e) => Some(format!("{e:#}")),
             Ok(ctx) => {
-                let base = ctx.config.base_branch.clone();
-                match git::try_run(
-                    &ctx.top(),
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "--quiet",
-                        &format!("refs/heads/{base}^{{commit}}"),
-                    ],
-                ) {
+                let base = item
+                    .base_branch
+                    .clone()
+                    .unwrap_or_else(|| ctx.config.base_branch.clone());
+                let top = ctx.top();
+                let note = match crate::branches::branch_commit(&top, &base) {
                     Some(commit) => match self.retake_rules(item, &ctx, &commit) {
                         Ok(()) => None,
                         Err(e) => Some(format!("{e:#}")),
                     },
                     None => Some(format!("the base branch {base} is gone")),
+                };
+                // Stacked on a blocker whose step it waited for: its
+                // branch starts from that blocker's branch, and its PR
+                // targets it until the blocker merges.
+                let gates = self.gates(id)?;
+                match self.stack_candidate(
+                    item.repo.as_deref(),
+                    item.base_branch.as_deref(),
+                    &gates,
+                ) {
+                    Ok(Some(b)) => {
+                        let from = b.branch.clone().unwrap_or_default();
+                        match crate::branches::branch_commit(&top, &from) {
+                            Some(c) => {
+                                self.conn().execute(
+                                    "UPDATE items SET base_commit = ?1, stacked_on = ?2 WHERE id = ?3",
+                                    params![c, b.id, id],
+                                )?;
+                                stacked = Some(b.key.clone());
+                                note
+                            }
+                            None => Some(format!(
+                                "{}'s branch {from} isn't here, so it starts from the base branch instead of stacking on it",
+                                b.key
+                            )),
+                        }
+                    }
+                    Ok(None) => note,
+                    Err(e) => Some(format!("{e:#}; it starts from the base branch")),
                 }
             }
         };
@@ -3045,6 +3214,9 @@ impl Engine {
         )?;
         let ir = self.item_rules(&self.item_by_id(id)?)?;
         let mut data = json!({ "abandoned_blockers": abandoned, "rules_note": note });
+        if let Some(k) = &stacked {
+            data["stacked_on"] = json!(k);
+        }
         if let Some(o) = &override_by {
             data["override"] = o.clone();
         }

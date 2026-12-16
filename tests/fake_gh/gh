@@ -5,10 +5,12 @@ a JSON file beside the repository's git folder (`<common dir>/fake-github.json`)
 Pull requests read their head commit from the fake remote (a bare repository
 whose path the state names), as GitHub does from the real one.
 """
+import atexit
 import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 
 
@@ -25,6 +27,26 @@ def fail(msg, code=1):
 
 
 STATE = os.path.join(common_dir(), "fake-github.json")
+LOCK = STATE + ".lock"
+
+
+def lock():
+    """Holds the state for this whole call, so two `gh` calls running at the
+    same time (or a test changing the state) can't undo each other's
+    changes. A folder, because making one is atomic everywhere."""
+    deadline = time.time() + 30
+    while True:
+        try:
+            os.mkdir(LOCK)
+            break
+        except FileExistsError:
+            if time.time() > deadline:
+                fail("the fake GitHub stayed locked")
+            time.sleep(0.01)
+    atexit.register(lambda: os.rmdir(LOCK))
+
+
+lock()
 
 
 def load():
@@ -219,7 +241,7 @@ def repo_api(st, method, rest, query, fields):
     if len(rest) == 2 and rest[0] == "pulls":
         pr = find(st, rest[1])
         if method == "PATCH":
-            for k in ("title", "body", "state"):
+            for k in ("title", "body", "state", "base"):
                 if k in fields:
                     pr[k] = fields[k]
         return view(st, pr)
