@@ -18,6 +18,10 @@ brief: |
   which tests you couldn't run and why. A failure EO Mini's own checks find later costs a whole
   extra round.
 
+  Submit only when your work is finished: if you ran the tests or anything else in the background,
+  wait for it to end and read its result first. Don't submit or ask while a command, test run or
+  process you started is still running.
+
   Why you're here:
   {{entry}}
 

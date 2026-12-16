@@ -913,3 +913,40 @@ fn the_agents_defer_to_the_brief_and_the_drive_skills_say_how_they_combine() {
         assert!(text.contains("`server_outdated`"), "{}", drive.display());
     }
 }
+
+/// The implementer and the reviewer, for Claude Code and Codex, and the
+/// shipped actions they're briefed from, say to hand in only once nothing
+/// the worker started is still running: a background test run left going
+/// after `submit` keeps the worker alive past the end of its order.
+#[test]
+fn workers_finish_what_they_started_before_they_hand_in() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["implementer", "reviewer"] {
+        for path in [
+            root.join(format!("plugin/agents/eom-{name}.md")),
+            root.join(format!("codex/agents/eom_{name}.toml")),
+        ] {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains("Finish everything before you submit or ask"),
+                "{}",
+                path.display()
+            );
+            assert!(
+                text.contains("while a command") && text.contains("is still running"),
+                "{}",
+                path.display()
+            );
+            // The rule comes before the one that says to submit.
+            let finish = text.find("Finish everything").unwrap();
+            let submit = text.find("Submit once").unwrap();
+            assert!(finish < submit, "{}", path.display());
+        }
+    }
+    for action in [
+        eom::templates::ACTION_IMPLEMENT,
+        eom::templates::ACTION_REVIEW,
+    ] {
+        assert!(action.contains("is still running"), "{action}");
+    }
+}
