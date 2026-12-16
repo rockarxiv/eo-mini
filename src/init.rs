@@ -298,6 +298,8 @@ verify:
   read: {read}   # folders in your home folder the sandbox may read (toolchains on PATH are found by themselves)
   hooks: {hooks}   # git hooks run as a check inside the sandbox: pre-commit, commit-msg
   size_limit_mb: {size_limit}   # new and binary files over this size fail the staged-files check (lockfiles are exempt)
+  reuse_build: {reuse_build}   # each item's check runs reuse its own build folder (EOM_BUILD_DIR; CARGO_TARGET_DIR for cargo)
+  jobs: {jobs}   # the most build jobs a check run starts at once; 0 for no limit, null for half the machine's CPUs
 commits:
   sign: {sign}   # sign the commits EO Mini makes (eom init checks it works without a prompt)
 ",
@@ -320,6 +322,12 @@ commits:
         read = yaml_list(&c.verify.read),
         hooks = yaml_list(&c.verify.hooks),
         size_limit = c.verify.size_limit_mb,
+        reuse_build = c.verify.reuse_build,
+        jobs = c
+            .verify
+            .jobs
+            .map(|j| j.to_string())
+            .unwrap_or_else(|| "null".into()),
         sign = c.commits.sign,
     )
 }

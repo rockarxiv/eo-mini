@@ -303,6 +303,15 @@ pub struct SandboxInput {
     pub env: Vec<String>,
     #[serde(default)]
     pub read: Vec<PathBuf>,
+    /// The item's build folder, which its check runs reuse
+    /// (`sandbox::build_dir`); none when `verify.reuse_build` is off, or for
+    /// a job queued before there was one.
+    #[serde(default)]
+    pub build_dir: Option<PathBuf>,
+    /// `verify.jobs`: the most build jobs at once, 0 for no limit; half the
+    /// machine's CPUs when not set.
+    #[serde(default)]
+    pub jobs: Option<u32>,
 }
 
 /// What a shipped script writes on stdout.

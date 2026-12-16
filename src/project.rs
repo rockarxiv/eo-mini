@@ -112,6 +112,17 @@ pub struct VerifyConfig {
     /// lockfiles are exempt.
     #[serde(default = "size_limit")]
     pub size_limit_mb: u64,
+    /// Keep a build folder for each item, beside its verify checkout, that
+    /// the item's check runs reuse (`EOM_BUILD_DIR` points at it, and
+    /// `CARGO_TARGET_DIR` at its `cargo` folder). Off, each run builds from
+    /// cold in the checkout.
+    #[serde(default = "yes")]
+    pub reuse_build: bool,
+    /// The most build jobs a check run starts at once (`CARGO_BUILD_JOBS`,
+    /// `CMAKE_BUILD_PARALLEL_LEVEL`, `EOM_JOBS`); 0 for no limit. Unset, half
+    /// the machine's CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -136,6 +147,8 @@ impl Default for VerifyConfig {
             read: Vec::new(),
             hooks: Vec::new(),
             size_limit_mb: size_limit(),
+            reuse_build: true,
+            jobs: None,
         }
     }
 }

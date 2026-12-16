@@ -162,6 +162,13 @@ fn clean(input: &Input) -> Result<Output> {
             fs::remove_dir_all(vc).with_context(|| format!("can't remove {}", vc.display()))?;
             removed.push("verify_checkout");
         }
+        // Its build folder goes with it.
+        let build = crate::sandbox::build_dir(vc);
+        if build.exists() {
+            fs::remove_dir_all(&build)
+                .with_context(|| format!("can't remove {}", build.display()))?;
+            removed.push("build_folder");
+        }
     }
     if input.remove.iter().any(|r| r == "worktree") {
         if let Some(admin) = &admin {

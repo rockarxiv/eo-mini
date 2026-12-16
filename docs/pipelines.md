@@ -84,6 +84,11 @@ Two limits keep an item from looping without a person:
 | `agent-config-edits` | Never fails: notes changes to agent settings (like `.claude/` or `AGENTS.md`) for the reviewer and the person. |
 | `tests` | The project's `test_cmd` from `eom/project.yaml` passes, in the verify sandbox. |
 
+Two settings in `eom/project.yaml` shape how `tests` builds:
+
+- `verify.reuse_build` (on unless set to `false`): each item keeps a build folder beside its verify checkout, `verify/<KEY>.build` in the project's data folder, that its check runs reuse, so only the item's first run builds from cold. The commands find it in `EOM_BUILD_DIR`, and cargo builds in its `cargo` folder (`CARGO_TARGET_DIR`). The folder is the item's own, never shared with another item; it's emptied whenever the verify checkout is made anew, and removed with the checkout when the item ends. Each run moves the checkout to the new commit with `checkout --force`, which gives every file the commit changed a new modification time, so the build tools rebuild what changed. Set it to `false` for tests that expect their build inside the checkout (`target/` for cargo).
+- `verify.jobs`: the most build jobs a check run starts at once, set as `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and `EOM_JOBS`. Unset, it's half the machine's CPUs (at least 1); `0` sets no limit. A value of your own for one of those variables wins over it only when `verify.env` names it.
+
 ## How a step, its action and the worker's agent file fit together
 
 An agent step's behaviour comes from three places:
