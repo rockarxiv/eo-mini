@@ -15,6 +15,7 @@ pub mod commands;
 pub mod contract;
 pub mod custom;
 pub mod doctor;
+pub mod edit;
 pub mod engine;
 pub mod gc;
 pub mod git;
