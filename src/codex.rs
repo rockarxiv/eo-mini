@@ -1,5 +1,9 @@
 //! Codex: the project config, agent files and skills `eom install --agent
 //! codex` writes, and the checks `eom doctor` runs on them (plan §6, §9, §13).
+//! With the Codex plugin (`codex/plugin/`, published by
+//! `.agents/plugins/marketplace.json`), the plugin brings the MCP server and
+//! the skills, and `eom install --agent codex --user` writes only the agents,
+//! in the user's own Codex folder, since Codex loads no agents from a plugin.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,13 @@ pub const CONFIG: &str = ".codex/config.toml";
 pub const SERVER: &str = "eom";
 /// The approval mode EO Mini's tools need, so scheduled runs don't stop on them.
 pub const APPROVAL: &str = "auto";
+/// The Codex plugin's name, as its `.codex-plugin/plugin.json` gives it.
+pub const PLUGIN: &str = "eom";
+/// The marketplace this repository publishes the Codex plugin in
+/// (`.agents/plugins/marketplace.json`).
+pub const MARKETPLACE: &str = "eo-mini";
+/// Where the skills go in a repository, relative to its top.
+const SKILLS: &str = ".agents/skills/";
 
 /// The files EO Mini ships for Codex: where each goes, relative to the
 /// repository's top, and what it holds.
@@ -93,22 +104,98 @@ pub fn agent(role: &str) -> Option<&'static str> {
     }
 }
 
+/// The agent files EO Mini ships, as `(file name, contents)`.
+pub fn agent_files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FILES
+        .iter()
+        .filter_map(|(rel, body)| rel.strip_prefix(".codex/agents/").map(|n| (n, *body)))
+}
+
+/// The skill files EO Mini ships, relative to a skills folder
+/// (`eom-drive/SKILL.md`), and what each holds. The Codex plugin carries the
+/// same files under its `skills/`.
+pub fn skill_files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FILES
+        .iter()
+        .filter_map(|(rel, body)| rel.strip_prefix(SKILLS).map(|n| (n, *body)))
+}
+
+/// The user's own Codex agents folder: `$CODEX_HOME/agents`, else `~/.codex/agents`.
+pub fn user_agents_dir() -> PathBuf {
+    codex_home().join("agents")
+}
+
 /// Whether EO Mini's Codex agent files are where Codex finds them: in the
 /// repository at `top` (`.codex/agents/`), or in the user's own Codex folder
 /// (`$CODEX_HOME/agents/`, else `~/.codex/agents/`).
 pub fn agents_installed(top: &Path) -> bool {
-    let agents = || {
-        FILES
-            .iter()
-            .filter(|(rel, _)| rel.starts_with(".codex/agents/"))
-    };
-    let home = codex_home();
-    agents().all(|(rel, _)| top.join(rel).is_file())
-        || agents().all(|(rel, _)| {
-            Path::new(rel)
-                .file_name()
-                .is_some_and(|n| home.join("agents").join(n).is_file())
-        })
+    let home = user_agents_dir();
+    agent_files().all(|(n, _)| top.join(".codex/agents").join(n).is_file())
+        || agent_files().all(|(n, _)| home.join(n).is_file())
+}
+
+/// EO Mini's agent files in the user's own Codex folder that are missing,
+/// and those that differ from what this eom ships, by file name.
+pub fn user_agents() -> (Vec<String>, Vec<String>) {
+    let dir = user_agents_dir();
+    let mut missing = Vec::new();
+    let mut stale = Vec::new();
+    for (name, body) in agent_files() {
+        match fs::read_to_string(dir.join(name)) {
+            Err(_) => missing.push(name.to_string()),
+            Ok(s) if s != body => stale.push(name.to_string()),
+            Ok(_) => {}
+        }
+    }
+    (missing, stale)
+}
+
+/// The Codex plugin as the user's Codex config records it.
+#[derive(Debug, Serialize)]
+pub struct PluginInstall {
+    /// `eom@eo-mini`, the key in the config's `plugins` table.
+    pub key: String,
+    pub enabled: bool,
+    /// The copies Codex keeps of the plugin, one folder per version.
+    pub cached: Vec<PathBuf>,
+}
+
+/// The Codex plugin, if the user's Codex config has it installed: a
+/// `[plugins."eom@eo-mini"]` table. Codex keeps the installed copy under
+/// `$CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/`.
+pub fn plugin_install() -> Option<PluginInstall> {
+    let key = format!("{PLUGIN}@{MARKETPLACE}");
+    let doc = fs::read_to_string(user_config())
+        .ok()?
+        .parse::<DocumentMut>()
+        .ok()?;
+    let entry = doc.get("plugins")?.get(&key)?;
+    let enabled = entry.get("enabled").and_then(Item::as_bool).unwrap_or(true);
+    let mut cached: Vec<PathBuf> = fs::read_dir(
+        codex_home()
+            .join("plugins/cache")
+            .join(MARKETPLACE)
+            .join(PLUGIN),
+    )
+    .map(|rd| {
+        rd.filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.join(".codex-plugin/plugin.json").is_file())
+            .collect()
+    })
+    .unwrap_or_default();
+    cached.sort();
+    Some(PluginInstall {
+        key,
+        enabled,
+        cached,
+    })
+}
+
+/// Whether a copy of the plugin has the skills this eom ships.
+pub fn plugin_skills_match(copy: &Path) -> bool {
+    skill_files().all(|(rel, body)| {
+        fs::read_to_string(copy.join("skills").join(rel)).is_ok_and(|s| s == body)
+    })
 }
 
 /// The user's Codex folder: `$CODEX_HOME`, else `~/.codex`.
@@ -154,20 +241,17 @@ pub struct FolderLine {
     pub added: bool,
 }
 
-/// Writes the project's Codex config entry, agent files and skills in the
-/// repository containing `dir`. Running it again changes only what differs.
-/// With `allow_folder`, which needs the person's yes, it also adds the
-/// project's worktree folder to `sandbox_workspace_write.writable_roots` in
-/// the user's Codex config, so workers may edit item worktrees (phase 6).
-pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
-    let repo = Repo::discover(dir)?;
-    let top = repo.toplevel;
-    let mut files = Vec::new();
-    for (rel, contents) in FILES {
-        let path = top.join(rel);
+/// Writes each of `files` under `base` where it differs, and says what it did.
+fn write_files<'a>(
+    base: &Path,
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<FileLine>> {
+    let mut lines = Vec::new();
+    for (rel, contents) in files {
+        let path = base.join(rel);
         let old = fs::read_to_string(&path).ok();
         let status = match old.as_deref() {
-            Some(o) if o == *contents => "unchanged",
+            Some(o) if o == contents => "unchanged",
             Some(_) => "updated",
             None => "written",
         };
@@ -179,11 +263,67 @@ pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
             paths::write_atomic(&path, contents)
                 .with_context(|| format!("can't write {}", path.display()))?;
         }
-        files.push(FileLine {
+        lines.push(FileLine {
             path,
             status: status.into(),
         });
     }
+    Ok(lines)
+}
+
+/// The project's worktree folder, for the repository at `top`, and whether
+/// Codex may write there; with `allow_folder` (the person's yes) it adds the
+/// folder to the user's Codex config. A note says what's left, naming
+/// `command`, the install command for the route in use.
+fn worktree_folder(
+    top: &Path,
+    user_config: &Path,
+    allow_folder: bool,
+    command: &str,
+    notes: &mut Vec<String>,
+) -> Result<Option<FolderLine>> {
+    let folder = match crate::project::Project::find(top) {
+        crate::project::Found::Project(p) => p
+            .registered
+            .as_ref()
+            .and_then(|r| crate::projects::worktree_folder(&r.project).ok()),
+        _ => None,
+    };
+    let Some(folder) = folder else {
+        return Ok(None);
+    };
+    let mut allowed_in = folder_allowed(top, &folder);
+    let mut added = false;
+    if allowed_in.is_none() && allow_folder {
+        add_writable_root(user_config, &folder)?;
+        allowed_in = Some(user_config.to_path_buf());
+        added = true;
+    }
+    if allowed_in.is_none() {
+        notes.push(format!(
+            "Codex's workers edit item worktrees in {}, outside the repository, which the sandbox doesn't let them write yet. With the person's yes, run `{command} --allow-worktree-folder` to add it to sandbox_workspace_write.writable_roots in {}.",
+            folder.display(),
+            user_config.display()
+        ));
+    }
+    Ok(Some(FolderLine {
+        folder,
+        allowed_in,
+        added,
+    }))
+}
+
+const PATH_NOTE: &str = "Codex starts `eom` from PATH, and it isn't on this shell's PATH. Add the folder eom is in (usually ~/.local/bin) to PATH, then start Codex again.";
+
+/// Writes the project's Codex config entry, agent files and skills in the
+/// repository containing `dir`. Running it again changes only what differs.
+/// With `allow_folder`, which needs the person's yes, it also adds the
+/// project's worktree folder to `sandbox_workspace_write.writable_roots` in
+/// the user's Codex config, so workers may edit item worktrees (phase 6).
+pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
+    let repo = Repo::discover(dir)?;
+    let top = repo.toplevel;
+    let files = write_files(&top, FILES.iter().copied())?;
 
     let config_path = top.join(CONFIG);
     let old = fs::read_to_string(&config_path).ok();
@@ -216,37 +356,13 @@ pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
     let trusted = trusted(&user_config, &top);
     let eom_on_path = on_path("eom");
     let mut notes = Vec::new();
-    let folder = match crate::project::Project::find(&top) {
-        crate::project::Found::Project(p) => p
-            .registered
-            .as_ref()
-            .and_then(|r| crate::projects::worktree_folder(&r.project).ok()),
-        _ => None,
-    };
-    let worktree_folder = match folder {
-        Some(folder) => {
-            let mut allowed_in = folder_allowed(&top, &folder);
-            let mut added = false;
-            if allowed_in.is_none() && allow_folder {
-                add_writable_root(&user_config, &folder)?;
-                allowed_in = Some(user_config.clone());
-                added = true;
-            }
-            if allowed_in.is_none() {
-                notes.push(format!(
-                    "Codex's workers edit item worktrees in {}, outside the repository, which the sandbox doesn't let them write yet. With the person's yes, run `eom install --agent codex --allow-worktree-folder` to add it to sandbox_workspace_write.writable_roots in {}.",
-                    folder.display(),
-                    user_config.display()
-                ));
-            }
-            Some(FolderLine {
-                folder,
-                allowed_in,
-                added,
-            })
-        }
-        None => None,
-    };
+    let worktree_folder = worktree_folder(
+        &top,
+        &user_config,
+        allow_folder,
+        "eom install --agent codex",
+        &mut notes,
+    )?;
     if !trusted {
         notes.push(format!(
             "Codex reads {CONFIG} only in a project it trusts. Open {} in Codex and trust it when asked.",
@@ -254,9 +370,7 @@ pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
         ));
     }
     if !eom_on_path {
-        notes.push(
-            "Codex starts `eom` from PATH, and it isn't on this shell's PATH. Add the folder eom is in (usually ~/.local/bin) to PATH, then start Codex again.".into(),
-        );
+        notes.push(PATH_NOTE.into());
     }
     notes.push(format!(
         "Commit {CONFIG}, .codex/agents/ and .agents/skills/ so they stay with the repository, then start a new Codex chat at {} and run $eom-drive. In the Codex app, $eom-setup creates the 10-minute scheduled tick.",
@@ -268,6 +382,73 @@ pub fn install(dir: &Path, allow_folder: bool) -> Result<InstallReport> {
         config,
         user_config,
         trusted,
+        eom_on_path,
+        worktree_folder,
+        notes,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserInstallReport {
+    /// The user's own Codex agents folder the agents went to.
+    pub agents_folder: PathBuf,
+    pub files: Vec<FileLine>,
+    /// The user's Codex config, where the plugin and writable_roots are recorded.
+    pub user_config: PathBuf,
+    /// The Codex plugin, if the user's Codex config has it.
+    pub plugin: Option<PluginInstall>,
+    pub eom_on_path: bool,
+    /// The worktree folder of the project `eom` was run in, if any, and
+    /// whether Codex may write there.
+    pub worktree_folder: Option<FolderLine>,
+    pub notes: Vec<String>,
+}
+
+/// The agents-only install for the Codex plugin, once per machine: writes
+/// EO Mini's agent files to the user's own Codex folder, where Codex loads
+/// them for every repository, and touches no repository. Run in a project,
+/// with `allow_folder` (the person's yes), it also lets Codex's sandbox
+/// write in that project's worktree folder.
+pub fn install_user(dir: &Path, allow_folder: bool) -> Result<UserInstallReport> {
+    let agents_folder = user_agents_dir();
+    let files = write_files(&agents_folder, agent_files())?;
+    let user_config = user_config();
+    let plugin = plugin_install();
+    let eom_on_path = on_path("eom");
+    let mut notes = Vec::new();
+    let worktree_folder = match Repo::discover(dir) {
+        Ok(repo) => worktree_folder(
+            &repo.toplevel,
+            &user_config,
+            allow_folder,
+            "eom install --agent codex --user",
+            &mut notes,
+        )?,
+        Err(_) => None,
+    };
+    if allow_folder && worktree_folder.is_none() {
+        notes.push("No EO Mini project here, so no worktree folder was added. Run this again in a repository of the project.".into());
+    }
+    match &plugin {
+        None => notes.push(format!(
+            "The Codex plugin brings EO Mini's MCP server and skills. Install it with `codex plugin marketplace add rockarxiv/eo-mini` and `codex plugin add {PLUGIN}@{MARKETPLACE}`, then start a new Codex chat."
+        )),
+        Some(p) if !p.enabled => notes.push(format!(
+            "The Codex plugin {} is switched off in {}. Switch it on in Codex's plugin settings.",
+            p.key,
+            user_config.display()
+        )),
+        Some(_) => {}
+    }
+    if !eom_on_path {
+        notes.push(PATH_NOTE.into());
+    }
+    notes.push("Start a new Codex chat at a repository's top folder and run $eom-drive. In the Codex app, $eom-setup creates the 10-minute scheduled tick for that repository.".into());
+    Ok(UserInstallReport {
+        agents_folder,
+        files,
+        user_config,
+        plugin,
         eom_on_path,
         worktree_folder,
         notes,

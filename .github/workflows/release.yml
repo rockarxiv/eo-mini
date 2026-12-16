@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching the version in Cargo.toml and
-# plugin/.claude-plugin/plugin.json) to publish release builds with checksums.
+# Push a tag like v0.2.0 (matching the version in Cargo.toml,
+# plugin/.claude-plugin/plugin.json and codex/plugin/.codex-plugin/plugin.json)
+# to publish release builds with checksums.
 # `gh release download` fetches them while the repository is private.
 on:
   push:
@@ -25,8 +26,9 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           plugin="$(jq -r .version plugin/.claude-plugin/plugin.json)"
-          echo "tag $tag, crate $crate, plugin $plugin"
-          test "$tag" = "$crate" && test "$tag" = "$plugin"
+          codex="$(jq -r .version codex/plugin/.codex-plugin/plugin.json)"
+          echo "tag $tag, crate $crate, plugin $plugin, codex plugin $codex"
+          test "$tag" = "$crate" && test "$tag" = "$plugin" && test "$tag" = "$codex"
 
   build:
     name: build (${{ matrix.target }})

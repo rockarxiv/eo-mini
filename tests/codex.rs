@@ -349,3 +349,276 @@ fn codex_agents_in_the_users_own_folder_are_used_too() {
     assert_eq!(v["agent"], "eom_implementer", "{v}");
     assert_eq!(v["fallback_agent"], "default", "{v}");
 }
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap())
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Every file under `dir`, relative to it, with forward slashes.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy();
+                found.push(rel.replace('\\', "/"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn the_codex_plugin_carries_the_server_and_the_same_skills() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plugin = root.join("codex/plugin");
+
+    // The older `.codex-plugin/plugin.json` format, whose MCP server starts
+    // in the session's folder, where `eom mcp` finds its project.
+    let manifest = read_json(&plugin.join(".codex-plugin/plugin.json"));
+    assert_eq!(manifest["name"], eom::codex::PLUGIN);
+    // The release workflow checks the tag against it.
+    assert_eq!(manifest["version"], eom::VERSION);
+    assert_eq!(manifest["skills"], "./skills/");
+    assert_eq!(manifest["mcpServers"], "./.mcp.json");
+
+    let mcp = read_json(&plugin.join(".mcp.json"));
+    let servers = mcp["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1, "{mcp}");
+    let eom = &mcp["mcpServers"][eom::codex::SERVER];
+    assert_eq!(eom["command"], "eom", "a bare eom from PATH: {mcp}");
+    assert_eq!(eom["args"], json!(["mcp"]));
+    assert!(
+        eom.get("cwd").is_none(),
+        "eom mcp finds its project from the folder it starts in: {mcp}"
+    );
+
+    // Codex reads .agents/plugins/marketplace.json ahead of Claude Code's.
+    let market = read_json(&root.join(".agents/plugins/marketplace.json"));
+    assert_eq!(market["name"], eom::codex::MARKETPLACE);
+    let entry = &market["plugins"][0];
+    assert_eq!(entry["name"], eom::codex::PLUGIN);
+    assert_eq!(entry["source"]["source"], "local");
+    assert_eq!(entry["source"]["path"], "./codex/plugin");
+
+    // The plugin's skills are codex/skills, file for file, and what
+    // `eom install --agent codex` writes to .agents/skills/.
+    let skills = files_under(&plugin.join("skills"));
+    assert_eq!(skills, files_under(&root.join("codex/skills")));
+    let shipped: Vec<String> = {
+        let mut v: Vec<String> = eom::codex::skill_files()
+            .map(|(rel, _)| rel.to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(skills, shipped, "every skill file is shipped");
+    for (rel, body) in eom::codex::skill_files() {
+        assert_eq!(
+            fs::read_to_string(plugin.join("skills").join(rel)).unwrap(),
+            body,
+            "codex/plugin/skills/{rel} differs from codex/skills/{rel}"
+        );
+    }
+    assert!(eom::codex::plugin_skills_match(&plugin));
+    // Codex loads agents only from its own folders, never from a plugin.
+    assert!(!plugin.join("agents").exists());
+}
+
+/// Marks the Codex plugin installed in a Codex home, with a cached copy of
+/// the repository's plugin folder, as `codex plugin add` leaves it.
+fn install_plugin(home: &Path, enabled: bool) {
+    let config = home.join("config.toml");
+    let old = fs::read_to_string(&config).unwrap_or_default();
+    fs::write(
+        &config,
+        format!(
+            "{old}\n[plugins.\"{}@{}\"]\nenabled = {enabled}\n",
+            eom::codex::PLUGIN,
+            eom::codex::MARKETPLACE
+        ),
+    )
+    .unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("codex/plugin");
+    let copy = home
+        .join("plugins/cache")
+        .join(eom::codex::MARKETPLACE)
+        .join(eom::codex::PLUGIN)
+        .join(eom::VERSION);
+    for rel in files_under(&src) {
+        let to = copy.join(&rel);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(src.join(&rel), to).unwrap();
+    }
+}
+
+#[test]
+fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(eom_bin())
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("CODEX_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let doctor = || text(&run(&["doctor"]));
+
+    let out = run(&["install", "--agent", "codex", "--user", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let r: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["codex"].clone();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{r}");
+    assert!(files.iter().all(|f| f["status"] == "written"), "{r}");
+    for (name, body) in eom::codex::agent_files() {
+        assert_eq!(
+            fs::read_to_string(home.path().join("agents").join(name)).unwrap(),
+            body
+        );
+    }
+    // Nothing in the repository.
+    assert!(!repo.dir.join(".codex").exists());
+    assert!(!repo.dir.join(".agents").exists());
+    assert!(r["plugin"].is_null(), "{r}");
+    assert!(
+        r["notes"]
+            .to_string()
+            .contains("codex plugin add eom@eo-mini"),
+        "{r}"
+    );
+
+    // Again: nothing changes, and the text output names the agents folder.
+    let out = run(&["install", "--agent", "codex", "--user"]);
+    let t = text(&out);
+    assert!(t.contains("Codex agents, for every repository"), "{t}");
+    assert!(t.contains("eom_planner.toml (unchanged)"), "{t}");
+
+    // Without the plugin, agents alone don't set Codex up.
+    let t = doctor();
+    assert!(!t.contains("Codex's EO Mini plugin"), "{t}");
+
+    // With the plugin: no repository setup needed, and no trust check.
+    install_plugin(home.path(), true);
+    let t = doctor();
+    assert!(
+        t.contains("Codex's EO Mini plugin (eom@eo-mini) is installed"),
+        "{t}"
+    );
+    assert!(t.contains("Codex's EO Mini agents in"), "{t}");
+    assert!(t.contains("match this eom"), "{t}");
+    // Codex's trust check only (Windows doctor also says "trust a verify").
+    assert!(!t.contains("Codex trusts"), "{t}");
+    assert!(!t.contains("Codex doesn't trust"), "{t}");
+    assert!(!t.contains("has no `eom` MCP server"), "{t}");
+    assert!(!t.contains("plugin's skills aren't"), "{t}");
+    assert!(
+        t.contains("No Codex scheduled tick has run in this repository yet"),
+        "{t}"
+    );
+    let out = run(&["install", "--agent", "codex", "--user", "--json"]);
+    let r: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["codex"].clone();
+    assert_eq!(r["plugin"]["enabled"], true, "{r}");
+
+    // An old agent file, or an old copy of the plugin, is pointed out.
+    fs::write(
+        home.path().join("agents/eom_reviewer.toml"),
+        "name = \"x\"\n",
+    )
+    .unwrap();
+    let skill = home
+        .path()
+        .join("plugins/cache/eo-mini/eom")
+        .join(eom::VERSION)
+        .join("skills/eom-drive/SKILL.md");
+    fs::write(&skill, "old").unwrap();
+    let t = doctor();
+    assert!(
+        t.contains("not what this eom ships: eom_reviewer.toml"),
+        "{t}"
+    );
+    assert!(t.contains("eom install --agent codex --user"), "{t}");
+    assert!(
+        t.contains("plugin's skills aren't the ones this eom ships"),
+        "{t}"
+    );
+
+    // Set up per repository as well: doctor says to keep one.
+    install(&repo.dir);
+    let t = doctor();
+    assert!(t.contains("both from its plugin"), "{t}");
+
+    // The worktree folder works from the user install too, on the person's yes.
+    let out = run(&[
+        "install",
+        "--agent",
+        "codex",
+        "--user",
+        "--allow-worktree-folder",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+    let r: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["codex"].clone();
+    assert_eq!(r["worktree_folder"]["added"], true, "{r}");
+    let user = fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(user.contains("[plugins.\"eom@eo-mini\"]"), "{user}");
+    assert!(user.contains("writable_roots"), "{user}");
+}
+
+#[test]
+fn a_switched_off_plugin_is_said_so() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    install_plugin(home.path(), false);
+    let out = Command::new(eom_bin())
+        .arg("doctor")
+        .current_dir(&repo.dir)
+        .env("CODEX_HOME", home.path())
+        .output()
+        .unwrap();
+    let t = text(&out);
+    assert!(t.contains("plugin (eom@eo-mini) is switched off"), "{t}");
+    assert!(!t.contains("has no `eom` MCP server"), "{t}");
+}
+
+#[test]
+fn with_the_plugin_the_worktree_folder_notes_name_the_user_install() {
+    let repo = Repo::new(&[]);
+    let home = tempfile::tempdir().unwrap();
+    install_plugin(home.path(), true);
+    let run = |args: &[&str]| {
+        Command::new(eom_bin())
+            .args(args)
+            .current_dir(&repo.dir)
+            .env("CODEX_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let want = "eom install --agent codex --user --allow-worktree-folder";
+
+    let out = run(&["install", "--agent", "codex", "--user", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let r: Value = serde_json::from_slice::<Value>(&out.stdout).unwrap()["codex"].clone();
+    assert!(r["worktree_folder"]["allowed_in"].is_null(), "{r}");
+    assert!(r["notes"].to_string().contains(want), "{r}");
+    // Nothing in the repository.
+    assert!(!repo.dir.join(".codex").exists());
+
+    let t = text(&run(&["doctor"]));
+    assert!(
+        t.contains("Codex's sandbox can't write in the worktree folder"),
+        "{t}"
+    );
+    assert!(t.contains(want), "{t}");
+    assert!(
+        !t.contains("eom install --agent codex --allow-worktree-folder"),
+        "{t}"
+    );
+}

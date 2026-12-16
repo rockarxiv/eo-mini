@@ -38,4 +38,4 @@ Before or right after you file an item, tell the person in a line how it will en
 
 ## The worktree folder
 
-Workers edit item worktrees in the project's worktree folder (`project_read` gives it), outside the repositories. The agent host has to allow that folder. If a worker can't edit there, tell the person to run `eom doctor`, which says what's missing: for Claude Code, `eom permissions` shows the rules and adds them with `--write` on their yes; for Codex, `eom install --agent codex --allow-worktree-folder` adds the folder to its sandbox on their yes.
+Workers edit item worktrees in the project's worktree folder (`project_read` gives it), outside the repositories. The agent host has to allow that folder. If a worker can't edit there, tell the person to run `eom doctor`, which says what's missing: for Claude Code, `eom permissions` shows the rules and adds them with `--write` on their yes; for Codex, `eom install --agent codex --allow-worktree-folder` adds the folder to its sandbox on their yes, or with EO Mini's Codex plugin `eom install --agent codex --user --allow-worktree-folder`, run in a repository of the project.

@@ -582,6 +582,13 @@ pub fn uninstall(yes: bool, keep_binary: bool) -> Result<UninstallReport> {
                 crate::claude::MARKETPLACE,
                 crate::claude::MARKETPLACE
             ),
+            format!(
+                "If Codex has EO Mini's plugin: `codex plugin remove {}@{}`, then `codex plugin marketplace remove {}`, and delete eom_implementer.toml, eom_reviewer.toml and eom_planner.toml from {}.",
+                crate::codex::PLUGIN,
+                crate::codex::MARKETPLACE,
+                crate::codex::MARKETPLACE,
+                crate::codex::user_agents_dir().display()
+            ),
             "In each repository: delete `.eom/` (the item worktrees) and run `git worktree prune`; remove the `/.eom/` line from `.git/info/exclude` and EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless you remove it.".to_string(),
             format!(
                 "EO Mini's data (the project stores and job logs) is in {}. Delete it only if the person says so; archived work stays in each repository under refs/eom/archive/.",

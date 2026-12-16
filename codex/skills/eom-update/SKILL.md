@@ -11,7 +11,7 @@ An update has two parts: EO Mini itself, then the `eom/` folder of each reposito
 
 - A release build: run `eom self-update`. With no newer release, it says so and changes nothing.
 - A build from source: in the EO Mini checkout, `git pull`, build it again as INSTALL.md says, then run `eom install` with the new binary.
-- Then update the plugin: `claude plugin marketplace update eo-mini` and `claude plugin update eom@eo-mini`. In each repository driven from Codex, run `eom install --agent codex` again.
+- Then update the plugin: `claude plugin marketplace update eo-mini` and `claude plugin update eom@eo-mini`. For Codex with EO Mini's plugin: `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`; in each repository set up for Codex on its own, run `eom install --agent codex` again.
 - Tell the person to restart their Claude Code sessions and start new Codex chats, which keep running the old version until then.
 
 Items already running keep the copy of the rules they started with, so nothing here changes them.
