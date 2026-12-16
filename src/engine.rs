@@ -2312,6 +2312,11 @@ impl Engine {
                     .iter()
                     .map(|r| crate::paths::expand_home(r))
                     .collect(),
+                build_dir: config
+                    .verify
+                    .reuse_build
+                    .then(|| crate::sandbox::build_dir(&checkout)),
+                jobs: config.verify.jobs,
             },
             hooks: config.verify.hooks.clone(),
             sign: config.commits.sign,
