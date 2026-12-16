@@ -433,3 +433,121 @@ fn a_quiet_pr_gives_up_after_give_up_after() {
     assert_eq!(result, "timed_out", "{payload}");
     assert!(payload["why"].as_str().unwrap().contains("1d"), "{payload}");
 }
+
+/// WATCHED on `eom:watch-pr@2`, which also says once per PR when its checks
+/// have passed; here that asks the person, who sends it back to watching.
+fn told_when_checks_pass(repo: &Repo) {
+    let yaml = WATCHED
+        .replace("name: Watched", "name: Told")
+        .replace("run: eom:watch-pr@1", "run: eom:watch-pr@2")
+        .replace(
+            "conflict: sync, checks_failed: implement,",
+            "conflict: sync, checks_failed: implement, checks_passed: told,",
+        )
+        .replace(
+            "  - id: needs-attention\n",
+            "  - id: told
+    kind: person
+    question: \"The checks passed.\"
+    results: [ok]
+    routes: { ok: watch }
+  - id: needs-attention\n",
+        );
+    std::fs::write(repo.dir.join("eom/pipelines/told.yaml"), yaml).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "Told pipeline"]);
+}
+
+/// Takes a new item on the `told` pipeline to its PR watch.
+fn to_told_watch(engine: &Engine, driver: &Driver, repo: &Repo, title: &str) -> String {
+    let key = engine
+        .create_item(&NewItem {
+            title: title.into(),
+            body: format!("{title}, please."),
+            pipeline: Some("told".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(engine, &key, "implement");
+    implement(engine, driver, repo, &key, "hello.txt", "hello\n");
+    wait_for_step(engine, &key, "mark-ready");
+    decide(engine, &key, "ready");
+    wait_for_step(engine, &key, "watch");
+    key
+}
+
+fn watch_looks(engine: &Engine, key: &str) -> i64 {
+    engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'watch' AND state = 'done'
+               AND item_id = (SELECT id FROM items WHERE key = ?1)",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn watch_pr_2_says_once_per_pr_when_its_checks_pass() {
+    let (repo, gh) = project();
+    told_when_checks_pass(&repo);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = to_told_watch(&engine, &driver, &repo, "Add a greeting");
+
+    // A failing check comes first: back to the implementer, not "passed".
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    gh.check(&pushed, "test", "failure");
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello, fixed\n").unwrap();
+    done(&engine, &tok, "Fix the test");
+    wait_for_step(&engine, &key, "review");
+    let tok = lease(&engine, &driver, &key, "review");
+    engine
+        .submit(&tok, &json!({ "result": "approved", "summary": "Fine." }))
+        .unwrap();
+    wait_for_step(&engine, &key, "watch");
+
+    // The fix's checks pass: the watch says so.
+    let fixed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    assert_ne!(pushed, fixed);
+    gh.check(&fixed, "test", "success");
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "told");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "checks_passed", "{payload}");
+
+    // Only once for this PR, though its checks keep passing.
+    decide(&engine, &key, "ok");
+    wait_for_step(&engine, &key, "watch");
+    run_now(&engine, &key, "watch");
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+}
+
+#[test]
+fn watch_pr_2_takes_two_looks_to_say_a_pr_without_checks_passed() {
+    let (repo, _gh) = project();
+    told_when_checks_pass(&repo);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = to_told_watch(&engine, &driver, &repo, "Add a greeting");
+
+    // GitHub may not have started the checks yet on the first look, so a
+    // PR with none is only taken as passing on the second.
+    run_now(&engine, &key, "watch");
+    if step(&engine, &key).as_deref() == Some("watch") {
+        assert_eq!(watch_looks(&engine, &key), 1);
+        run_now(&engine, &key, "watch");
+    }
+    assert_at(&engine, &key, "told");
+    assert!(watch_looks(&engine, &key) >= 2);
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "checks_passed", "{payload}");
+}

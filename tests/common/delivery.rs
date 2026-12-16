@@ -25,8 +25,25 @@ pub fn review(engine: &Engine, driver: &Driver, key: &str) {
         .unwrap();
 }
 
-/// A new delivery item, through its regular PR and the one-time reviewers
-/// question (answered "none"), watching.
+/// The PR's checks pass on its head: the watch reports `checks_passed`
+/// once, and the item goes on to ask for its reviewers.
+/// Lets the item's PR watch see that the repository runs no checks: that
+/// takes two looks at the same head, so it forces the watch twice.
+pub fn pass_without_checks(engine: &Engine, key: &str) {
+    wait_for_step(engine, key, "watch-pr");
+    run_now(engine, key, "watch");
+    run_now(engine, key, "watch");
+}
+
+pub fn pass_checks(engine: &Engine, gh: &Github, key: &str) {
+    wait_for_step(engine, key, "watch-pr");
+    let head = engine.item(key).unwrap().pushed_commit.unwrap();
+    gh.check(&head, "ci", "success");
+    run_now(engine, key, "watch");
+}
+
+/// A new delivery item, through its regular PR, its checks passing and the
+/// one-time reviewers question (answered "none"), watching.
 pub fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> String {
     let key = engine
         .create_item(&NewItem {
@@ -43,7 +60,9 @@ pub fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> S
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(engine, &tok, "Write hello.txt");
     review(engine, driver, &key);
-    // The repository's reviewers were never set, so the person is asked once.
+    // The PR's checks pass, and the repository's reviewers were never set,
+    // so the person is asked once.
+    pass_checks(engine, gh, &key);
     wait_for_step(engine, &key, "choose-reviewers");
     decide(engine, &key, "no_reviewers");
     // request-reviewers again (now "none"), reply-pr with nothing pending, the watch.

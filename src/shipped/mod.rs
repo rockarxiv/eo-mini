@@ -368,6 +368,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
         ("watch-pr", 1) => watch_pr::run(input),
+        ("watch-pr", 2) => watch_pr::run_v2(input),
         ("reply-pr", 1) => reply_pr::run(input),
         ("publish", 1) => publish::run(input),
         _ => {
@@ -394,6 +395,7 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("reopen-pr", 1),
     ("pr-state", 1),
     ("watch-pr", 1),
+    ("watch-pr", 2),
     ("reply-pr", 1),
 ];
 
