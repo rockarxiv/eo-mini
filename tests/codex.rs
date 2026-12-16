@@ -514,7 +514,9 @@ fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
     );
     assert!(t.contains("Codex's EO Mini agents in"), "{t}");
     assert!(t.contains("match this eom"), "{t}");
-    assert!(!t.contains("trust"), "{t}");
+    // Codex's trust check only (Windows doctor also says "trust a verify").
+    assert!(!t.contains("Codex trusts"), "{t}");
+    assert!(!t.contains("Codex doesn't trust"), "{t}");
     assert!(!t.contains("has no `eom` MCP server"), "{t}");
     assert!(!t.contains("plugin's skills aren't"), "{t}");
     assert!(
