@@ -6,7 +6,7 @@
 use serde_json::json;
 
 mod common;
-use common::delivery::review;
+use common::delivery::{pass_without_checks, review};
 use common::github::{self, Github};
 use common::work::*;
 use common::*;
@@ -69,6 +69,9 @@ fn to_watch(
     std::fs::write(repo.worktree(key).join(file), "hello\n").unwrap();
     done(engine, &tok, &format!("Write {file}"));
     review(engine, driver, key);
+    // No checks run here, so reviewers are asked for once the PR watch has
+    // seen that on two looks.
+    pass_without_checks(engine, key);
     match reviewers {
         Some("") => {}
         Some(answer) => {

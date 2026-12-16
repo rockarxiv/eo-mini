@@ -322,7 +322,10 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         items_at_risk: Vec::new(),
         running: Vec::new(),
     };
-    let work = tempfile_dir()?;
+    // The download folder goes when this returns, whether the update
+    // worked or not.
+    let work_dir = TempDir(tempfile_dir()?);
+    let work = &work_dir.0;
     let (tarball, sums) = if let Some(from) = &opts.from {
         report.release = from.display().to_string();
         let sums = PathBuf::from(format!("{}.sha256", from.display()));
@@ -471,8 +474,17 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
     report.updated = true;
     report.message = format!("Updated eom {current} to {}.", to.version);
     report.to = Some(to);
-    let _ = fs::remove_dir_all(&work);
     Ok(report)
+}
+
+/// A folder of EO Mini's own that is removed, with everything in it, when
+/// this is dropped.
+pub(crate) struct TempDir(pub PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The `tar` that unpacks a release. On Windows that's the one Windows ships
@@ -644,6 +656,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_download_folder_goes_whether_the_update_works_or_not() {
+        let dir = tempfile_dir().unwrap();
+        fs::write(dir.join("eom.tar.gz"), "x").unwrap();
+        drop(TempDir(dir.clone()));
+        assert!(!dir.exists());
+
+        // A failing update returns early with `?`, or panics: the folder goes too.
+        let dir = tempfile_dir().unwrap();
+        let failing = |d: &Path| -> Result<()> {
+            let _work = TempDir(d.to_path_buf());
+            fs::create_dir_all(d.join("unpacked"))?;
+            bail!("can't unpack")
+        };
+        assert!(failing(&dir).is_err());
+        assert!(!dir.exists());
+        let dir = tempfile_dir().unwrap();
+        let d = dir.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _work = TempDir(d);
+            panic!("the update broke");
+        });
+        assert!(panicked.is_err());
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn version_lines_and_script_references() {

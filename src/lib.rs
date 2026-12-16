@@ -32,6 +32,7 @@ pub mod paths;
 pub mod pause;
 pub mod pipeline;
 pub mod poll;
+pub mod pr_description;
 pub mod preview;
 pub mod proc;
 pub mod profiles;

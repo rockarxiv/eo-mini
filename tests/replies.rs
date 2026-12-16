@@ -10,7 +10,7 @@ mod common;
 
 use serde_json::{Value, json};
 
-use common::delivery::{project, review, watching};
+use common::delivery::{pass_checks, project, review, watching};
 use common::github::Github;
 use common::work::*;
 use common::*;
@@ -298,6 +298,7 @@ fn an_approved_plan_moves_on_from_the_persons_older_answer() {
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(&engine, &tok, "Write hello.txt");
     review(&engine, &driver, &key);
+    pass_checks(&engine, &gh, &key);
     wait_for_step(&engine, &key, "choose-reviewers");
     let d = decision(&engine, &key);
     engine

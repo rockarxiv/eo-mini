@@ -659,7 +659,16 @@ impl Engine {
         };
         let (pipeline, findings, runnable) = check_pipeline(&rules, &config, &name, &src, &ctx)?;
         let mut notes = Vec::new();
-        if rules.source == snapshot::Source::WorkingTree {
+        let eom_rel = ctx
+            .eom_dir
+            .strip_prefix(&top)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| EOM_DIR.to_string());
+        // A repository that keeps eom/ out of git on purpose has nothing to
+        // commit: its items always run on the working tree's rules.
+        if rules.source == snapshot::Source::WorkingTree
+            && !crate::project::eom_kept_out_of_git(&ctx.repo, &eom_rel)
+        {
             notes.push(format!(
                 "eom/ isn't committed on {base} yet, so this item took its rules from your working tree. Commit eom/ so later items start from the same rules."
             ));
@@ -1805,7 +1814,8 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
-            body: item.body.clone(),
+            title: crate::pr_description::title(&item.title, Self::reference(item)),
+            body: self.pr_description(item)?,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
@@ -1819,6 +1829,32 @@ impl Engine {
             last_decision_at: self.last_decision_at(item.id)?,
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// What the item is called outside EO Mini: its outside ticket, or else
+    /// its key.
+    fn reference(item: &Item) -> &str {
+        crate::pr_description::reference(item.ticket.as_deref(), &item.key)
+    }
+
+    /// The description for the item's new PR: what changed, why and how it
+    /// was tested, from its entries (see `pr_description`).
+    fn pr_description(&self, item: &Item) -> Result<String> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT payload FROM entries WHERE item_id = ?1 ORDER BY id")?;
+        let payloads: Vec<Value> = stmt
+            .query_map([item.id], |r| r.get::<_, String>(0))?
+            .filter_map(|p| p.ok())
+            .map(|p| serde_json::from_str(&p).unwrap_or(Value::Null))
+            .collect();
+        Ok(crate::pr_description::describe(
+            &item.title,
+            &item.body,
+            Self::reference(item),
+            item.last_verified_commit.as_deref(),
+            &payloads,
+        ))
     }
 
     /// The reviewers the person chose at the item's own `reviewers` or
@@ -2358,6 +2394,11 @@ impl Engine {
                     .iter()
                     .map(|r| crate::paths::expand_home(r))
                     .collect(),
+                build_dir: config
+                    .verify
+                    .reuse_build
+                    .then(|| crate::sandbox::build_dir(&checkout)),
+                jobs: config.verify.jobs,
             },
             hooks: config.verify.hooks.clone(),
             sign: config.commits.sign,

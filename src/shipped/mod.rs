@@ -114,7 +114,13 @@ pub struct RemoteInput {
     /// haven't said yet; empty when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
-    /// The item's text, for a new pull request.
+    /// The title for a new pull request: the item's outside ticket, or else
+    /// its key, then its title (`pr_description::title`). Empty from an
+    /// older `eom`: the item's title alone.
+    #[serde(default)]
+    pub title: String,
+    /// The description for a new pull request: what changed, why and how
+    /// it was tested (`pr_description`), or the item's text.
     #[serde(default)]
     pub body: String,
     /// The project's id, for the hidden marker on what EO Mini posts.
@@ -307,6 +313,15 @@ pub struct SandboxInput {
     pub env: Vec<String>,
     #[serde(default)]
     pub read: Vec<PathBuf>,
+    /// The item's build folder, which its check runs reuse
+    /// (`sandbox::build_dir`); none when `verify.reuse_build` is off, or for
+    /// a job queued before there was one.
+    #[serde(default)]
+    pub build_dir: Option<PathBuf>,
+    /// `verify.jobs`: the most build jobs at once, 0 for no limit; half the
+    /// machine's CPUs when not set.
+    #[serde(default)]
+    pub jobs: Option<u32>,
 }
 
 /// What a shipped script writes on stdout.
@@ -357,6 +372,7 @@ pub fn run(name: &str, version: u32, input: &Input) -> Result<Output> {
         ("reopen-pr", 1) => pr::reopen(input),
         ("pr-state", 1) => pr::state(input),
         ("watch-pr", 1) => watch_pr::run(input),
+        ("watch-pr", 2) => watch_pr::run_v2(input),
         ("reply-pr", 1) => reply_pr::run(input),
         ("publish", 1) => publish::run(input),
         _ => {
@@ -383,6 +399,7 @@ pub const RUNNABLE: &[(&str, u32)] = &[
     ("reopen-pr", 1),
     ("pr-state", 1),
     ("watch-pr", 1),
+    ("watch-pr", 2),
     ("reply-pr", 1),
 ];
 

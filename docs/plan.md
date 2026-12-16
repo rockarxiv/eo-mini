@@ -132,7 +132,7 @@ EO Mini is an **instructor, not an enforcer**. It can't control which tools an a
 - An item only changes step through EO Mini's own routing, recorded in an append-only event log.
 - An answer is checked against its schema. On a step with `verify:`, **EO Mini makes the commit itself** from the worktree when the worker submits, then runs its own checks on that commit in the item's **verify checkout** (§7), a separate checkout EO Mini owns, so later edits to the worktree can't change what's tested. Only a verified commit moves on: syncing with the base branch produces a new commit, which is verified again before `publish` pushes it, and `publish` pushes only the last verified commit, never whatever the branch holds at the time. `sync` and the reviewer start from the last verified commit, not from whatever the worktree holds (§7).
 - A worker whose order was handed to someone else can't record an answer: `submit`, `ask` and `heartbeat` with an older lease generation are refused (§7). That fences answers, not files. A stale worker that's still running can keep editing the worktree, which is why only verified commits move on, and why the driver is told to stop a worker whose order expired.
-- An item runs on the rules it started with. EO Mini snapshots the pipeline, the actions, `project.yaml`, the manifests of the scripts the item uses and any custom script itself (with a content hash) when the item is created, from the committed versions at the base branch commit the item's worktree starts from (§7), so for a blocked item when it unblocks. Before `eom/` is first committed, it takes them from the working tree and says so. If the files under `eom/` change, `project_status` says so, and new items pick up the change. EO Mini's built-in logic (the verifier itself) isn't part of the snapshot; it's covered by the contract version (§7).
+- An item runs on the rules it started with. EO Mini snapshots the pipeline, the actions, `project.yaml`, the manifests of the scripts the item uses and any custom script itself (with a content hash) when the item is created, from the committed versions at the base branch commit the item's worktree starts from (§7), so for a blocked item when it unblocks. Before `eom/` is first committed, it takes them from the working tree and says so. A repository that keeps `eom/` out of git on purpose (ignored by `.gitignore` or `.git/info/exclude`, and untracked) always takes them from the working tree, with no advice to commit. If the files under `eom/` change, `project_status` says so, and new items pick up the change. EO Mini's built-in logic (the verifier itself) isn't part of the snapshot; it's covered by the contract version (§7).
 - Each decision records how it arrived: through the driver's `decide` call with the quoted words, through `eom decide` on a terminal, or, for a failed job the driver judged (§12), through `agent_decide` with the agent's reason. That's a record of the channel, not proof of who was at the keyboard.
 
 **What EO Mini only guides:**
@@ -248,7 +248,7 @@ steps:
     kind: script
     run: eom:publish@3                   # scan; push the verified commit; open a PR, ready for review, if the branch never had one
     routes:
-      opened: request-reviewers
+      opened: reply-pr                   # reviewers are asked once the PR's checks pass (watch-pr)
       pushed_draft: mark-ready           # someone made the PR a draft on GitHub; taking it out is yours
       unchanged_draft: mark-ready
       pushed: reply-pr
@@ -268,7 +268,7 @@ steps:
 
   - id: choose-reviewers
     kind: person
-    question: "The pull request is open. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
+    question: "The pull request's checks passed. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
     results: [reviewers, no_reviewers]   # `reviewers` carries the logins as the answer
     routes: { reviewers: request-reviewers, no_reviewers: request-reviewers }
 
@@ -290,7 +290,7 @@ steps:
 
   - id: watch-pr
     kind: watch
-    run: eom:watch-pr@1
+    run: eom:watch-pr@2
     every: 10m                           # default; how often the poller checks (§11)
     give_up_after: 14d                   # counted from the last PR activity or person decision
     routes:                              # one result per check, in this order of priority
@@ -302,6 +302,7 @@ steps:
       changes_requested: plan-replies
       author_commented: plan-replies     # the person's own comments, not EO Mini's
       others_commented: plan-replies     # collaborators only, by default (§4)
+      checks_passed: request-reviewers   # once per PR, when CI is in and nothing failed
       timed_out: needs-attention
       failed: needs-attention
       cycles_exhausted: needs-attention
@@ -400,7 +401,7 @@ At run time, a person step shows only the results that can apply: `rework` only 
 
 **Waiting for a step, and stacked items.** A blocker can also be given as `{item, step}` (or `{item, wait: reached, step}`): the item waits until that blocker enters the named step, which must be in its pipeline, rather than until it finishes, as EO's `wait: reached` does. When such a blocker is in the same repository and hasn't landed, and the item has no base branch of its own, the item is stacked on it: its branch starts from the blocker's branch, and its PR targets the blocker's branch. EO Mini never rebases, so when the blocker merges it doesn't restack: the next watch or publish moves the item's PR to the next target (its own base branch, else the repository's), and says so in the PR news. It moves a PR only off a branch it chose itself, never off one a person set. An item is stacked on one other item at most; two such blockers in the same repository are refused at `item_create`, which asks for a `base_branch` instead. EO's `wait: none` isn't offered. A binary older than schema 16 reads a step gate as `finished` and doesn't stack.
 
-**Branch names, prefixes and base branches.** An item's branch is `<prefix>/<KEY>` unless `item_create` gives `branch` (a whole name) or `ticket` (an outside key, like a Jira key, which gives `<prefix>/<ticket>`). Names follow git's rules for branch names; a name already used by a local or `origin` branch, or by another open item in the repository, is refused. The prefix is `eom` unless set with `branch_prefix_set` or `eom branch-prefix set` for every project, one project or one repository, the most specific one winning; an empty prefix gives bare names. `base_branch` on `item_create` sets where the item starts and where its PR goes; when `origin` doesn't have that branch, the PR goes to the repository's base branch and the publish entry says so.
+**Branch names, prefixes and base branches.** An item's branch is `<prefix>/<KEY>` unless `item_create` gives `branch` (a whole name) or `ticket` (an outside key, like a Jira key, which gives `<prefix>/<ticket>`). The item's PR title starts with that ticket, or else with its key: `PROJ-123: Add a greeting`. Names follow git's rules for branch names; a name already used by a local or `origin` branch, or by another open item in the repository, is refused. The prefix is `eom` unless set with `branch_prefix_set` or `eom branch-prefix set` for every project, one project or one repository, the most specific one winning; an empty prefix gives bare names. `base_branch` on `item_create` sets where the item starts and where its PR goes; when `origin` doesn't have that branch, the PR goes to the repository's base branch and the publish entry says so.
 
 ## 6. The MCP tool surface
 
