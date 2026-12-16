@@ -11,6 +11,12 @@
 //! own posts (its marker, from the signed-in account) are skipped. A failing
 //! check is reported once per head commit, and once more after each person
 //! decision while it still fails.
+//!
+//! `eom:watch-pr@2` adds `checks_passed`, the lowest of its results: the
+//! PR's checks have all finished on its head commit and none failed. It is
+//! reported once per PR, so a pipeline can ask for reviewers only once CI
+//! is in. A repository with no checks at all gets it on the second look at
+//! the same head, so a check that hasn't started yet isn't taken for none.
 
 use std::collections::BTreeSet;
 
@@ -26,7 +32,14 @@ use crate::git::Safe;
 const TEXT_LIMIT: usize = 4000;
 
 pub fn run(input: &Input) -> Output {
-    match watch(input) {
+    match watch(input, 1) {
+        Ok(out) => out,
+        Err(e) => Output::failed(format!("{e:#}"), json!({})),
+    }
+}
+
+pub fn run_v2(input: &Input) -> Output {
+    match watch(input, 2) {
         Ok(out) => out,
         Err(e) => Output::failed(format!("{e:#}"), json!({})),
     }
@@ -130,7 +143,7 @@ fn ids(state: &Value, key: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn watch(input: &Input) -> Result<Output> {
+fn watch(input: &Input, version: u32) -> Result<Output> {
     let Some(remote) = input.remote.as_ref() else {
         bail!("the job has no remote settings");
     };
@@ -289,6 +302,20 @@ fn watch(input: &Input) -> Result<Output> {
         && !(state["conflict_head"].as_str() == Some(pr.head_sha.as_str())
             && state["conflict_at"].as_i64().unwrap_or(0) >= decided);
 
+    // `watch-pr@2`: CI is in and nothing failed, once per PR.
+    let checks_passed = version >= 2
+        && state["checks_passed_pr"].as_i64() != Some(n)
+        && failing.is_empty()
+        && if runs.is_empty() {
+            let looks = state["no_checks_looks"][&pr.head_sha].as_i64().unwrap_or(0) + 1;
+            let mut per_head = Map::new();
+            per_head.insert(pr.head_sha.clone(), json!(looks));
+            state["no_checks_looks"] = Value::Object(per_head);
+            looks >= 2
+        } else {
+            runs.iter().all(|r| r["status"] == "completed")
+        };
+
     let mut seen_all: BTreeSet<String> = seen;
     seen_all.extend(newly_seen);
     let mark = |state: &mut Value, seen_all: &mut BTreeSet<String>, list: &[Comment]| {
@@ -358,6 +385,9 @@ fn watch(input: &Input) -> Result<Output> {
         e["untrusted"] = json!(true);
         others.clear();
         ("others_commented", e)
+    } else if checks_passed {
+        state["checks_passed_pr"] = json!(n);
+        ("checks_passed", base.clone())
     } else {
         ("waiting", base.clone())
     };

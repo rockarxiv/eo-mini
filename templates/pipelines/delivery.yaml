@@ -51,7 +51,7 @@ steps:
     kind: script
     run: eom:publish@3                   # scan; push the verified commit; open a PR, ready for review, if the branch never had one
     routes:
-      opened: request-reviewers
+      opened: reply-pr                   # reviewers are asked once the PR's checks pass (watch-pr)
       pushed_draft: mark-ready           # someone made the PR a draft on GitHub; taking it out is yours
       unchanged_draft: mark-ready
       pushed: reply-pr
@@ -71,7 +71,7 @@ steps:
 
   - id: choose-reviewers
     kind: person
-    question: "The pull request is open. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
+    question: "The pull request's checks passed. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
     results: [reviewers, no_reviewers]   # `reviewers` carries the logins as the answer
     routes: { reviewers: request-reviewers, no_reviewers: request-reviewers }
 
@@ -93,7 +93,7 @@ steps:
 
   - id: watch-pr
     kind: watch
-    run: eom:watch-pr@1
+    run: eom:watch-pr@2
     every: 10m                           # default; how often the poller checks the PR
     give_up_after: 14d                   # counted from the last PR activity or person decision
     routes:                              # one result per check, in this order of priority
@@ -105,6 +105,7 @@ steps:
       changes_requested: plan-replies
       author_commented: plan-replies     # the person's own comments, not EO Mini's
       others_commented: plan-replies     # collaborators only; anyone else's comments are noted, never turned into work
+      checks_passed: request-reviewers   # once per PR, when CI is in and nothing failed
       timed_out: needs-attention
       failed: needs-attention
       cycles_exhausted: needs-attention

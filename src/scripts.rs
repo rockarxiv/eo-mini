@@ -277,6 +277,29 @@ pub static SHIPPED: &[Manifest] = &[
         secrets: &[],
         runnable_from: "slice 2.4",
     },
+    Manifest {
+        name: "watch-pr",
+        version: 2,
+        used_as: Use::Watch,
+        summary: "Checks the PR for merges, conflicts, failing checks and new comments, and says once when its checks have passed.",
+        results: &[
+            "merged",
+            "merged_unpushed",
+            "closed",
+            "conflict",
+            "checks_failed",
+            "changes_requested",
+            "author_commented",
+            "others_commented",
+            "checks_passed",
+        ],
+        outside_text_results: &["changes_requested", "author_commented", "others_commented"],
+        safe_to_repeat: true,
+        time_limit_secs: 120,
+        needs: &["gh"],
+        secrets: &[],
+        runnable_from: "slice 2.4",
+    },
 ];
 
 /// What a step's `run:` names.

@@ -226,6 +226,12 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "others_commented",
         "a collaborator who can push to the repository commented; carries their comments, which are other people's text",
     ),
+    (
+        "watch-pr",
+        2,
+        "checks_passed",
+        "every check on the PR's head commit finished and none failed (or the repository has no checks, seen on two looks); reported once per PR, so reviewers can be asked once CI is in",
+    ),
 ];
 
 /// What `failed` means for any script.

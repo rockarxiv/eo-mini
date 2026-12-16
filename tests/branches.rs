@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::delivery::{project, review};
+use common::delivery::{pass_without_checks, project, review};
 use common::work::*;
 use common::*;
 use eom::branches::{Scope, set};
@@ -188,14 +188,17 @@ fn the_most_specific_prefix_wins() {
 }
 
 /// Takes a delivery item through implement and review to its PR watch,
-/// answering the reviewers question if it's asked.
+/// past its checks, answering the reviewers question if it's asked.
 fn to_watch(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, file: &str) {
     wait_for_step(engine, key, "implement");
     let tok = lease(engine, driver, key, "implement");
     std::fs::write(repo.worktree(key).join(file), format!("{file}\n")).unwrap();
     done(engine, &tok, &format!("Write {file}"));
     review(engine, driver, key);
-    eventually(&format!("{key} past review"), || {
+    // No checks run here, so reviewers are asked for once the PR watch has
+    // seen that on two looks.
+    pass_without_checks(engine, key);
+    eventually(&format!("{key} past its checks"), || {
         let _ = engine.tick();
         !busy(engine, key)
             && matches!(
