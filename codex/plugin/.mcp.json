@@ -2,7 +2,42 @@
   "mcpServers": {
     "eom": {
       "command": "eom",
-      "args": ["mcp"]
+      "args": ["mcp"],
+      "env_vars": [
+        "SSH_AUTH_SOCK",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_CONFIG_GLOBAL",
+        "GNUPGHOME",
+        "GPG_AGENT_INFO",
+        "GPG_TTY",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "GH_CONFIG_DIR",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "CODEX_HOME",
+        "EOM_DATA_DIR",
+        "EOM_CONFIG_DIR",
+        "EOM_SH"
+      ]
     }
   }
 }

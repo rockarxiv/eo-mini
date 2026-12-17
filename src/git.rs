@@ -45,6 +45,8 @@ fn command(dir: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR");
+    // Under Codex, `eom mcp` may start without SSH_AUTH_SOCK (ssh_agent.rs).
+    crate::ssh_agent::apply(&mut c);
     c
 }
 
