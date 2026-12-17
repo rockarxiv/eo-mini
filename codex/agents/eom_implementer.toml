@@ -21,6 +21,5 @@ Your last message should say in a sentence or two what you changed, or what you 
 """
 
 [features]
-memories = false
 apps = false
 plugins = false

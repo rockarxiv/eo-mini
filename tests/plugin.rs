@@ -171,7 +171,8 @@ fn the_agents_name_only_real_tools_and_no_model() {
         assert_eq!(fm["name"].as_str(), Some(name));
         // The person picks a model per role (`eom models`); `next` passes it.
         assert!(fm["model"].is_null(), "{name} names no model");
-        assert_eq!(fm["omitClaudeMd"].as_bool(), Some(true), "{name}");
+        // The project's CLAUDE.md and the host's memory reach the worker.
+        assert!(fm["omitClaudeMd"].is_null(), "{name}");
         let listed: Vec<&str> = fm["tools"].as_str().unwrap().split(", ").collect();
         let prefix = format!("{}__", eom::claude::MCP_SERVER);
         for t in &listed {

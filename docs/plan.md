@@ -21,7 +21,7 @@ So EO Mini is a library of decisions behind an MCP server, plus a small CLI. It 
 | How rules hold | EO gives each run only the tools it may use | EO Mini instructs and checks; it can't limit the agent's tools (§4) |
 | Background process | Desktop app with a scheduler tick | None of its own. Short jobs it starts, and a zero-token poller the agent's host runs (§11) |
 | UI | Electron/Tauri app, board, chat | None at first: CLI `eom status`, `eom log`, and the agent's chat. Later a minimal UI that reads the same store (§16, §18) |
-| Memory | Selected per run, learning review, consolidation | EO Mini adds none. Host context still reaches `in_session` workers (§9) |
+| Memory | Selected per run, learning review, consolidation | EO Mini adds none. The host's own memory and the project's CLAUDE.md or AGENTS.md reach `in_session` workers (§9) |
 | Scripts | Approved JS modules in a Node host | Executables in any language, JSON in and out |
 | Organisation mode, Jira, gallery, assistant | Yes | No |
 
@@ -570,13 +570,13 @@ The driver's whole job is a `switch` on `kind`. That is what the driver skill te
 10. `implement` (with the approved plan as its entry), `review`, `sync` and `publish` run again. This time `publish` pushes to the open PR, and `reply-pr` posts the plan's replies. The item is back on `watch-pr`.
 11. The PR is merged. The next check routes the item to `merged`, and its worktree is removed.
 
-## 9. Subagents: keeping them clean
+## 9. Subagents: what they see
 
-EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its brief and the item read tools. What can still reach a subagent is the **host's** context. EO Mini offers two levels per step (`isolation:` in the pipeline). Only `in_session` is planned; the sealed levels are an optional backlog item (§16), since the in-session reviewer already works and a sealed run would only give it a fresher read.
+EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its brief and the item read tools. Beyond that, workers get the **host's** context on purpose: the host's own memory and the project's instructions file (CLAUDE.md for Claude Code, AGENTS.md for Codex), so they follow the repository's conventions and the person's past decisions as the person's own sessions do. Workers read that memory but don't write to it (their definitions say so). Until December 17, 2026 the worker definitions switched both off (`omitClaudeMd: true`, `features.memories = false`), a habit carried over from EO, which had its own memory; with EO Mini having none, that left workers with no conventions at all. EO Mini offers two levels per step (`isolation:` in the pipeline). Only `in_session` is planned; the sealed levels are an optional backlog item (§16), since the in-session reviewer already works and a sealed run would only give it a fresher read.
 
 | Level | How | What still reaches the worker | When |
 |---|---|---|---|
-| `in_session` (default) | The driver spawns a subagent from the shipped definition, passing only the prompt EO Mini gave. | Claude Code: the definition sets `omitClaudeMd: true` and a `tools:` list, but managed CLAUDE.md, settings hooks and the skills list still reach it. Codex: the project's AGENTS.md and inherited MCP servers; the agent file sets `features.memories = false` and switches off `features.apps` and `features.plugins`. | Implementer and planner: fast, cheap, visible in the session. |
+| `in_session` (default) | The driver spawns a subagent from the shipped definition, passing only the prompt EO Mini gave. | Claude Code: the project's CLAUDE.md files (managed, user and project), the host's auto memory, settings hooks and the skills list; the definition sets a `tools:` list. Codex: the project's AGENTS.md, the host's memories and inherited MCP servers; the agent file switches off `features.apps` and `features.plugins`. | Implementer and planner: fast, cheap, visible in the session. |
 | `sealed` (optional, backlog) | The driver calls `start_sealed`. EO Mini starts one fresh headless run in a fresh checkout of the item's verified commit (not the live worktree) as its own job, and renews the order's lease while it runs. If the run ends without submitting, the order ends as `failed` at once, with the run's last output. | See below. | Reviewer (its value is a fresh read). |
 | `sealed_bare` (optional, backlog) | As `sealed`, with Claude Code's `--bare`. Needs an API key and is billed on it; `eom validate` warns. | Only what EO Mini gave it. | When the reviewer must see nothing else. |
 

@@ -848,7 +848,10 @@ mod tests {
                 for key in ["description", "developer_instructions"] {
                     assert!(doc.get(key).and_then(Item::as_str).is_some(), "{rel} {key}");
                 }
-                assert_eq!(doc["features"]["memories"].as_bool(), Some(false), "{rel}");
+                assert!(
+                    doc["features"].get("memories").is_none(),
+                    "{rel}: the host's memories reach the worker"
+                );
                 assert!(
                     doc.get("model").is_none(),
                     "{rel}: a pinned model would override the person's"

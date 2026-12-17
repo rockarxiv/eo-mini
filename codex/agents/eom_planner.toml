@@ -19,6 +19,5 @@ Your last message should give the plan in a sentence.
 
 [features]
 shell_tool = false
-memories = false
 apps = false
 plugins = false
