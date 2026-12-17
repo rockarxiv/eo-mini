@@ -123,6 +123,8 @@ eom install --agent codex --user
 
 Check: `eom doctor` in a repository says Codex's EO Mini plugin is installed and that its agents match this eom. The plugin starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says. Then tell the person to start a new Codex chat at the repository's top folder.
 
+Codex starts an MCP server with only a few environment variables of its own (`HOME`, `PATH`, `USER`, `LANG` and a few more), where Claude Code passes everything. So the plugin's `.mcp.json` asks Codex, through `env_vars`, to pass on what git needs under `eom mcp` to push and sign: `SSH_AUTH_SOCK` (the SSH agent), the GPG variables, `DISPLAY` and `WAYLAND_DISPLAY` for a pinentry, `XDG_RUNTIME_DIR`, the `XDG_*_HOME` folders, gh's token and host, proxies, `CODEX_HOME` and EO Mini's own `EOM_DATA_DIR`, `EOM_CONFIG_DIR` and `EOM_SH`. A variable the shell doesn't have is skipped. The full list, with why each is there, is `FORWARDED_ENV` in `src/codex.rs`. If `SSH_AUTH_SOCK` still doesn't arrive (an older plugin, a config written by hand), EO Mini looks for the agent in the usual places itself; [`docs/troubleshooting.md`](docs/troubleshooting.md) says where.
+
 ### In each repository
 
 `eom install --agent codex`, run in the repository, writes what Codex needs into it:
@@ -132,7 +134,7 @@ cd <the repository>
 eom install --agent codex
 ```
 
-It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts`, `eom-agents` and `eom-update` skills to `.agents/skills/`. Running it again changes only what differs. Don't use it in a repository where the person also has the plugin: `eom doctor` warns when Codex gets EO Mini both ways.
+It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need, and with the same `env_vars` as the plugin (keeping any names the person added), so git reaches the SSH and GPG agents. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts`, `eom-agents` and `eom-update` skills to `.agents/skills/`. Running it again changes only what differs. Don't use it in a repository where the person also has the plugin: `eom doctor` warns when Codex gets EO Mini both ways.
 
 Check: `eom doctor` in the repository says Codex starts `eom` with its tools approved, that the agents and skills match this eom, and whether Codex trusts the repository. Codex reads `.codex/config.toml` only in a project it trusts: if the doctor says it doesn't, tell the person to open the folder in Codex and trust it when asked. Don't edit `~/.codex/config.toml` for them. Codex starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says.
 
