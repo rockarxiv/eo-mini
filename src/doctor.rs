@@ -723,7 +723,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
 /// The OS timer, if this project has one (slice 2.6): what it runs, whether
 /// notifications can show, and a dry-run push from its environment.
 fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
-    let status = match crate::timer::status(p) {
+    let status = match crate::timer::status() {
         Ok(s) => s,
         Err(e) => {
             checks.push(warn(
@@ -733,12 +733,32 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
             return;
         }
     };
+    for note in &status.notes {
+        checks.push(warn(note, "Check `eom timer status`."));
+    }
     if !status.installed {
-        checks.push(ok(if cfg!(windows) {
-            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (Windows has no `eom timer` yet; Task Scheduler can run `eom poll --once --notify`)"
-        } else {
-            "No OS timer for this project, so nothing checks PRs or runs jobs while no session is open (`eom timer install` adds one)"
-        }));
+        checks.push(ok(
+            "No OS timer is installed. Use `eom timer install` for global background checks.",
+        ));
+        return;
+    }
+    if let Some(last) = &status.last_poll {
+        checks.push(ok(format!(
+            "Last global poll finished at {}",
+            last.finished_at
+        )));
+    }
+    let included = status.projects.iter().filter(|p| p.enabled).count();
+    checks.push(ok(format!(
+        "The global timer covers {included} of {} registered projects",
+        status.projects.len()
+    )));
+    if !status
+        .projects
+        .iter()
+        .any(|row| row.id == p.id() && row.enabled)
+    {
+        checks.push(ok(format!("This project is excluded from global polling. Use `eom timer enable --project {}` to include it.", p.id())));
         return;
     }
     let text = fs::read_to_string(&status.files[0]).unwrap_or_default();
@@ -788,7 +808,18 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
     if let Some(path) = &path {
         cmd.env("PATH", path);
     }
-    for k in ["HOME", "USER", "LOGNAME", "EOM_DATA_DIR", "EOM_CONFIG_DIR"] {
+    for k in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "EOM_DATA_DIR",
+        "EOM_CONFIG_DIR",
+        "USERPROFILE",
+        "SystemRoot",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+    ] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }

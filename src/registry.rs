@@ -22,7 +22,13 @@ use crate::{ids, paths};
 pub const FILE: &str = "registry.db";
 
 /// Migrations only add; never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[REGISTRY_V1, REGISTRY_V2, REGISTRY_V3, REGISTRY_V4];
+const MIGRATIONS: &[&str] = &[
+    REGISTRY_V1,
+    REGISTRY_V2,
+    REGISTRY_V3,
+    REGISTRY_V4,
+    REGISTRY_V5,
+];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -112,6 +118,13 @@ CREATE TABLE branch_prefixes (
     prefix      TEXT NOT NULL,
     set_at      INTEGER NOT NULL,
     PRIMARY KEY (project_id, repo)
+) STRICT;
+"#;
+
+// New registrations are included automatically. Exclusions survive renames.
+const REGISTRY_V5: &str = r#"
+CREATE TABLE timer_exclusions (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
 ) STRICT;
 "#;
 
@@ -391,6 +404,29 @@ impl Registry {
             tx.pragma_update(None, "user_version", current + 1)?;
             tx.commit()?;
         }
+    }
+
+    pub fn timer_enabled(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM timer_exclusions WHERE project_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn set_timer_enabled(&self, project: &str, enabled: bool) -> Result<()> {
+        self.tx(|| {
+            let row = self
+                .project(project)?
+                .ok_or_else(|| anyhow!("no project named {project}. Check `eom project list`."))?;
+            let sql = if enabled {
+                "DELETE FROM timer_exclusions WHERE project_id = ?1"
+            } else {
+                "INSERT OR IGNORE INTO timer_exclusions(project_id) VALUES (?1)"
+            };
+            self.conn.execute(sql, [&row.id])?;
+            Ok(())
+        })
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectRow>> {

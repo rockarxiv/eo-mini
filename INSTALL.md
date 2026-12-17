@@ -164,7 +164,7 @@ Check: `eom validate` says there are no problems.
 
 - **Permission rules.** `eom permissions` lists the rules that let EO Mini's tools run and its workers edit the item worktrees and run the tests without asking each time. The worktrees are in the project's worktree folder, outside the repository, so the rules add that folder as an extra folder (`permissions.additionalDirectories`). Show them to the person. Only if they say yes, run `eom permissions --write`, which adds them to `.claude/settings.local.json` in the folder the session starts in (which stays on this computer), or `eom permissions --write --user` for their own settings, which every session reads. For Codex, `eom install --agent codex --allow-worktree-folder` (add `--user` with the plugin), run in the repository, lets its sandbox write in the folder, again only on their yes.
 
-- **The background timer.** `eom timer install`, run in the repository, adds an OS timer (a launchd agent on macOS, a systemd user timer on Linux) that runs `eom poll --once --notify` every 10 minutes, so pull request checks carry on and a desktop notification arrives when an item needs an agent or the person, with every session closed. Tell the person about it, and run it only if they say yes. On Windows, `eom timer` isn't available yet; the session's monitor still picks up work while Claude Code is open.
+- **The background timer.** Explain [background polling](#background-polling) and its scope. Only run `eom timer install` if the person asks for it.
 
 - **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
 
@@ -204,11 +204,26 @@ To keep running a source build, use `git pull` and repeat step 2b. Running `eom 
 
 `eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
 
+## Background polling
+
+`eom timer install` installs one timer for your account on this computer. Run it once from any folder, in a shell where Git and `gh` work. Every 10 minutes it runs `eom poll --all --once --notify` with the recorded `PATH`. It covers all registered projects, including future ones, once each regardless of repository count. Reinstalling updates the timer and migrates older per-project timers.
+
+**This can run queued jobs, project scripts and approved pushes while your agent is closed.** Check `eom project list` before installing. You can exclude projects before or after installation.
+
+- `eom timer disable --project NAME` excludes a project from global polling. `eom timer enable --project NAME` includes it again.
+- `eom timer status` shows the timer and project coverage. `eom doctor` checks it in a project.
+- `eom poll --all --once` runs a round manually. Plain `eom poll` still works in the current project, even when excluded.
+- `eom timer uninstall` removes the global timer. Your exclusions stay in the registry.
+
+Linux uses a systemd user timer, macOS uses a launchd user agent, and Windows uses Task Scheduler while you are signed in. Windows uses the current account without elevation or a stored password. Task Scheduler calls a hidden Windows Script Host launcher. Windows PowerShell provides access to the scheduler and native toast notifications. Local policy can restrict these components. Set `EOM_NOTIFY_CMD` before installation to use your own notifier.
+
+Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
+
 ## Uninstalling
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`. With the Codex plugin: `codex plugin remove eom@eo-mini`, then `codex plugin marketplace remove eo-mini`, and delete `eom_implementer.toml`, `eom_reviewer.toml` and `eom_planner.toml` from `~/.codex/agents/`.
-2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: run `eom timer uninstall` if a timer was installed, delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/`, `eom-agents/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+2. Run `eom timer uninstall` once if you installed the timer. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
+3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/`, `eom-agents/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
 4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

@@ -31,6 +31,7 @@ pub fn shared() -> &'static Path {
         unsafe {
             std::env::set_var("EOM_DATA_DIR", dir.join("data"));
             std::env::set_var("EOM_CONFIG_DIR", dir.join("config"));
+            std::env::set_var("EOM_TIMER_DIR", dir.join("timer"));
             std::env::set_var("GIT_CONFIG_GLOBAL", dir.join("gitconfig"));
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::remove_var("EOM_CONTRACT_RANGE");

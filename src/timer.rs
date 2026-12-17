@@ -1,37 +1,35 @@
-//! `eom timer` (plan §11): the OS timer that runs `eom poll --once --notify`
-//! every 10 minutes while nobody is there: a launchd agent on macOS, a
-//! systemd user timer on Linux. One per project, named by its id. The timer
-//! runs with the `PATH` recorded at install, so `git`, `gh` and the build
-//! tools are found as in the shell that installed it, and pushes over HTTPS
-//! use `gh`'s sign-in.
+//! One OS timer per user. Only the registry determines which projects to
+//! poll, so adding repositories never requires rewriting a running timer.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::project::Project;
+use crate::paths;
+use crate::registry::Registry;
+
+#[cfg(any(windows, test))]
+mod windows;
 
 /// How often the timer runs, in seconds.
 pub const EVERY_SECS: u64 = 600;
 
 /// Variables the timer passes on when they're set where it's installed.
-const PASSED_ON: &[&str] = &[
-    "EOM_DATA_DIR",
-    "EOM_CONFIG_DIR",
-    "EOM_SECRET_STORE",
-    "EOM_NOTIFY_CMD",
-];
+const PASSED_ON: &[&str] = &["EOM_SECRET_STORE", "EOM_NOTIFY_CMD"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimerReport {
-    /// `launchd` or `systemd`.
+    /// `launchd`, `systemd` or `task-scheduler`.
     pub kind: &'static str,
     pub name: String,
     pub files: Vec<PathBuf>,
     pub installed: bool,
+    pub projects: Vec<Coverage>,
+    pub last_poll: Option<crate::poll::LastPoll>,
     /// Whether the OS was asked to start (or stop) it, and what it said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<bool>,
@@ -43,13 +41,29 @@ fn macos() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// The timer's name for a project.
-pub fn name(project_id: &str) -> String {
-    if macos() {
-        format!("com.eo-mini.poll.{project_id}")
-    } else {
-        format!("eom-poll-{project_id}")
+#[derive(Debug, Clone, Serialize)]
+pub struct Coverage {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+fn name() -> Result<String> {
+    #[cfg(windows)]
+    {
+        Ok(format!("EO Mini Poll {}", crate::win::user_sid()?))
     }
+    #[cfg(not(windows))]
+    Ok(if macos() {
+        "com.eo-mini.poll"
+    } else {
+        "eom-poll"
+    }
+    .into())
+}
+
+fn isolated() -> bool {
+    std::env::var_os("EOM_TIMER_DIR").is_some_and(|v| !v.is_empty())
 }
 
 /// Where the timer's files go: `EOM_TIMER_DIR` if set, else
@@ -57,6 +71,9 @@ pub fn name(project_id: &str) -> String {
 pub fn dir() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("EOM_TIMER_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(d));
+    }
+    if cfg!(windows) {
+        return Ok(paths::data_dir()?.join("timer"));
     }
     if macos() {
         let home = dirs::home_dir().ok_or_else(|| anyhow!("can't find your home folder"))?;
@@ -71,21 +88,30 @@ pub fn dir() -> Result<PathBuf> {
     Ok(base.join("systemd/user"))
 }
 
-fn files(project_id: &str) -> Result<Vec<PathBuf>> {
+fn files(n: &str) -> Result<Vec<PathBuf>> {
     let d = dir()?;
-    let n = name(project_id);
-    Ok(if macos() {
+    Ok(if cfg!(windows) {
+        vec![d.join("eom-poll.js")]
+    } else if macos() {
         vec![d.join(format!("{n}.plist"))]
     } else {
         vec![d.join(format!("{n}.service")), d.join(format!("{n}.timer"))]
     })
 }
 
-fn env_pairs() -> Vec<(String, String)> {
+fn env_pairs(data: &Path) -> Result<Vec<(String, String)>> {
     let mut out = vec![(
         "PATH".to_string(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
     )];
+    // The scheduler can have a different home or XDG environment.
+    out.push(("EOM_DATA_DIR".into(), data.to_string_lossy().into_owned()));
+    out.push((
+        "EOM_CONFIG_DIR".into(),
+        paths::canonical_lenient(&std::path::absolute(paths::config_dir()?)?)
+            .to_string_lossy()
+            .into_owned(),
+    ));
     for k in PASSED_ON {
         if let Ok(v) = std::env::var(k)
             && !v.is_empty()
@@ -93,7 +119,7 @@ fn env_pairs() -> Vec<(String, String)> {
             out.push((k.to_string(), v));
         }
     }
-    out
+    Ok(out)
 }
 
 fn xml(s: &str) -> String {
@@ -110,6 +136,8 @@ fn sd(s: &str) -> String {
         s.replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('%', "%%")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
     )
 }
 
@@ -135,6 +163,7 @@ pub fn launchd_plist(
   <array>
     <string>{bin}</string>
     <string>poll</string>
+    <string>--all</string>
     <string>--once</string>
     <string>--notify</string>
   </array>
@@ -156,7 +185,7 @@ pub fn launchd_plist(
     )
 }
 
-pub fn systemd_units(bin: &Path, top: &Path, env: &[(String, String)]) -> (String, String) {
+pub fn systemd_units(bin: &Path, env: &[(String, String)]) -> (String, String) {
     let vars: String = env
         .iter()
         .map(|(k, v)| format!("Environment={}\n", sd(&format!("{k}={v}"))))
@@ -164,21 +193,18 @@ pub fn systemd_units(bin: &Path, top: &Path, env: &[(String, String)]) -> (Strin
     let service = format!(
         "# Written by `eom timer install`; `eom timer uninstall` removes it.
 [Unit]
-Description=EO Mini: check pull requests and run queued jobs for {top}
+Description=EO Mini: check pull requests and run queued jobs
 
 [Service]
 Type=oneshot
-WorkingDirectory={wd}
-{vars}ExecStart={bin} poll --once --notify
+{vars}ExecStart={bin} poll --all --once --notify
 ",
-        top = top.display(),
-        wd = sd(&top.to_string_lossy()),
         bin = sd(&bin.to_string_lossy()),
     );
     let timer = format!(
         "# Written by `eom timer install`; `eom timer uninstall` removes it.
 [Unit]
-Description=EO Mini: every 10 minutes, for {top}
+Description=EO Mini: every 10 minutes
 
 [Timer]
 OnBootSec=2min
@@ -188,11 +214,11 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ",
-        top = top.display(),
     );
     (service, timer)
 }
 
+#[cfg(not(windows))]
 fn run(prog: &str, args: &[&str]) -> std::result::Result<(), String> {
     match Command::new(prog)
         .args(args)
@@ -211,6 +237,7 @@ fn run(prog: &str, args: &[&str]) -> std::result::Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
 fn uid() -> String {
     Command::new("id")
         .arg("-u")
@@ -220,158 +247,266 @@ fn uid() -> String {
         .unwrap_or_default()
 }
 
-/// Writes the timer for `project`, running `bin`, and starts it unless
-/// `start` is false.
-pub fn install(project: &Project, bin: &Path, data_dir: &Path, start: bool) -> Result<TimerReport> {
-    if cfg!(windows) {
-        bail!(
-            "EO Mini has no OS timer on Windows yet. The session's monitor (`eom wait`) still picks up work while Claude Code is open; to poll without it, run `eom poll --once --notify` from Task Scheduler every 10 minutes"
-        );
-    }
-    let id = &project.config.project_id;
-    let n = name(id);
-    let top = &project.repo.toplevel;
-    let paths = files(id)?;
-    let d = dir()?;
-    fs::create_dir_all(&d).with_context(|| format!("can't create {}", d.display()))?;
-    let env = env_pairs();
-    let mut notes = Vec::new();
-    if macos() {
-        let log = data_dir.join("timer.log");
-        fs::write(&paths[0], launchd_plist(&n, bin, top, &log, &env))
-            .with_context(|| format!("can't write {}", paths[0].display()))?;
-    } else {
-        let (service, timer) = systemd_units(bin, top, &env);
-        fs::write(&paths[0], service)
-            .with_context(|| format!("can't write {}", paths[0].display()))?;
-        fs::write(&paths[1], timer)
-            .with_context(|| format!("can't write {}", paths[1].display()))?;
-    }
-    let started = if start {
-        let r = if macos() {
-            let target = format!("gui/{}", uid());
-            let plist = paths[0].to_string_lossy().into_owned();
-            // A timer installed before is replaced.
-            let _ = run("launchctl", &["bootout", &format!("{target}/{n}")]);
-            run("launchctl", &["bootstrap", &target, &plist])
-        } else {
-            run("systemctl", &["--user", "daemon-reload"]).and_then(|_| {
-                run(
-                    "systemctl",
-                    &["--user", "enable", "--now", &format!("{n}.timer")],
-                )
-            })
-        };
-        if let Err(e) = &r {
-            notes.push(format!(
-                "The timer's files are written, but it didn't start: {e}. {}",
-                if macos() {
-                    format!("Start it with `launchctl bootstrap gui/$(id -u) {}`.", paths[0].display())
-                } else {
-                    format!("Start it with `systemctl --user enable --now {n}.timer`; on a machine without a systemd user session, run `eom poll --once --notify` from cron instead, though cron usually can't show notifications.")
-                }
-            ));
-        }
-        Some(r.is_ok())
-    } else {
-        None
-    };
-    if crate::poll::notifier().is_none() {
-        notes.push(if macos() {
-            "osascript isn't on PATH, so the timer can't show notifications.".to_string()
-        } else {
-            "notify-send isn't on PATH, so the timer can't show notifications; install libnotify."
-                .to_string()
+fn report(reg: &Registry) -> Result<TimerReport> {
+    let name = name()?;
+    let files = files(&name)?;
+    let mut projects = Vec::new();
+    for p in reg.projects()? {
+        projects.push(Coverage {
+            enabled: reg.timer_enabled(&p.id)?,
+            id: p.id,
+            name: p.name,
         });
     }
-    notes.push(format!(
-        "It runs `eom poll --once --notify` every 10 minutes with the PATH of this shell. Run `eom timer install` again after moving eom or changing PATH. Its log is poll.log in {}.",
-        data_dir.display()
-    ));
     Ok(TimerReport {
-        kind: if macos() { "launchd" } else { "systemd" },
-        name: n,
-        files: paths,
-        installed: true,
-        started,
-        notes,
+        kind: if cfg!(windows) {
+            "task-scheduler"
+        } else if macos() {
+            "launchd"
+        } else {
+            "systemd"
+        },
+        name,
+        installed: files.iter().all(|f| f.is_file()),
+        files,
+        started: None,
+        projects,
+        last_poll: None,
+        notes: Vec::new(),
     })
 }
 
-/// Stops the timer and removes its files.
-pub fn uninstall(project: &Project) -> Result<TimerReport> {
-    let id = &project.config.project_id;
-    let n = name(id);
-    let paths = files(id)?;
-    let installed = paths.iter().any(|p| p.exists());
-    let mut notes = Vec::new();
-    let mut stopped = None;
-    if installed && std::env::var_os("EOM_TIMER_DIR").is_none() {
-        let r = if macos() {
-            run("launchctl", &["bootout", &format!("gui/{}/{n}", uid())])
-        } else {
+#[cfg(not(windows))]
+fn loaded(name: &str) -> bool {
+    if macos() {
+        run("launchctl", &["print", &format!("gui/{}/{name}", uid())]).is_ok()
+    } else {
+        run(
+            "systemctl",
+            &["--user", "is-active", "--quiet", &format!("{name}.timer")],
+        )
+        .is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_unix(name: &str) -> Result<()> {
+    if macos() {
+        if loaded(name) {
+            run("launchctl", &["bootout", &format!("gui/{}/{name}", uid())])
+                .map_err(anyhow::Error::msg)?;
+        }
+    } else {
+        run(
+            "systemctl",
+            &["--user", "disable", "--now", &format!("{name}.timer")],
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+fn remove_files(paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        if let Err(e) = fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("can't remove {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Old timers used the id in project.yaml, shared by clones. Only touch
+/// complete, EO Mini generated units belonging to this registry.
+fn legacy(reg: &Registry) -> Result<Vec<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    if !cfg!(windows) {
+        for p in reg.projects()? {
+            if !crate::project::valid_project_id(&p.store_project_id) {
+                continue;
+            }
+            let sep = if macos() { "." } else { "-" };
+            let n = format!("{}{sep}{}", name()?, p.store_project_id);
+            let paths = files(&n)?;
+            if paths.iter().all(|p| p.is_file()) {
+                for path in paths {
+                    if !fs::read_to_string(&path)?.contains("Written by `eom timer install`") {
+                        bail!(
+                            "{} isn't a generated timer. Check it before migrating.",
+                            path.display()
+                        );
+                    }
+                }
+                names.insert(n);
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+#[cfg(not(windows))]
+fn start_unix(r: &TimerReport) -> Result<()> {
+    if macos() {
+        stop_unix(&r.name)?;
+        let target = format!("gui/{}", uid());
+        run(
+            "launchctl",
+            &["bootstrap", &target, &r.files[0].to_string_lossy()],
+        )
+    } else {
+        run("systemctl", &["--user", "daemon-reload"]).and_then(|_| {
             run(
                 "systemctl",
-                &["--user", "disable", "--now", &format!("{n}.timer")],
+                &["--user", "enable", "--now", &format!("{}.timer", r.name)],
             )
-        };
-        if let Err(e) = &r {
-            notes.push(format!(
-                "Couldn't stop it ({e}); it was probably not running."
-            ));
-        }
-        stopped = Some(r.is_ok());
+        })
     }
-    for p in &paths {
-        if p.exists() {
-            fs::remove_file(p).with_context(|| format!("can't remove {}", p.display()))?;
-        }
-    }
-    if installed && !macos() && std::env::var_os("EOM_TIMER_DIR").is_none() {
-        let _ = run("systemctl", &["--user", "daemon-reload"]);
-    }
-    if !installed {
-        notes.push("This project had no timer.".to_string());
-    }
-    Ok(TimerReport {
-        kind: if macos() { "launchd" } else { "systemd" },
-        name: n,
-        files: paths,
-        installed: false,
-        started: stopped.map(|s| !s),
-        notes,
-    })
+    .map_err(anyhow::Error::msg)
 }
 
-/// Whether this project has a timer, and what it runs.
-pub fn status(project: &Project) -> Result<TimerReport> {
-    let id = &project.config.project_id;
-    let paths = files(id)?;
-    let installed = paths.iter().all(|p| p.exists());
-    let mut notes = Vec::new();
-    if installed {
-        let text = fs::read_to_string(&paths[0]).unwrap_or_default();
+pub fn install(bin: &Path, start: bool) -> Result<TimerReport> {
+    let reg = Registry::open()?;
+    let mut r = report(&reg)?;
+    let bin = paths::canonical(bin)?;
+    let data = paths::canonical(paths::data_dir()?)?;
+    let env = env_pairs(&data)?;
+    #[cfg(not(windows))]
+    let old = legacy(&reg)?;
+    let d = dir()?;
+    if cfg!(windows) && !isolated() {
+        paths::ensure_private_dir(&d)?;
+    } else {
+        fs::create_dir_all(&d).with_context(|| format!("can't create {}", d.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        paths::write_atomic(&r.files[0], &windows::launcher(&bin, &env)?)?;
+        if start && !isolated() {
+            if !windows::manage("install", &r.name, &r.files[0])? {
+                bail!(
+                    "Task Scheduler did not confirm registration. Check Task Scheduler and retry."
+                );
+            }
+            r.started = Some(true);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if macos() {
+            let plist = launchd_plist(&r.name, &bin, &data, &data.join("timer.log"), &env);
+            paths::write_atomic(&r.files[0], &plist)?;
+        } else {
+            let (service, timer) = systemd_units(&bin, &env);
+            paths::write_atomic(&r.files[0], &service)?;
+            paths::write_atomic(&r.files[1], &timer)?;
+        }
+        if start && !isolated() {
+            start_unix(&r).context("Couldn't start the global timer. Check the OS user session and rerun `eom timer install`.")?;
+            r.started = Some(true);
+        }
+        // Never retire a working timer if its replacement failed to start.
+        if start {
+            for n in old {
+                if !isolated() {
+                    stop_unix(&n).with_context(|| {
+                        format!("The global timer started but couldn't stop {n}. Check the service and rerun `eom timer install`.")
+                    })?;
+                }
+                remove_files(&files(&n)?)?;
+                r.notes
+                    .push(format!("Removed the former per-project timer {n}."));
+            }
+        }
+    }
+    r.installed = true;
+    if crate::poll::notifier().is_none() {
+        r.notes.push(
+            "The timer can't show notifications. Install notify-send or set EOM_NOTIFY_CMD.".into(),
+        );
+    }
+    r.notes.push("The global timer runs `eom poll --all --once --notify` every 10 minutes. This can run queued jobs and scripts unattended in current and future projects. Use `eom timer disable --project NAME` to exclude one. Each project's poll.log records its checks.".into());
+    Ok(r)
+}
+
+pub fn uninstall() -> Result<TimerReport> {
+    let mut r = report(&Registry::open()?)?;
+    if !isolated() {
+        #[cfg(windows)]
+        windows::manage("remove", &r.name, &r.files[0])?;
+        #[cfg(not(windows))]
+        if r.installed || loaded(&r.name) {
+            stop_unix(&r.name)?;
+        }
+    }
+    remove_files(&r.files)?;
+    #[cfg(not(windows))]
+    if !isolated() && !macos() {
+        let _ = run("systemctl", &["--user", "daemon-reload"]);
+    }
+    r.installed = false;
+    Ok(r)
+}
+
+pub fn set_enabled(project: &str, enabled: bool) -> Result<TimerReport> {
+    Registry::open()?.set_timer_enabled(project, enabled)?;
+    status()
+}
+
+pub fn status() -> Result<TimerReport> {
+    let reg = Registry::open()?;
+    let mut r = report(&reg)?;
+    match crate::poll::last_poll() {
+        Ok(last) => r.last_poll = last,
+        Err(e) => r.notes.push(format!(
+            "Couldn't read the last poll result ({e}). Run `eom poll --all`."
+        )),
+    }
+    if let Some(last) = &r.last_poll
+        && !last.failed.is_empty()
+    {
+        r.notes.push(format!(
+            "The last global poll failed in {}. Run `eom poll --all --json` for details.",
+            last.failed.join(", ")
+        ));
+    }
+    let old = legacy(&reg)?;
+    if !old.is_empty() {
+        r.notes.push(format!(
+            "Found old per-project timers ({}). Run `eom timer install` to migrate them.",
+            old.join(", ")
+        ));
+    }
+    if r.installed {
+        if !isolated() {
+            #[cfg(windows)]
+            let started = windows::manage("status", &r.name, &r.files[0])?;
+            #[cfg(not(windows))]
+            let started = loaded(&r.name);
+            r.started = Some(started);
+            if !started {
+                r.notes
+                    .push("The global timer isn't active. Run `eom timer install` again.".into());
+            }
+        }
+        let text = fs::read_to_string(&r.files[0])?;
         if let Some(bin) = recorded_bin(&text)
             && !bin.is_file()
         {
-            notes.push(format!(
+            r.notes.push(format!(
                 "The timer runs {}, which is gone. Run `eom timer install` again.",
                 bin.display()
             ));
         }
     }
-    Ok(TimerReport {
-        kind: if macos() { "launchd" } else { "systemd" },
-        name: name(id),
-        files: paths,
-        installed,
-        started: None,
-        notes,
-    })
+    Ok(r)
 }
 
 /// The binary a timer file runs.
 pub fn recorded_bin(text: &str) -> Option<PathBuf> {
+    if let Some(first) = text.strip_prefix("// eom-bin ") {
+        return serde_json::from_str(first.lines().next()?).ok();
+    }
     if let Some(rest) = text.split("<key>ProgramArguments</key>").nth(1) {
         let s = rest.split("<string>").nth(1)?.split("</string>").next()?;
         return Some(PathBuf::from(
@@ -394,6 +529,13 @@ pub fn recorded_bin(text: &str) -> Option<PathBuf> {
 
 /// The PATH a timer file runs with.
 pub fn recorded_path(text: &str) -> Option<String> {
+    if let Some(first) = text
+        .lines()
+        .nth(1)
+        .and_then(|l| l.strip_prefix("// eom-path "))
+    {
+        return serde_json::from_str(first).ok();
+    }
     if text.contains("<plist") {
         let s = text.split("<key>PATH</key><string>").nth(1)?;
         return Some(s.split("</string>").next()?.replace("&amp;", "&"));
@@ -430,13 +572,13 @@ mod tests {
         );
         assert_eq!(recorded_path(&plist).as_deref(), Some("/opt/a b:/usr/bin"));
         assert!(plist.contains("<integer>600</integer>"));
-        let (service, timer) = systemd_units(Path::new("/opt/e o m"), Path::new("/src/app"), &env);
+        let (service, timer) = systemd_units(Path::new("/opt/e o m"), &env);
         assert_eq!(recorded_bin(&service), Some(PathBuf::from("/opt/e o m")));
         assert_eq!(
             recorded_path(&service).as_deref(),
             Some("/opt/a b:/usr/bin")
         );
-        assert!(service.contains("poll --once --notify"));
+        assert!(service.contains("poll --all --once --notify"));
         assert!(timer.contains("OnUnitActiveSec=600s"));
     }
 }

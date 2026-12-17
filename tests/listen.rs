@@ -1,5 +1,5 @@
 //! Slice 6: wake lines (plan §11). `eom wait` prints a line when an item
-//! needs a session, to the owner's listener or else to any live one, and
+//! needs a session, only to the owner's listener, and
 //! repeats it on the re-announce schedule; `next` tells a session with a
 //! listener to wait for a line instead of running `eom job wait`.
 
@@ -68,7 +68,7 @@ fn next(engine: &Engine, driver: &str) -> Value {
 }
 
 #[test]
-fn a_line_goes_to_the_owners_listener_then_to_any_live_one() {
+fn an_item_without_its_own_listener_goes_to_poll_even_when_another_session_listens() {
     let repo = Repo::new(&[]);
     let engine = repo.engine();
     let (a, b) = (Session::start(), Session::start());
@@ -93,13 +93,18 @@ fn a_line_goes_to_the_owners_listener_then_to_any_live_one() {
     // Printed once: nothing more until the re-announce is due.
     assert!(engine.due_lines(&la).unwrap().is_empty());
 
-    // A's monitor stops: A's next item's line reaches B's monitor, and A's
-    // session is told to use `eom job wait`.
+    assert!(engine.poll_lines().unwrap().0.is_empty());
+    // A's monitor stops. B must neither take the item nor suppress a notification.
     engine.end_listener(&la).unwrap();
     assert!(!engine.has_listener(&da).unwrap());
     let k3 = item(&engine, &da, "loop");
     let to_b = engine.due_lines(&lb).unwrap();
-    assert!(to_b.iter().any(|l| l.contains(&k3)), "{to_b:?}");
+    assert!(to_b.is_empty(), "{to_b:?}");
+    let (lines, count) = engine.poll_lines().unwrap();
+    assert_eq!(count, 1);
+    assert!(lines.iter().any(|l| l.item == k3));
+    assert!(lines.iter().all(|l| l.item != k2));
+    assert!(engine.poll_lines().unwrap().0.is_empty());
     assert!(engine.due_lines(&la).unwrap().is_empty());
 
     let st = engine.status().unwrap();
