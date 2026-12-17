@@ -82,6 +82,8 @@ Without a monitor nothing is lost: while the session is open its EO Mini server 
 
 ## `eom self-update` fails
 
+A local build reports `0.0.0-dev` and offers the latest release even if you built from the same commit. To stay on a local build, rebuild from source using step 2b of `INSTALL.md`.
+
 - "can't run gh" or a `gh` error: install the GitHub CLI and run `gh auth login`; the repository is private, so downloads need the person's GitHub access.
 - "there's no release build for this machine": build from source as `INSTALL.md` step 2b says, then `eom install`.
 - "the checksum … doesn't match": the download is damaged or not the published file. Nothing was changed; try again, and if it keeps failing, don't install it.

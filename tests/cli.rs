@@ -86,6 +86,15 @@ fn json(out: &Output) -> serde_json::Value {
 fn version() {
     let env = Env::new();
     let out = env.eom(env.tmp.path(), &["--version"]);
+    let expected = option_env!("EOM_RELEASE_VERSION").unwrap_or("0.0.0-dev");
+    assert_eq!(
+        text(&out).trim(),
+        format!(
+            "eom {expected} (contract {}, schema {})",
+            eom::contract::CONTRACT,
+            eom::store::SCHEMA_VERSION
+        )
+    );
     assert_eq!(code(&out), 0);
     assert!(
         text(&out).contains(&format!("contract {}", eom::contract::CONTRACT)),

@@ -72,6 +72,8 @@ The builds aren't signed. If macOS refuses to run `eom` because it can't check t
 
 ### 2b. From source (no release yet, any other machine, or if the person prefers)
 
+Local builds, including `cargo build --release`, report `0.0.0-dev`. The release workflow sets the binary version from the tag, so `v0.1.0` produces `0.1.0`.
+
 With Rust installed (`cargo --version`):
 
 ```sh
@@ -196,7 +198,9 @@ claude plugin marketplace update eo-mini
 claude plugin update eom@eo-mini
 ```
 
-`eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing; a source build updates with `git pull` and the build steps of 2b), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
+To keep running a source build, use `git pull` and repeat step 2b. Running `eom self-update` on a dev build switches to the latest release without `--force`.
+
+`eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
 
 ## Uninstalling
 
