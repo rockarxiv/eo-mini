@@ -11,7 +11,7 @@ use eom::{actions, claude, doctor, gc, ids, init, jobs, mcp, validate};
 #[derive(Parser)]
 #[command(
     name = "eom",
-    version,
+    version = eom::VERSION,
     long_version = long_version(),
     about = "EO Mini (working name): the control for a pipeline that your agent session drives",
     propagate_version = true

@@ -62,5 +62,8 @@ pub mod watcher;
 #[cfg(windows)]
 pub mod win;
 
-/// The binary's version, from Cargo.toml.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Only the tagged release workflow stamps a version, even with --release.
+pub const VERSION: &str = match option_env!("EOM_RELEASE_VERSION") {
+    Some(version) => version,
+    None => "0.0.0-dev",
+};

@@ -55,10 +55,15 @@ jobs:
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        shell: bash
+        run: EOM_RELEASE_VERSION="${GITHUB_REF_NAME#v}" cargo build --locked --release --target ${{ matrix.target }}
       - name: Check the binary
         if: matrix.target != 'x86_64-apple-darwin'
-        run: target/${{ matrix.target }}/release/eom --version
+        shell: bash
+        run: |
+          version="$(target/${{ matrix.target }}/release/eom --version)"
+          echo "$version"
+          [[ "$version" == "eom ${GITHUB_REF_NAME#v} (contract "* ]]
       - name: Package
         shell: bash
         run: |

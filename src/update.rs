@@ -308,6 +308,12 @@ pub struct UpdateReport {
     pub running: Vec<String>,
 }
 
+// Explicit tags can also select an older release. Only an exact match skips
+// installation. The dev marker is distinct even from a v0.0.0 release.
+fn update_available(current: &str, tag: &str) -> bool {
+    tag.strip_prefix('v').unwrap_or(tag) != current
+}
+
 pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
     let binary = installed_binary()?;
     let current = crate::VERSION.to_string();
@@ -349,7 +355,7 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
             None => latest_tag()?,
         };
         report.release = tag.clone();
-        let newer = tag.trim_start_matches('v') != current;
+        let newer = update_available(&current, &tag);
         if opts.check {
             report.message = if newer {
                 format!(
@@ -681,6 +687,19 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn dev_build_updates_to_every_release() {
+        let dev = parse_version_line("eom 0.0.0-dev (contract 2, schema 10)").unwrap();
+        assert_eq!(
+            (dev.version.as_str(), dev.contract, dev.schema),
+            ("0.0.0-dev", 2, 10)
+        );
+        assert!(update_available(&dev.version, "v0.0.0"));
+        assert!(update_available(&dev.version, "v0.1.0"));
+        assert!(!update_available("0.1.0", "v0.1.0"));
+        assert!(update_available("0.1.0", "v0.2.0"));
     }
 
     #[test]

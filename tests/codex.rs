@@ -399,7 +399,7 @@ fn the_codex_plugin_carries_the_server_and_the_same_skills() {
     let manifest = read_json(&plugin.join(".codex-plugin/plugin.json"));
     assert_eq!(manifest["name"], eom::codex::PLUGIN);
     // The release workflow checks the tag against it.
-    assert_eq!(manifest["version"], eom::VERSION);
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest["skills"], "./skills/");
     assert_eq!(manifest["mcpServers"], "./.mcp.json");
 
@@ -482,7 +482,7 @@ fn install_plugin(home: &Path, enabled: bool) {
         .join("plugins/cache")
         .join(eom::codex::MARKETPLACE)
         .join(eom::codex::PLUGIN)
-        .join(eom::VERSION);
+        .join(env!("CARGO_PKG_VERSION"));
     for rel in files_under(&src) {
         let to = copy.join(&rel);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
@@ -572,14 +572,14 @@ fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
     let skill = home
         .path()
         .join("plugins/cache/eo-mini/eom")
-        .join(eom::VERSION)
+        .join(env!("CARGO_PKG_VERSION"))
         .join("skills/eom-drive/SKILL.md");
     fs::write(&skill, "old").unwrap();
     // A copy from before the plugin passed the SSH agent on.
     fs::write(
         home.path()
             .join("plugins/cache/eo-mini/eom")
-            .join(eom::VERSION)
+            .join(env!("CARGO_PKG_VERSION"))
             .join(".mcp.json"),
         r#"{"mcpServers": {"eom": {"command": "eom", "args": ["mcp"]}}}"#,
     )
