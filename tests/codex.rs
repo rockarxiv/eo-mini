@@ -199,6 +199,11 @@ fn doctor_checks_the_codex_setup() {
         t.contains("missing: .agents/skills/eom-drive/SKILL.md"),
         "{t}"
     );
+    // An entry written before EO Mini asked Codex to pass the agent on.
+    assert!(
+        t.contains(".codex/config.toml's `eom` entry doesn't ask Codex to pass on SSH_AUTH_SOCK"),
+        "{t}"
+    );
 
     // Install keeps the person's command and sets the approval back to auto.
     install(&repo.dir);
@@ -208,7 +213,9 @@ fn doctor_checks_the_codex_setup() {
         config.contains("default_tools_approval_mode = \"auto\""),
         "{config}"
     );
+    assert!(config.contains("env_vars = [\"SSH_AUTH_SOCK\""), "{config}");
     let t = doctor(home.path());
+    assert!(!t.contains("doesn't ask Codex to pass on"), "{t}");
     assert!(
         t.contains("Codex starts `/opt/eom` as the eom MCP server"),
         "{t}"
@@ -406,6 +413,23 @@ fn the_codex_plugin_carries_the_server_and_the_same_skills() {
         eom.get("cwd").is_none(),
         "eom mcp finds its project from the folder it starts in: {mcp}"
     );
+    // Codex passes a server only a few variables of its own; the agent's
+    // socket and the rest git needs to push and sign are asked for by name.
+    let listed: Vec<&str> = eom["env_vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let forwarded: Vec<&str> = eom::codex::forwarded_names().collect();
+    assert_eq!(
+        listed, forwarded,
+        "codex/plugin/.mcp.json and codex::FORWARDED_ENV"
+    );
+    assert!(listed.contains(&"SSH_AUTH_SOCK"));
+    assert!(
+        eom::codex::missing_forwards(&eom::codex::plugin_env_vars(&plugin).unwrap()).is_empty()
+    );
 
     // Codex reads .agents/plugins/marketplace.json ahead of Claude Code's.
     let market = read_json(&root.join(".agents/plugins/marketplace.json"));
@@ -528,6 +552,10 @@ fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
     assert!(!t.contains("has no `eom` MCP server"), "{t}");
     assert!(!t.contains("plugin's skills aren't"), "{t}");
     assert!(
+        !t.contains("doesn't ask Codex to pass SSH_AUTH_SOCK"),
+        "{t}"
+    );
+    assert!(
         t.contains("No Codex scheduled tick has run in this repository yet"),
         "{t}"
     );
@@ -547,7 +575,20 @@ fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
         .join(env!("CARGO_PKG_VERSION"))
         .join("skills/eom-drive/SKILL.md");
     fs::write(&skill, "old").unwrap();
+    // A copy from before the plugin passed the SSH agent on.
+    fs::write(
+        home.path()
+            .join("plugins/cache/eo-mini/eom")
+            .join(eom::VERSION)
+            .join(".mcp.json"),
+        r#"{"mcpServers": {"eom": {"command": "eom", "args": ["mcp"]}}}"#,
+    )
+    .unwrap();
     let t = doctor();
+    assert!(
+        t.contains("The Codex plugin doesn't ask Codex to pass SSH_AUTH_SOCK"),
+        "{t}"
+    );
     assert!(
         t.contains("not what this eom ships: eom_reviewer.toml"),
         "{t}"

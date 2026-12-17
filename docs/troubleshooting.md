@@ -105,6 +105,14 @@ When a test fails because of that (it couldn't resolve a host, or couldn't write
 
 `eom doctor` checks that the sandbox starts. If it can't (no `bwrap` on Linux, or user namespaces turned off), every verify fails until it's fixed. `verify.sandbox: false` turns it off and runs setup and tests in your normal environment; `eom validate` warns about that.
 
+## Codex: git can't reach the SSH agent
+
+A commit fails to sign, or a push over SSH fails, from Codex, while the same works in your shell (and from Claude Code). Codex starts EO Mini's MCP server with only a few environment variables, and `SSH_AUTH_SOCK` isn't one of them unless Codex's config asks for it. The Codex plugin and the entry `eom install --agent codex` writes both ask for it (`env_vars`); an older copy of the plugin, or an entry written by hand, doesn't. `eom doctor` says so, and says whether the last Codex session's server could reach an agent in a repository that pushes over SSH or signs with an SSH key.
+
+Update the plugin (`codex plugin marketplace upgrade eo-mini`, then `codex plugin add eom@eo-mini`), or run `eom install --agent codex` again in a repository set up on its own, then start a new Codex chat and answer the item's decision with `retry`. To fix it by hand, add `env_vars = ["SSH_AUTH_SOCK"]` to the `eom` server's entry in Codex's config.
+
+When the variable is missing, EO Mini looks for the agent itself before it runs git: what `systemctl --user show-environment` (or `launchctl getenv SSH_AUTH_SOCK` on macOS) says, then `ssh-agent.socket`, `openssh_agent`, `gcr/ssh`, `keyring/ssh` and `gnupg/S.gpg-agent.ssh` in `$XDG_RUNTIME_DIR` (or `/run/user/<uid>`), `S.gpg-agent.ssh` in `$GNUPGHOME` and `~/.gnupg`, and 1Password's agent socket. It takes the first one something answers on, sets it on its own git commands only, and never makes one up. An agent anywhere else needs Codex to pass the variable on, or Codex started from a shell that has it. Windows needs none of this: OpenSSH's agent there is a named pipe.
+
 ## Publishing to GitHub fails
 
 `publish` runs `gh`, signed in as you (`gh auth status`). It needs `origin` to be the GitHub repository; when `origin`'s URL isn't a `github.com` one (a mirror, or a host alias in your SSH config), set `github_repo: owner/name` in `eom/project.yaml` on the base branch, commit it, and retry: an item keeps the settings it started with, so `retry` at `needs-attention` reads the item's own copy, and an item started before the change needs `rework` or a new item. A push refused by the remote (a protected branch, or no write access) fails the step with git's own words. EO Mini never force-pushes: when someone pushed to the item's branch, `publish` answers `remote_changed` and `sync` merges their commits first.

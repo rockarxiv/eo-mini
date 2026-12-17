@@ -29,6 +29,67 @@ pub const MARKETPLACE: &str = "eo-mini";
 /// Where the skills go in a repository, relative to its top.
 const SKILLS: &str = ".agents/skills/";
 
+/// The environment variables Codex is asked to pass on to `eom mcp`, with
+/// why. Codex starts an MCP server with only a short list of its own
+/// (`HOME`, `PATH`, `USER`, `LANG` and a few more), where Claude Code passes
+/// everything; without these, git under `eom mcp` can't reach the SSH or GPG
+/// agent to push and sign, and EO Mini could look for its data in the wrong
+/// place. A name that isn't set is skipped. The plugin's `.mcp.json` and the
+/// `.codex/config.toml` entry `eom install --agent codex` writes both list
+/// them as `env_vars`; `tests/codex.rs` keeps the two the same.
+pub const FORWARDED_ENV: &[(&str, &str)] = &[
+    (
+        "SSH_AUTH_SOCK",
+        "the SSH agent, for pushes over SSH and SSH-signed commits",
+    ),
+    ("SSH_ASKPASS", "the program ssh asks for a key's passphrase"),
+    ("SSH_ASKPASS_REQUIRE", "when ssh uses it"),
+    ("GIT_SSH_COMMAND", "a custom ssh command for git"),
+    ("GIT_SSH", "a custom ssh program for git"),
+    ("GIT_CONFIG_GLOBAL", "a git config kept somewhere else"),
+    ("GNUPGHOME", "the GPG folder, for GPG-signed commits"),
+    ("GPG_AGENT_INFO", "the GPG agent, on older GnuPG"),
+    ("GPG_TTY", "where GPG's pinentry asks"),
+    ("DISPLAY", "where a graphical pinentry or askpass shows"),
+    ("WAYLAND_DISPLAY", "the same, on Wayland"),
+    ("XDG_RUNTIME_DIR", "where the agents' sockets live"),
+    (
+        "DBUS_SESSION_BUS_ADDRESS",
+        "the keyring (eom secret), notifications and systemd's user session",
+    ),
+    (
+        "XDG_CONFIG_HOME",
+        "where git, gh and EO Mini keep their config",
+    ),
+    ("XDG_DATA_HOME", "where EO Mini keeps its data"),
+    ("XDG_STATE_HOME", "where tools keep their state"),
+    ("XDG_CACHE_HOME", "where tools keep their caches"),
+    ("GH_TOKEN", "gh's token, when it comes from the environment"),
+    ("GITHUB_TOKEN", "the same, under gh's other name for it"),
+    ("GH_HOST", "the GitHub host gh talks to"),
+    ("GH_CONFIG_DIR", "gh's config folder"),
+    ("HTTPS_PROXY", "a proxy for GitHub"),
+    ("https_proxy", "the same, lower case"),
+    ("HTTP_PROXY", "a proxy"),
+    ("http_proxy", "the same, lower case"),
+    ("ALL_PROXY", "a proxy"),
+    ("all_proxy", "the same, lower case"),
+    ("NO_PROXY", "hosts that skip the proxy"),
+    ("no_proxy", "the same, lower case"),
+    (
+        "CODEX_HOME",
+        "Codex's folder, which eom doctor and eom install read",
+    ),
+    ("EOM_DATA_DIR", "EO Mini's data folder, when moved"),
+    ("EOM_CONFIG_DIR", "EO Mini's config folder, when moved"),
+    ("EOM_SH", "the sh that runs setup and test commands"),
+];
+
+/// The names in `FORWARDED_ENV`.
+pub fn forwarded_names() -> impl Iterator<Item = &'static str> {
+    FORWARDED_ENV.iter().map(|(n, _)| *n)
+}
+
 /// The files EO Mini ships for Codex: where each goes, relative to the
 /// repository's top, and what it holds.
 pub const FILES: &[(&str, &str)] = &[
@@ -560,6 +621,58 @@ fn set_server(doc: &mut DocumentMut) {
         entry.insert("args", value(args));
     }
     entry.insert("default_tools_approval_mode", value(APPROVAL));
+    // Pass on what git needs to push and sign, keeping names the person added.
+    let mut names = toml_edit::Array::new();
+    if let Some(old) = entry.get("env_vars").and_then(Item::as_array) {
+        for v in old.iter() {
+            names.push(v.clone());
+        }
+    }
+    for n in forwarded_names() {
+        if !names.iter().any(|v| env_var_name(v) == Some(n)) {
+            names.push(n);
+        }
+    }
+    entry.insert("env_vars", value(names));
+}
+
+/// An `env_vars` entry's name: a plain string, or a table's `name`.
+fn env_var_name(v: &toml_edit::Value) -> Option<&str> {
+    v.as_str().or_else(|| {
+        v.as_inline_table()
+            .and_then(|t| t.get("name"))
+            .and_then(|n| n.as_str())
+    })
+}
+
+/// The variables from `FORWARDED_ENV` an `env_vars` list leaves out.
+pub fn missing_forwards(listed: &[String]) -> Vec<&'static str> {
+    forwarded_names()
+        .filter(|n| !listed.iter().any(|l| l == n))
+        .collect()
+}
+
+/// The `env_vars` names in a copy of the plugin's `.mcp.json`; `None` when
+/// it can't be read.
+pub fn plugin_env_vars(copy: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(copy.join(".mcp.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let list = v
+        .get("mcpServers")?
+        .get(SERVER)?
+        .get("env_vars")
+        .and_then(|l| l.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Some(
+        list.iter()
+            .filter_map(|e| {
+                e.as_str()
+                    .or_else(|| e.get("name").and_then(|n| n.as_str()))
+                    .map(str::to_string)
+            })
+            .collect(),
+    )
 }
 
 /// The user's Codex config: `$CODEX_HOME/config.toml`, else `~/.codex/config.toml`.
@@ -617,6 +730,8 @@ pub struct Setup {
 pub struct ServerEntry {
     pub command: Option<String>,
     pub approval: Option<String>,
+    /// The variables it asks Codex to pass on (`env_vars`).
+    pub env_vars: Vec<String>,
 }
 
 impl Setup {
@@ -638,6 +753,16 @@ pub fn setup(top: &Path) -> Setup {
                     .get("default_tools_approval_mode")
                     .and_then(Item::as_str)
                     .map(str::to_string),
+                env_vars: e
+                    .get("env_vars")
+                    .and_then(Item::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(env_var_name)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
         });
     let mut missing = Vec::new();
@@ -678,10 +803,39 @@ mod tests {
 
         let mut empty = DocumentMut::new();
         set_server(&mut empty);
-        assert_eq!(
-            empty.to_string(),
-            "[mcp_servers.eom]\ncommand = \"eom\"\nargs = [\"mcp\"]\ndefault_tools_approval_mode = \"auto\"\n"
+        let s = empty.to_string();
+        assert!(
+            s.starts_with(
+                "[mcp_servers.eom]\ncommand = \"eom\"\nargs = [\"mcp\"]\ndefault_tools_approval_mode = \"auto\"\nenv_vars = [\"SSH_AUTH_SOCK\", "
+            ),
+            "{s}"
         );
+        let names: Vec<String> = empty["mcp_servers"]["eom"]["env_vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(missing_forwards(&names).is_empty(), "{s}");
+    }
+
+    #[test]
+    fn the_server_entry_keeps_the_persons_own_env_vars() {
+        let mut doc: DocumentMut = "[mcp_servers.eom]\ncommand = \"eom\"\nenv_vars = [\"MY_TOKEN\", { name = \"SSH_AUTH_SOCK\", source = \"local\" }]\n"
+            .parse()
+            .unwrap();
+        set_server(&mut doc);
+        set_server(&mut doc);
+        let arr = doc["mcp_servers"]["eom"]["env_vars"].as_array().unwrap();
+        let names: Vec<&str> = arr.iter().filter_map(env_var_name).collect();
+        assert_eq!(names[0], "MY_TOKEN");
+        assert_eq!(names[1], "SSH_AUTH_SOCK");
+        assert_eq!(
+            names.iter().filter(|n| **n == "SSH_AUTH_SOCK").count(),
+            1,
+            "{doc}"
+        );
+        assert_eq!(names.len(), FORWARDED_ENV.len() + 1, "{doc}");
     }
 
     #[test]

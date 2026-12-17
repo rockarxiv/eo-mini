@@ -745,6 +745,8 @@ pub struct Server {
     hello: Arc<Mutex<Option<hosts::Hello>>>,
     /// This run's row in `host_runs`, once the client has said hello.
     run: Arc<Mutex<Option<String>>>,
+    /// The data folders whose store has this run's SSH agent record.
+    agent_noted: Arc<Mutex<Vec<PathBuf>>>,
     place: Arc<Mutex<Place>>,
     /// The project this session chose with `project_use`.
     bound: Arc<Mutex<Option<String>>>,
@@ -824,6 +826,7 @@ impl Server {
             client: Arc::new(Mutex::new(None)),
             hello: Arc::new(Mutex::new(None)),
             run: Arc::new(Mutex::new(None)),
+            agent_noted: Arc::new(Mutex::new(Vec::new())),
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
@@ -992,6 +995,21 @@ impl Server {
             let keys = meta.map(|m| hosts::meta_keys(&m.0.0)).unwrap_or_default();
             let _ = engine.record_host_call(&run, tool, &keys);
         }
+        self.note_agent(engine);
+    }
+
+    /// Records, once per project, whether git under this server reaches an
+    /// SSH agent, for `eom doctor`. Never fails the call.
+    fn note_agent(&self, engine: &Engine) {
+        let mut noted = self.agent_noted.lock().expect("agent lock");
+        if noted.contains(&engine.data_dir) {
+            return;
+        }
+        noted.push(engine.data_dir.clone());
+        let client = self.client.lock().expect("client lock").clone();
+        let name = client.or_else(|| self.host.as_ref().map(|h| h.name.clone()));
+        let kind = hosts::host_kind(name.as_deref());
+        let _ = crate::ssh_agent::record(&engine.store, kind, engine.now());
     }
 
     /// Records this run once the client has said who it is, and probes the

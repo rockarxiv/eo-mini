@@ -386,6 +386,19 @@ fn codex_checks(p: &Project, checks: &mut Vec<Check>) {
                 }
             }
         }
+        if let Some(e) = &s.server {
+            let missing = crate::codex::missing_forwards(&e.env_vars);
+            if !missing.is_empty() {
+                checks.push(warn(
+                    format!(
+                        "{}'s `eom` entry doesn't ask Codex to pass on {}, so git under EO Mini may not reach your SSH or GPG agent",
+                        crate::codex::CONFIG,
+                        missing.join(", ")
+                    ),
+                    "Run `eom install --agent codex`, which adds them to its env_vars, then start a new Codex chat.",
+                ));
+            }
+        }
         if s.missing.is_empty() && s.stale.is_empty() {
             checks.push(ok("Codex's EO Mini agents and skills match this eom"));
         } else {
@@ -499,6 +512,21 @@ fn plugin_route_checks(
             ),
         ));
     }
+    let stale_env = pl
+        .cached
+        .iter()
+        .filter_map(|c| crate::codex::plugin_env_vars(c))
+        .all(|names| !crate::codex::missing_forwards(&names).is_empty());
+    if !pl.cached.is_empty() && stale_env {
+        checks.push(warn(
+            "The Codex plugin doesn't ask Codex to pass SSH_AUTH_SOCK and the other variables git needs on to `eom mcp`, so EO Mini may not reach your SSH or GPG agent",
+            format!(
+                "Update the plugin: `codex plugin marketplace upgrade {}`, then `codex plugin add {}`, and start a new chat.",
+                crate::codex::MARKETPLACE,
+                pl.key
+            ),
+        ));
+    }
     if s.server.is_some() {
         // The repository's own setup, agents included, is checked with it.
         return;
@@ -589,6 +617,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
                 order_checks(&path, checks);
                 codex_checks(p, checks);
                 host_checks(&path, checks);
+                ssh_agent_checks(p, &path, checks);
                 tick_checks(&path, &p.repo.toplevel, checks);
             }
             Ok(Compat::NeedsMigration { from }) => checks.push(fail(
@@ -763,6 +792,10 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
+    }
+    // The timer's eom looks for the SSH agent the same way (ssh_agent.rs).
+    if let Some(sock) = crate::ssh_agent::lookup() {
+        cmd.env(crate::ssh_agent::VAR, sock);
     }
     match cmd.output() {
         Ok(o) if o.status.success() => checks.push(ok(
@@ -1153,6 +1186,66 @@ fn host_checks(store_path: &Path, checks: &mut Vec<Check>) {
         } else {
             checks.push(ok(line));
         }
+    }
+}
+
+/// Why this repository's git needs an SSH agent: pushes to `origin` over
+/// SSH, or commits EO Mini signs with an SSH key.
+pub fn ssh_needs(p: &Project) -> Vec<&'static str> {
+    let mut why = Vec::new();
+    let url = p
+        .repo
+        .config("remote.origin.pushurl")
+        .or_else(|| p.repo.config("remote.origin.url"));
+    if url.as_deref().is_some_and(crate::ssh_agent::is_ssh_url) {
+        why.push("pushes to origin over SSH");
+    }
+    if p.config.commits.sign && p.repo.config("gpg.format").as_deref() == Some("ssh") {
+        why.push("signs EO Mini's commits with an SSH key");
+    }
+    why
+}
+
+/// Whether the last `eom mcp` of each kind of host could reach an SSH agent,
+/// in a repository whose git needs one. Codex passes an MCP server only a
+/// few variables, and SSH_AUTH_SOCK isn't one unless its config asks.
+fn ssh_agent_checks(p: &Project, store_path: &Path, checks: &mut Vec<Check>) {
+    let why = ssh_needs(p);
+    if why.is_empty() {
+        return;
+    }
+    let Ok(store) = Store::open_read_only(store_path) else {
+        return;
+    };
+    for kind in ["Codex", "Claude Code", "another client"] {
+        let Some(r) = crate::ssh_agent::recorded(&store, kind) else {
+            continue;
+        };
+        let agent = r.agent();
+        let line = format!(
+            "This repository {}; EO Mini's server in the last {kind} session {} ({})",
+            why.join(" and "),
+            if agent.reachable() {
+                "could reach an SSH agent"
+            } else {
+                "couldn't reach an SSH agent"
+            },
+            agent.describe()
+        );
+        if agent.reachable() {
+            checks.push(ok(line));
+            continue;
+        }
+        let fix = if kind == "Codex" {
+            format!(
+                "Update the Codex plugin (`codex plugin marketplace upgrade {m}`, then `codex plugin add {p}@{m}`), or run `eom install --agent codex` again for a setup in the repository; both ask Codex to pass SSH_AUTH_SOCK on. Then start a new Codex chat. If your agent isn't in a usual place, start Codex from a shell that has SSH_AUTH_SOCK set.",
+                m = crate::codex::MARKETPLACE,
+                p = crate::codex::PLUGIN
+            )
+        } else {
+            "Start the agent session from a shell that has SSH_AUTH_SOCK set, with your key added (`ssh-add -l` lists it).".to_string()
+        };
+        checks.push(warn(line, fix));
     }
 }
 
