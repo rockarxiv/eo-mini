@@ -579,7 +579,7 @@ fn the_user_install_writes_only_the_agents_and_doctor_accepts_the_plugin() {
     fs::write(
         home.path()
             .join("plugins/cache/eo-mini/eom")
-            .join(eom::VERSION)
+            .join(env!("CARGO_PKG_VERSION"))
             .join(".mcp.json"),
         r#"{"mcpServers": {"eom": {"command": "eom", "args": ["mcp"]}}}"#,
     )
