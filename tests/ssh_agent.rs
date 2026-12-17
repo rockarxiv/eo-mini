@@ -69,7 +69,10 @@ fn doctor_says_whether_the_last_codex_server_reached_an_agent() {
 
     #[cfg(unix)]
     {
-        let tmp = tempfile::tempdir().unwrap();
+        // Keep Unix socket paths short even when verify sets a long TMPDIR.
+        let tmp = tempfile::tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir_in("."))
+            .unwrap();
         let sock = tmp.path().join("agent.sock");
         let _agent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let missing = tmp.path().join("missing.sock");
@@ -110,7 +113,10 @@ fn git_signs_with_the_agent_eom_finds() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let key = tmp.path().join("key");
     std::fs::write(&key, "not a real key\n").unwrap();
-    let sock = tmp.path().join("agent.sock");
+    let sockets = tempfile::tempdir_in("/tmp")
+        .or_else(|_| tempfile::tempdir_in("."))
+        .unwrap();
+    let sock = sockets.path().join("agent.sock");
     let _agent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
 
     let init = |name: &str, sock_var: Option<&str>, places: &str| -> String {

@@ -371,7 +371,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_a_socket_something_listens_on_counts() {
-        let tmp = tempfile::tempdir().unwrap();
+        // The verify sandbox's TMPDIR can exceed the Unix socket path limit.
+        let tmp = tempfile::tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir_in("."))
+            .unwrap();
         let live = tmp.path().join("live.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
         let dead = tmp.path().join("dead.sock");
