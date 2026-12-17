@@ -208,12 +208,12 @@ To keep running a source build, use `git pull` and repeat step 2b. Running `eom 
 
 `eom timer install` installs one timer for your account on this computer. Run it once from any folder, in a shell where Git and `gh` work. Every 10 minutes it runs `eom poll --all --once --notify` with the recorded `PATH`. It covers all registered projects, including future ones, once each regardless of repository count. Reinstalling updates the timer and migrates older per-project timers.
 
-**This can run queued jobs, project scripts and approved pushes while your agent is closed.** Check `eom project list` before installing. You can exclude projects before or after installation.
+**This can run queued jobs, project scripts and approved pushes while your agent is closed.** Check `eom project list` before installing. You can exclude projects before or after installation. If you have old per-project timers, run `eom timer uninstall` first, set your exclusions, then install the global timer. The old timers ignore exclusions.
 
 - `eom timer disable --project NAME` excludes a project from global polling. `eom timer enable --project NAME` includes it again.
 - `eom timer status` shows the timer and project coverage. `eom doctor` checks it in a project.
 - `eom poll --all --once` runs a round manually. Plain `eom poll` still works in the current project, even when excluded.
-- `eom timer uninstall` removes the global timer. Your exclusions stay in the registry.
+- `eom timer uninstall` removes the global timer and any old per-project timers for registered projects. Your exclusions stay in the registry.
 
 Linux uses a systemd user timer, macOS uses a launchd user agent, and Windows uses Task Scheduler while you are signed in. Windows uses the current account without elevation or a stored password. Task Scheduler calls a hidden Windows Script Host launcher. Windows PowerShell provides access to the scheduler and native toast notifications. Local policy can restrict these components. Set `EOM_NOTIFY_CMD` before installation to use your own notifier.
 

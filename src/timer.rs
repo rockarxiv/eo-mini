@@ -197,6 +197,8 @@ Description=EO Mini: check pull requests and run queued jobs
 
 [Service]
 Type=oneshot
+TimeoutStartSec=infinity
+Environment=EOM_TIMER_WAIT=1
 {vars}ExecStart={bin} poll --all --once --notify
 ",
         bin = sd(&bin.to_string_lossy()),
@@ -247,6 +249,87 @@ fn uid() -> String {
         .unwrap_or_default()
 }
 
+/// Inspect the whole set before changing any entry, including when just
+/// one member of a systemd pair exists. Never follow a symlink to a unit.
+fn check_files(files: &[PathBuf]) -> Result<usize> {
+    let mut found = 0;
+    for f in files {
+        let meta = match fs::symlink_metadata(f) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.with_context(|| format!("Can't inspect {}.", f.display()))?,
+        };
+        let ours = meta.is_file()
+            && fs::read_to_string(f).is_ok_and(|text| {
+                if cfg!(windows) {
+                    text.starts_with("// eom-bin ")
+                        && recorded_bin(&text).is_some()
+                        && recorded_path(&text).is_some()
+                        && text.contains("poll --all --once --notify")
+                } else {
+                    text.lines().take(3).any(|line| matches!(line,
+                    "# Written by `eom timer install`; `eom timer uninstall` removes it." |
+                    "<!-- Written by `eom timer install`; `eom timer uninstall` removes it. -->"))
+                }
+            });
+        if !ours {
+            bail!(
+                "{} isn't a generated EO Mini timer file. Check it and move it aside before retrying.",
+                f.display()
+            );
+        }
+        found += 1;
+    }
+    Ok(found)
+}
+
+/// A scheduler can have loaded the same name from another directory,
+/// or kept an entry whose file has been removed. Do not claim either.
+#[cfg(not(windows))]
+fn check_scheduler(name: &str, files: &[PathBuf]) -> Result<()> {
+    if isolated() {
+        return Ok(());
+    }
+    for file in files {
+        let registered = if macos() {
+            let label = format!("gui/{}/{name}", uid());
+            let out = Command::new("launchctl").args(["print", &label]).output()?;
+            if !out.status.success() {
+                continue;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("path = ").map(PathBuf::from))
+        } else {
+            let unit = file.file_name().expect("timer file name");
+            let out = Command::new("systemctl")
+                .args(["--user", "show", "-p", "LoadState", "-p", "FragmentPath"])
+                .arg(unit)
+                .output()?;
+            if !out.status.success() {
+                bail!(
+                    "Can't inspect {name}. Check your systemd user session and retry. {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.lines().any(|l| l == "LoadState=not-found") {
+                continue;
+            }
+            text.lines()
+                .find_map(|l| l.strip_prefix("FragmentPath=").map(PathBuf::from))
+        };
+        if !file.is_file()
+            || !registered
+                .is_some_and(|p| paths::canonical_lenient(&p) == paths::canonical_lenient(file))
+        {
+            bail!(
+                "Can't verify that the scheduled entry for {name} belongs to EO Mini. Check its location and resolve the name conflict before retrying."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn report(reg: &Registry) -> Result<TimerReport> {
     let name = name()?;
     let files = files(&name)?;
@@ -267,7 +350,7 @@ fn report(reg: &Registry) -> Result<TimerReport> {
             "systemd"
         },
         name,
-        installed: files.iter().all(|f| f.is_file()),
+        installed: check_files(&files)? == files.len(),
         files,
         started: None,
         projects,
@@ -329,20 +412,42 @@ fn legacy(reg: &Registry) -> Result<Vec<String>> {
             let sep = if macos() { "." } else { "-" };
             let n = format!("{}{sep}{}", name()?, p.store_project_id);
             let paths = files(&n)?;
-            if paths.iter().all(|p| p.is_file()) {
-                for path in paths {
-                    if !fs::read_to_string(&path)?.contains("Written by `eom timer install`") {
-                        bail!(
-                            "{} isn't a generated timer. Check it before migrating.",
-                            path.display()
-                        );
-                    }
+            let count = check_files(&paths)?;
+            if count > 0 {
+                if count != paths.len() {
+                    bail!(
+                        "The old timer {n} is incomplete. Check and remove its remaining timer files before retrying."
+                    );
                 }
                 names.insert(n);
             }
         }
     }
     Ok(names.into_iter().collect())
+}
+
+#[cfg(not(windows))]
+fn checked_legacy(reg: &Registry) -> Result<Vec<String>> {
+    let old = legacy(reg)?;
+    for n in &old {
+        check_scheduler(n, &files(n)?)?;
+    }
+    Ok(old)
+}
+
+#[cfg(not(windows))]
+fn remove_legacy(r: &mut TimerReport, old: Vec<String>) -> Result<()> {
+    for n in old {
+        if !isolated() {
+            stop_unix(&n).with_context(|| {
+                format!("Couldn't stop the former timer {n}. Check the service and retry.")
+            })?;
+        }
+        remove_files(&files(&n)?)?;
+        r.notes
+            .push(format!("Removed the former per-project timer {n}."));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -372,7 +477,15 @@ pub fn install(bin: &Path, start: bool) -> Result<TimerReport> {
     let data = paths::canonical(paths::data_dir()?)?;
     let env = env_pairs(&data)?;
     #[cfg(not(windows))]
-    let old = legacy(&reg)?;
+    let old = if start {
+        checked_legacy(&reg)?
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(windows))]
+    if start {
+        check_scheduler(&r.name, &r.files)?;
+    }
     let d = dir()?;
     if cfg!(windows) && !isolated() {
         paths::ensure_private_dir(&d)?;
@@ -381,6 +494,9 @@ pub fn install(bin: &Path, start: bool) -> Result<TimerReport> {
     }
     #[cfg(windows)]
     {
+        if start && !isolated() {
+            windows::manage("status", &r.name, &r.files[0])?;
+        }
         paths::write_atomic(&r.files[0], &windows::launcher(&bin, &env)?)?;
         if start && !isolated() {
             if !windows::manage("install", &r.name, &r.files[0])? {
@@ -406,18 +522,7 @@ pub fn install(bin: &Path, start: bool) -> Result<TimerReport> {
             r.started = Some(true);
         }
         // Never retire a working timer if its replacement failed to start.
-        if start {
-            for n in old {
-                if !isolated() {
-                    stop_unix(&n).with_context(|| {
-                        format!("The global timer started but couldn't stop {n}. Check the service and rerun `eom timer install`.")
-                    })?;
-                }
-                remove_files(&files(&n)?)?;
-                r.notes
-                    .push(format!("Removed the former per-project timer {n}."));
-            }
-        }
+        remove_legacy(&mut r, old)?;
     }
     r.installed = true;
     if crate::poll::notifier().is_none() {
@@ -430,16 +535,24 @@ pub fn install(bin: &Path, start: bool) -> Result<TimerReport> {
 }
 
 pub fn uninstall() -> Result<TimerReport> {
-    let mut r = report(&Registry::open()?)?;
+    let reg = Registry::open()?;
+    let mut r = report(&reg)?;
+    #[cfg(not(windows))]
+    let old = checked_legacy(&reg)?;
     if !isolated() {
         #[cfg(windows)]
         windows::manage("remove", &r.name, &r.files[0])?;
         #[cfg(not(windows))]
-        if r.installed || loaded(&r.name) {
-            stop_unix(&r.name)?;
+        {
+            check_scheduler(&r.name, &r.files)?;
+            if r.files.last().is_some_and(|f| f.is_file()) || loaded(&r.name) {
+                stop_unix(&r.name)?;
+            }
         }
     }
     remove_files(&r.files)?;
+    #[cfg(not(windows))]
+    remove_legacy(&mut r, old)?;
     #[cfg(not(windows))]
     if !isolated() && !macos() {
         let _ = run("systemctl", &["--user", "daemon-reload"]);
@@ -449,7 +562,13 @@ pub fn uninstall() -> Result<TimerReport> {
 }
 
 pub fn set_enabled(project: &str, enabled: bool) -> Result<TimerReport> {
-    Registry::open()?.set_timer_enabled(project, enabled)?;
+    let reg = Registry::open()?;
+    if !enabled && !legacy(&reg)?.is_empty() {
+        bail!(
+            "Old per-project timers ignore exclusions. Run `eom timer install` to migrate them or `eom timer uninstall` to remove them, then retry."
+        );
+    }
+    reg.set_timer_enabled(project, enabled)?;
     status()
 }
 

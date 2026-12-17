@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, RunnerGuard};
 use crate::ids;
 use crate::listen::PollLine;
 
@@ -112,6 +112,7 @@ pub fn all(bin: &Path, notify: bool) -> Result<GlobalPoll> {
         }
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
     }
+    let mut runners = RunnerGuard::default();
     for project in registry.projects()? {
         let enabled = registry.timer_enabled(&project.id)?;
         let mut entry = ProjectPoll {
@@ -122,7 +123,7 @@ pub fn all(bin: &Path, notify: bool) -> Result<GlobalPoll> {
         };
         if enabled {
             match registered_engine(&registry, &project, bin)
-                .and_then(|engine| round(&engine, notify))
+                .and_then(|engine| round_with_runners(&engine, notify, &mut runners))
             {
                 Ok(report) => {
                     entry.error = report.notify_error.clone();
@@ -133,6 +134,7 @@ pub fn all(bin: &Path, notify: bool) -> Result<GlobalPoll> {
         }
         result.projects.push(entry);
     }
+    drop(runners);
     let summary = LastPoll {
         finished_at: ids::format_ms(ids::now_ms()),
         failed: result
@@ -152,7 +154,15 @@ pub fn all(bin: &Path, notify: bool) -> Result<GlobalPoll> {
 /// Runs one round, notifying when asked, and logs it to `poll.log` beside
 /// the store.
 pub fn round(engine: &Engine, notify: bool) -> Result<PollReport> {
-    let ticked = engine.tick();
+    round_with_runners(engine, notify, &mut RunnerGuard::default())
+}
+
+fn round_with_runners(
+    engine: &Engine,
+    notify: bool,
+    runners: &mut RunnerGuard,
+) -> Result<PollReport> {
+    let ticked = engine.tick_with_runners(engine.now(), runners);
     let (lines, listeners) = engine.poll_lines()?;
     let mut report = PollReport {
         lines,

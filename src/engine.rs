@@ -318,6 +318,21 @@ pub struct Ended {
     pub ended_at: Option<String>,
 }
 
+/// systemd stops the whole service cgroup when a oneshot poller returns.
+/// Keep the reapers for its children until all projects have had a turn.
+/// Job runners inherit the same setting so chained jobs also finish before
+/// their parent exits. Interactive callers continue to detach immediately.
+#[derive(Default)]
+pub(crate) struct RunnerGuard(Vec<std::thread::JoinHandle<()>>);
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        for reaper in self.0.drain(..) {
+            let _ = reaper.join();
+        }
+    }
+}
+
 /// What one [`Engine::tick`] did.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Tick {
@@ -3249,6 +3264,10 @@ impl Engine {
     }
 
     pub fn tick_at(&self, now: i64) -> Result<Tick> {
+        self.tick_with_runners(now, &mut RunnerGuard::default())
+    }
+
+    pub(crate) fn tick_with_runners(&self, now: i64, runners: &mut RunnerGuard) -> Result<Tick> {
         let mut t = Tick::default();
         self.sweep_orders(now)?;
         for job in self.jobs_in("running")? {
@@ -3295,7 +3314,7 @@ impl Engine {
             }
         }
         self.unblock()?;
-        t.started = self.start_due(now)?;
+        t.started = self.start_due(now, runners)?;
         Ok(t)
     }
 
@@ -4259,7 +4278,7 @@ impl Engine {
     }
 
     /// Starts queued jobs whose time has come.
-    fn start_due(&self, now: i64) -> Result<Vec<String>> {
+    fn start_due(&self, now: i64, runners: &mut RunnerGuard) -> Result<Vec<String>> {
         let due: Vec<Job> = self
             .jobs_in("queued")?
             .into_iter()
@@ -4293,7 +4312,7 @@ impl Engine {
                 continue;
             }
             jobs::clear_files(&self.data_dir, &job.id);
-            match self.spawn_runner(&job.id, job.item_id) {
+            match self.spawn_runner(&job.id, job.item_id, runners) {
                 Ok((pid, start)) => {
                     self.conn().execute(
                         "UPDATE jobs SET pid = ?1, pid_start_time = ?2 WHERE id = ?3 AND pid IS NULL",
@@ -4318,7 +4337,12 @@ impl Engine {
         Ok(started)
     }
 
-    fn spawn_runner(&self, id: &str, item_id: Option<i64>) -> Result<(u32, Option<i64>)> {
+    fn spawn_runner(
+        &self,
+        id: &str,
+        item_id: Option<i64>,
+        runners: &mut RunnerGuard,
+    ) -> Result<(u32, Option<i64>)> {
         let log = fs::File::create(jobs::log_path(&self.data_dir, id))
             .context("can't create the job's log file")?;
         // A job runs in its item's repository, so git and gh see that one.
@@ -4340,9 +4364,12 @@ impl Engine {
         let pid = child.id();
         let start = proc::start_time(pid);
         // Reap it when it ends, so a long-lived process doesn't collect zombies.
-        std::thread::spawn(move || {
+        let reaper = std::thread::spawn(move || {
             let _ = child.wait();
         });
+        if std::env::var_os("EOM_TIMER_WAIT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            runners.0.push(reaper);
+        }
         Ok((pid, start))
     }
 }

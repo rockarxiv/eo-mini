@@ -61,15 +61,29 @@ pub(super) fn manage(operation: &str, name: &str, file: &Path) -> Result<bool> {
 }
 
 // 1 = TASK_TRIGGER_TIME, 0 = TASK_ACTION_EXEC, 2 = IgnoreNew,
-// 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN,
+// 2 = TASK_CREATE, 4 = TASK_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN,
 // 0 = TASK_RUNLEVEL_LUA. Omit Duration to repeat indefinitely.
 const MANAGE: &str = r#"
+function Assert-EomTask($current, $description, $path, $argsForTask) {
+    if (!$current) { return }
+    $definition = $current.Definition
+    if ($definition.RegistrationInfo.Description -ne $description -or
+        $definition.Actions.Count -ne 1 -or
+        $definition.Actions.Item(1).Type -ne 0 -or
+        $definition.Actions.Item(1).Path -ne $path -or
+        $definition.Actions.Item(1).Arguments -ne $argsForTask) {
+        throw "The task '$($current.Name)' does not match EO Mini. Check its action and resolve the name conflict in Task Scheduler before retrying."
+    }
+}
 $service = New-Object -ComObject Schedule.Service
 $service.Connect()
 $folder = $service.GetFolder('\')
 $name = $env:EOM_TASK_NAME
 $path = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $argsForTask = '//B //NoLogo //E:JScript "' + $env:EOM_TASK_ACTION + '"'
+$description = 'EO Mini checks all enabled projects every 10 minutes.'
+$current = $folder.GetTasks(1) | Where-Object { $_.Name -eq $name }
+Assert-EomTask $current $description $path $argsForTask
 if ($env:EOM_TASK_OPERATION -eq 'install') {
     if (!(Test-Path -LiteralPath $path)) { throw 'Windows Script Host is missing.' }
     foreach ($scope in 'HKCU:', 'HKLM:') {
@@ -79,7 +93,7 @@ if ($env:EOM_TASK_OPERATION -eq 'install') {
         }
     }
     $task = $service.NewTask(0)
-    $task.RegistrationInfo.Description = 'EO Mini checks all enabled projects every 10 minutes.'
+    $task.RegistrationInfo.Description = $description
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $task.Principal.UserId = $user
     $task.Principal.LogonType = 3
@@ -96,15 +110,14 @@ if ($env:EOM_TASK_OPERATION -eq 'install') {
     $action.Path = $path
     $action.Arguments = $argsForTask
     $action.WorkingDirectory = Split-Path -Parent $env:EOM_TASK_ACTION
-    $null = $folder.RegisterTaskDefinition($name, $task, 6, $user, $null, 3)
+    $flags = if ($current) { 4 } else { 2 }
+    $null = $folder.RegisterTaskDefinition($name, $task, $flags, $user, $null, 3)
     'active'
 } else {
-    $current = $folder.GetTasks(1) | Where-Object { $_.Name -eq $name }
     if (!$current) { return }
     if ($env:EOM_TASK_OPERATION -eq 'remove') {
         $folder.DeleteTask($name, 0)
-    } elseif ($current.Enabled -and $current.Definition.Actions.Item(1).Path -eq $path -and
-              $current.Definition.Actions.Item(1).Arguments -eq $argsForTask) {
+    } elseif ($current.Enabled) {
         'active'
     }
 }
@@ -122,6 +135,23 @@ mod tests {
             &[("EOM_TEST_BRIDGE", MANAGE)],
         )
         .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrelated_task_is_rejected_before_install_or_removal() {
+        let guard = MANAGE.split_once("$service = New-Object").unwrap().0;
+        let out = crate::win::powershell(
+            r#"
+. ([ScriptBlock]::Create($env:EOM_TEST_GUARD))
+$task = @{ Name='EO Mini Poll test'; Definition=@{ RegistrationInfo=@{ Description='unrelated' } } }
+try { Assert-EomTask $task 'owned' 'path' 'arguments' }
+catch { 'rejected' }
+"#,
+            &[("EOM_TEST_GUARD", guard)],
+        )
+        .unwrap();
+        assert_eq!(out.trim(), "rejected");
     }
 
     #[test]

@@ -655,7 +655,7 @@ enum TimerCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove the global timer.
+    /// Remove the global timer and old per-project timers for registered projects.
     Uninstall {
         #[arg(long)]
         json: bool,
