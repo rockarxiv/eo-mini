@@ -1350,8 +1350,36 @@ impl Engine {
             .step(&order.step)
             .and_then(|s| s.role.clone())
             .unwrap_or_else(|| "implementer".into());
-        let agent = host.agent(&role);
-        let mut rule = host.spawn_rule(agent);
+        // A role the project gives skills or MCP servers runs on the
+        // project's own Claude Code agent (`eom install --agent claude`),
+        // with the usual agent as its fallback.
+        let own = match host {
+            Host::ClaudeCode | Host::ClaudePlugin
+                if crate::agents::ROLES.contains(&role.as_str())
+                    && crate::agents::for_role(&self.project.config, &role).is_some() =>
+            {
+                Some(crate::agents::claude_name(&role))
+            }
+            _ => None,
+        };
+        let (agent, fallback, mut rule) = match &own {
+            Some(name) => {
+                let fallback = host.agent(&role).to_string();
+                let rule = format!(
+                    "{} If the host says there is no {name} agent, spawn {fallback} with the same prompt instead, and tell the person this project's {name} agent wasn't found, so the worker went without the skills and MCP servers eom/ gives the {role} (`eom install --agent claude` in the folder this session started in writes it; then start a new session).",
+                    host.spawn_rule_for(name)
+                );
+                (name.clone(), fallback, rule)
+            }
+            None => {
+                let agent = host.agent(&role);
+                (
+                    agent.to_string(),
+                    host.fallback_agent().to_string(),
+                    host.spawn_rule(agent),
+                )
+            }
+        };
         let model = host
             .model_host()
             .and_then(|h| crate::models::chosen(h, &role));
@@ -1373,7 +1401,7 @@ impl Engine {
             "step": order.step,
             "role": role,
             "agent": agent,
-            "fallback_agent": host.fallback_agent(),
+            "fallback_agent": fallback,
             "order": tok,
             "prompt": worker_prompt(&role, &tok),
             "rule": rule,
@@ -1620,6 +1648,11 @@ impl Engine {
                 "edits": edits,
                 "rule": "The person changed this item's title or body after it was filed, in their own words below. The title and body in these instructions are the current ones: work to them, not to an earlier version you may see in the item's history.",
             });
+        }
+        // The role's extras, as `next` reads them (no role is the implementer).
+        let role = step.role.as_deref().unwrap_or("implementer");
+        if let Some(e) = crate::agents::for_role(&self.project.config, role) {
+            brief["agent_extras"] = crate::agents::brief_part(e);
         }
         if !notes.is_empty() {
             brief["person_notes"] = json!({

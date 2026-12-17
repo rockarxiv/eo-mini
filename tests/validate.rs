@@ -608,6 +608,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         commits: Default::default(),
         github_repo: None,
         regular_pr_without_drafts: false,
+        agents: Default::default(),
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
     has(&f, "tests-without-command", Some("implement"));
@@ -834,6 +835,46 @@ fn more_project_settings() {
     );
     assert!(f.is_empty(), "{f:?}");
     assert_eq!(c.unwrap().test_profiles.len(), 2);
+}
+
+#[test]
+fn agent_extras_name_real_skills_and_servers() {
+    let check = |src: &str| validate::validate_project_config("repo.yaml", src);
+    let (c, f) = check(
+        "base_branch: main\nagents:\n  implementer:\n    skills: [rust-style, engineering:code-review]\n    mcp_servers: [context7]\n  reviewer:\n    mcp_servers: [plugin_engineering_github]\n",
+    );
+    assert!(f.is_empty(), "{f:?}");
+    let c = c.unwrap();
+    assert_eq!(c.agents["implementer"].skills.len(), 2);
+    assert_eq!(
+        c.agents["reviewer"].mcp_servers,
+        ["plugin_engineering_github"]
+    );
+    for bad in [
+        "agents:\n  implementer:\n    skills: ['has space']\n",
+        "agents:\n  implementer:\n    mcp_servers: [eom]\n",
+        "agents:\n  implementer:\n    mcp_servers: [a.b]\n",
+        "agents:\n  implementer:\n    skills: [x, x]\n",
+        "agents:\n  Implementer:\n    skills: [x]\n",
+    ] {
+        has(
+            &check(&format!("base_branch: main\n{bad}")).1,
+            "agent-extras",
+            None,
+        );
+    }
+    // An unknown key under a role is a parse error, not ignored.
+    has(
+        &check("base_branch: main\nagents:\n  implementer:\n    tools: [x]\n").1,
+        "project-parse",
+        None,
+    );
+    let f = check("base_branch: main\nagents:\n  tester:\n    skills: [x]\n").1;
+    has(&f, "agent-extras-role", None);
+    assert!(
+        f.iter().all(|x| x.severity == validate::Severity::Warning),
+        "only a warning: {f:?}"
+    );
 }
 
 fn write_eom_dir(root: &std::path::Path) -> std::path::PathBuf {

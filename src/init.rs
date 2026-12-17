@@ -287,6 +287,7 @@ regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: 
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
 test_profiles: {profiles}   # named test commands an item can pick in place of the whole suite, like {{core: cargo test -p core}}; `all` (test_cmd) and `none` are built in
+agents: {agents}   # more skills and MCP servers for a worker role, by the names your agent host knows, like {{implementer: {{skills: [rust-style], mcp_servers: [context7]}}}}; on Claude Code, run `eom install --agent claude` after a change
 verify:
   copy: {copy}   # untracked files the tests need, copied from the main checkout; never committed
   keep: {keep}   # folders kept between runs in the verify checkout
@@ -313,6 +314,7 @@ commits:
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
         profiles = serde_json::to_string(&c.test_profiles).unwrap_or_else(|_| "{}".into()),
+        agents = serde_json::to_string(&c.agents).unwrap_or_else(|_| "{}".into()),
         copy = yaml_list(&c.verify.copy),
         keep = yaml_list(&c.verify.keep),
         vsetup = yaml_scalar(verify_setup),
@@ -498,6 +500,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             test_cmd,
             setup_cmd,
             test_profiles: Default::default(),
+            agents: Default::default(),
             verify: VerifyConfig {
                 copy,
                 keep: detected.keep.clone(),

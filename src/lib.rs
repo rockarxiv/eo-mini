@@ -6,6 +6,7 @@
 //! orders and the driver loop (`orders`). See docs/slices.md.
 
 pub mod actions;
+pub mod agents;
 pub mod branches;
 pub mod browse;
 pub mod calls;

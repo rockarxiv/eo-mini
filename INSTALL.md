@@ -164,6 +164,8 @@ Check: `eom validate` says there are no problems.
 
 - **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
 
+- **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both.
+
 Custom scripts need nothing at install time. When the person wants one, the agent writes it in `eom/scripts/` with the `eom-scripts` skill, on their yes; [`docs/scripts.md`](docs/scripts.md) describes them.
 
 ## 6. Run the doctor

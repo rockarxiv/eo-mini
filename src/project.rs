@@ -54,6 +54,10 @@ pub struct ProjectConfig {
     /// regular one without asking. Off unless set: the person decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regular_pr_without_drafts: bool,
+    /// Extra skills and MCP servers each role's worker agent gets
+    /// (`crate::agents`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agents: crate::agents::Agents,
 }
 
 /// How EO Mini makes its own commits (plan §4).

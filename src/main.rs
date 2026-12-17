@@ -38,6 +38,7 @@ fn long_version() -> &'static str {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum AgentHost {
     Codex,
+    Claude,
 }
 
 #[derive(Subcommand)]
@@ -46,6 +47,8 @@ enum Command {
     Install {
         /// Also set up an agent host in this repository. `codex` writes the
         /// project's .codex/config.toml entry, agent files and skills.
+        /// `claude` writes the project's own worker agents in .claude/agents/
+        /// for the roles eom/'s `agents` gives skills or MCP servers.
         #[arg(long, value_enum, value_name = "HOST")]
         agent: Option<AgentHost>,
         /// With `--agent codex`: let Codex's sandbox write in the project's
@@ -831,17 +834,25 @@ fn run() -> ExitCode {
             user,
             json,
         } => {
-            enum Codex {
+            enum AgentSetup {
                 Repo(eom::codex::InstallReport),
                 User(eom::codex::UserInstallReport),
+                Claude(eom::agents::ClaudeInstallReport),
+            }
+            if matches!(agent, Some(AgentHost::Claude)) && (user || allow_worktree_folder) {
+                return fail(anyhow::anyhow!(
+                    "--user and --allow-worktree-folder are for `--agent codex`; `eom install --agent claude` takes neither"
+                ));
             }
             let r = commands::install().and_then(|r| {
                 let codex = match agent {
-                    Some(AgentHost::Codex) if user => Some(Codex::User(eom::codex::install_user(
-                        &cwd,
-                        allow_worktree_folder,
-                    )?)),
-                    Some(AgentHost::Codex) => Some(Codex::Repo(eom::codex::install(
+                    Some(AgentHost::Claude) => {
+                        Some(AgentSetup::Claude(eom::agents::install_claude(&cwd)?))
+                    }
+                    Some(AgentHost::Codex) if user => Some(AgentSetup::User(
+                        eom::codex::install_user(&cwd, allow_worktree_folder)?,
+                    )),
+                    Some(AgentHost::Codex) => Some(AgentSetup::Repo(eom::codex::install(
                         &cwd,
                         allow_worktree_folder,
                     )?)),
@@ -855,11 +866,14 @@ fn run() -> ExitCode {
                         // The same shape `eom self-update` reads, plus `codex` when asked.
                         let mut v = serde_json::to_value(&r).unwrap_or_default();
                         match &codex {
-                            Some(Codex::Repo(c)) => {
+                            Some(AgentSetup::Repo(c)) => {
                                 v["codex"] = serde_json::to_value(c).unwrap_or_default()
                             }
-                            Some(Codex::User(c)) => {
+                            Some(AgentSetup::User(c)) => {
                                 v["codex"] = serde_json::to_value(c).unwrap_or_default()
+                            }
+                            Some(AgentSetup::Claude(c)) => {
+                                v["claude"] = serde_json::to_value(c).unwrap_or_default()
                             }
                             None => {}
                         }
@@ -890,7 +904,7 @@ fn run() -> ExitCode {
                             }
                         };
                         match codex {
-                            Some(Codex::Repo(c)) => {
+                            Some(AgentSetup::Repo(c)) => {
                                 println!("Codex, in {}:", c.repository.display());
                                 println!("  {} ({})", c.config.path.display(), c.config.status);
                                 for f in &c.files {
@@ -901,7 +915,7 @@ fn run() -> ExitCode {
                                     println!("{n}");
                                 }
                             }
-                            Some(Codex::User(c)) => {
+                            Some(AgentSetup::User(c)) => {
                                 println!(
                                     "Codex agents, for every repository, in {}:",
                                     c.agents_folder.display()
@@ -915,6 +929,18 @@ fn run() -> ExitCode {
                                     println!("  The Codex plugin {} is installed", p.key);
                                 }
                                 print_folder(&c.worktree_folder);
+                                for n in &c.notes {
+                                    println!("{n}");
+                                }
+                            }
+                            Some(AgentSetup::Claude(c)) => {
+                                println!(
+                                    "Claude Code's worker agents, in {}:",
+                                    c.repository.display()
+                                );
+                                for f in &c.files {
+                                    println!("  {} ({})", f.path.display(), f.status);
+                                }
                                 for n in &c.notes {
                                     println!("{n}");
                                 }
@@ -970,7 +996,7 @@ fn run() -> ExitCode {
                                 p = claude::PLUGIN
                             );
                             println!(
-                                "With the Codex plugin: `codex plugin marketplace upgrade {m}`, `codex plugin add {p}@{m}` and `eom install --agent codex --user`; with Codex set up per repository, `eom install --agent codex` in each. Then start a new Codex chat.",
+                                "With the Codex plugin: `codex plugin marketplace upgrade {m}`, `codex plugin add {p}@{m}` and `eom install --agent codex --user`; with Codex set up per repository, `eom install --agent codex` in each. Then start a new Codex chat. Where eom/ gives worker roles skills or MCP servers, run `eom install --agent claude` again in each such repository.",
                                 m = eom::codex::MARKETPLACE,
                                 p = eom::codex::PLUGIN
                             );

@@ -257,6 +257,83 @@ fn sandbox_checks(checks: &mut Vec<Check>) {
     }
 }
 
+/// The skills and MCP servers eom/ gives the worker agents: the project's
+/// own Claude Code agents that carry them, and, where Codex is set up, the
+/// servers and skills Codex would have to give its workers.
+fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
+    let top = &p.repo.toplevel;
+    let st = crate::agents::claude_state(top, &p.config);
+    let wanted = crate::agents::claude_files(&p.config);
+    if !st.ok() {
+        let mut what = Vec::new();
+        if !st.missing.is_empty() {
+            what.push(format!("missing: {}", st.missing.join(", ")));
+        }
+        if !st.stale.is_empty() {
+            what.push(format!("out of date with eom/: {}", st.stale.join(", ")));
+        }
+        if !st.leftover.is_empty() {
+            what.push(format!(
+                "no longer called for by eom/: {}",
+                st.leftover.join(", ")
+            ));
+        }
+        if !what.is_empty() {
+            checks.push(warn(
+                format!(
+                    "The project's own Claude Code worker agents in {} don't match eom/'s `agents` ({})",
+                    crate::agents::CLAUDE_DIR,
+                    what.join("; ")
+                ),
+                "Run `eom install --agent claude` here, then start a new Claude Code session. Until then, workers on Claude Code go without those skills and MCP servers.",
+            ));
+        }
+        if !st.theirs.is_empty() {
+            checks.push(warn(
+                format!(
+                    "{} in {} is your own agent file, so EO Mini can't give it the skills and MCP servers eom/ names",
+                    st.theirs.join(", "),
+                    crate::agents::CLAUDE_DIR
+                ),
+                "Move it away, then run `eom install --agent claude`.",
+            ));
+        }
+    } else if !wanted.is_empty() {
+        checks.push(ok(format!(
+            "The project's own Claude Code worker agents match eom/'s `agents` ({})",
+            wanted
+                .iter()
+                .map(|(r, _)| crate::agents::claude_name(r))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let codex = crate::codex::setup(top).any() || crate::codex::plugin_install().is_some();
+    if codex && p.config.agents.values().any(|e| !e.is_empty()) {
+        let (servers, skills) = crate::agents::codex_missing(top, &p.config);
+        if !servers.is_empty() {
+            checks.push(warn(
+                format!(
+                    "Codex has no MCP server called {} in {} or {}, and its workers get only the session's servers",
+                    servers.join(", "),
+                    crate::codex::CONFIG,
+                    crate::codex::user_config().display()
+                ),
+                "Add each under [mcp_servers.<name>] in one of those files, or take it out of eom/'s `agents`. Nothing to do if you don't use Codex here.",
+            ));
+        }
+        if !skills.is_empty() {
+            checks.push(warn(
+                format!(
+                    "Codex can't find the skills {} in .agents/skills/ or your own skills folders",
+                    skills.join(", ")
+                ),
+                "Put each skill's folder in .agents/skills/ (or ~/.agents/skills/). A skill from a Codex plugin doesn't reach EO Mini's Codex workers, which run with plugins off. Nothing to do if you don't use Codex here.",
+            ));
+        }
+    }
+}
+
 /// EO Mini's Codex setup in the project's repository (slice 3.2), or
 /// through the Codex plugin with the agents in the user's own Codex folder,
 /// and whether its sandbox may write in the worktree folder (slice 6.4).
@@ -494,6 +571,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     }
 
     script_checks(p, checks);
+    agent_extras_checks(p, checks);
 
     match p.store_path() {
         Err(e) => checks.push(fail(format!("{e:#}"), "Check the data folder.")),

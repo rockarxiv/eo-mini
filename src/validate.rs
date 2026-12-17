@@ -1017,6 +1017,16 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             );
         }
     }
+    for p in crate::agents::problems(&c.agents) {
+        out.error(None, "agent-extras", p);
+    }
+    for role in crate::agents::custom_roles(&c.agents) {
+        out.warn(
+            None,
+            "agent-extras-role",
+            format!("EO Mini ships no agent for the role `{role}` in `agents`: its workers are general agents that already have every skill and MCP server the session has, and only their briefs list these"),
+        );
+    }
     for (name, paths) in [
         ("verify.copy", &c.verify.copy),
         ("verify.keep", &c.verify.keep),

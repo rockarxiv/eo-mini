@@ -68,6 +68,8 @@ eom permissions --write     # adds them; only if you agree with them (--user: yo
 
 On Codex, install the Codex plugin (`codex plugin marketplace add rockarxiv/eo-mini`, `codex plugin add eom@eo-mini`) and run `eom install --agent codex --user` once for its agents, or run `eom install --agent codex` in the repository instead; then `$eom-drive` in a new Codex chat. [`INSTALL.md`](INSTALL.md) has the details.
 
+A project can give each worker role more skills and MCP servers, under `agents` in `eom/`; on Claude Code, `eom install --agent claude` then writes the project's own worker agents. [`docs/pipelines.md`](docs/pipelines.md) has the details.
+
 Break `eom/pipelines/delivery.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
 The rest of the design:
