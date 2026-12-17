@@ -131,10 +131,10 @@ An item on a `watch` step waits for GitHub. `eom log <KEY>` shows each check; th
 
 ## No notification came while no session was open
 
-The OS timer runs `eom poll --once --notify` every 10 minutes; `eom doctor` says whether this project has one, and what it runs.
+The global OS timer runs `eom poll --all --once --notify` every 10 minutes. It can run queued jobs and scripts in every enabled project, including newly registered projects.
 
-1. No timer: run `eom timer install` in the project, from a shell where `git push` and `gh` work, since the timer keeps that shell's `PATH`.
-2. A timer that doesn't run: on Linux, `systemctl --user list-timers` should list `eom-poll-<project>.timer`, and a machine without a systemd user session can't run it (cron can run `eom poll --once --notify`, but usually can't show notifications); on macOS, `launchctl print gui/$(id -u)/com.eo-mini.poll.<project>` shows it.
-3. `poll.log`, beside the project's store (`eom status` prints the folder), records every round, the items it announced and any notification that failed. "notify-send isn't on PATH" means libnotify is missing.
-4. Nothing is announced while a session's `eom wait` monitor runs, since the session hears about the items then. A line already announced comes back after 30 minutes, then an hour, then every 4 hours.
+1. Check `eom timer status` for coverage. Install once with `eom timer install` from a shell where `git push` and `gh` work. Reinstall after moving the binary, changing your PATH or upgrading from per-project timers. Use `eom timer enable --project NAME` if the project is excluded.
+2. On Linux look for `eom-poll.timer` in `systemctl --user list-timers`. Without systemd, cron can run `eom poll --all --once --notify` but may lack desktop access. On macOS run `launchctl print gui/$(id -u)/com.eo-mini.poll`. On Windows check the EO Mini Poll task for your user SID in Task Scheduler. Stay signed in and check that local policy allows Task Scheduler, Windows Script Host and Windows PowerShell.
+3. Run `eom poll --all --json` to see errors by project. A missing checkout or empty project does not prevent polling others. Each project's `poll.log` beside its store records successful rounds and notification failures. If Linux lacks `notify-send`, install libnotify. You can also set `EOM_NOTIFY_CMD` before reinstalling.
+4. Each ticket goes only to its owner's live monitor. The timer sends desktop notifications for other tickets, even with another monitor open. Unanswered notices repeat after 30 minutes, then an hour, then every 4 hours.
 5. Pushes from the timer use `gh`'s sign-in. When `eom doctor` says the dry-run push fails from the timer's environment, check `gh auth status`, then run `eom timer install` again from a shell where `git push` works.

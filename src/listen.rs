@@ -1,7 +1,7 @@
 //! Wake lines (plan §11): `eom wait` registers as a listener, pairs with the
 //! agent session it runs in, and prints a line when an item has work for an
 //! agent, needs the person, or ends. Lines for an item go to its owner's
-//! listener, or to any live listener when the owner has none.
+//! listener only. The OS poller announces the rest.
 
 use std::collections::HashSet;
 
@@ -211,7 +211,7 @@ impl Engine {
     }
 
     /// The lines due for this listener now, recorded as printed. Each
-    /// subject goes to its owner's listener, else to the oldest live one.
+    /// subject goes only to its owner's live listener.
     pub fn due_lines(&self, listener: &str) -> Result<Vec<String>> {
         let now = self.now();
         self.tx(|| {
@@ -223,8 +223,8 @@ impl Engine {
             let mut items_seen = HashSet::new();
             for s in self.subjects(now)? {
                 let target = match &s.owner {
-                    Some(d) => self.store.driver_listener(d, &live)?.or(live.first()),
-                    None => live.first(),
+                    Some(d) => self.store.driver_listener(d, &live)?,
+                    None => None,
                 };
                 if target.map(|t| t.id.as_str()) != Some(listener) {
                     continue;
@@ -285,9 +285,8 @@ impl Engine {
     }
 
     /// `eom poll`'s lines (plan §11): what needs an agent or the person,
-    /// for a notification while no session listens, again on the same
-    /// schedule as `eom wait`'s lines. Nothing while a session's `eom wait`
-    /// is live, since that session hears the lines instead.
+    /// on the same schedule as `eom wait`. Suppress notifications only
+    /// for items whose own session is listening.
     pub fn poll_lines(&self) -> Result<(Vec<PollLine>, usize)> {
         let now = self.now();
         let folder = self
@@ -299,12 +298,14 @@ impl Engine {
             .unwrap_or_else(|| self.project.repo.toplevel.display().to_string());
         self.tx(|| {
             let live = self.store.live_listeners(now)?;
-            if !live.is_empty() {
-                return Ok((Vec::new(), live.len()));
-            }
             let mut lines = Vec::new();
             let mut items_seen = HashSet::new();
             for s in self.subjects(now)? {
+                if let Some(owner) = &s.owner
+                    && self.store.driver_listener(owner, &live)?.is_some()
+                {
+                    continue;
+                }
                 if !self.announce(&format!("poll:{}", s.key), s.item_id, s.once, None, now)? {
                     continue;
                 }
@@ -328,13 +329,17 @@ impl Engine {
                         .to_string()
                         + ".",
                 };
+                let text = match &self.project.registered {
+                    Some(r) => format!("{text} Project: {}.", r.project.name),
+                    None => format!("{text} Project: {folder}."),
+                };
                 lines.push(PollLine {
                     item: s.item_key.clone(),
                     needs: s.needs,
                     text,
                 });
             }
-            Ok((lines, 0))
+            Ok((lines, live.len()))
         })
     }
 }
@@ -388,7 +393,8 @@ impl Store {
         };
         Ok(live
             .iter()
-            .find(|l| l.host_pid == Some(pid) && l.host_start == start))
+            .find(|l| l.host_pid == Some(pid) && l.host_start == start)
+            .filter(|_| proc::alive(pid as u32, start)))
     }
 
     /// The live listeners, and whether each runs in a session that drives items.
@@ -422,8 +428,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Open items whose session has no live listener, so their lines go to
-    /// another session's listener, or nowhere.
+    /// Open items whose session has no live listener, so their lines wait for the OS poller.
     pub fn items_without_listener(&self, now: i64) -> Result<Vec<String>> {
         let live = self.live_listeners(now)?;
         let mut stmt = self.conn().prepare(

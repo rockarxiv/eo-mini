@@ -3,7 +3,7 @@
 //! --once --notify` does one round of what `eom wait` does (due PR checks,
 //! queued jobs, ended ones finished), then notifies about each item that
 //! needs an agent or the person, again on the re-announce schedule, and only
-//! while no `eom wait` is listening. `eom timer` writes the OS timer that
+//! while that item's session has no listener. `eom timer` writes the OS timer that
 //! runs it every 10 minutes, and `eom doctor` checks it.
 
 // Some tests here are Unix-only (see each), and leave these unused on Windows.
@@ -172,7 +172,16 @@ fn poll_lines_wait_for_no_listener_and_come_back_on_the_schedule() {
     // While a session's `eom wait` listens, it hears about the item instead.
     let s = Session::start();
     let l = engine.register_listener(Some(&s.info())).unwrap();
-    let key = loop_item(&engine);
+    let driver = engine.register_driver(Some(&s.info())).unwrap();
+    let key = engine
+        .create_item(&NewItem {
+            title: "A monitored item".into(),
+            pipeline: Some("loop".into()),
+            driver_id: Some(driver),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
     let (lines, listeners) = engine.poll_lines().unwrap();
     assert!(lines.is_empty(), "{lines:?}");
     assert_eq!(listeners, 1);
@@ -187,7 +196,10 @@ fn poll_lines_wait_for_no_listener_and_come_back_on_the_schedule() {
     let folder = repo.dir.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(
         lines[0].text,
-        format!("{key} has work for an agent. Open a session in {folder} and run /eom:eom-drive.")
+        format!(
+            "{key} has work for an agent. Open a session in {folder} and run /eom:eom-drive. Project: {}.",
+            engine.project.info().unwrap().name
+        )
     );
     assert!(engine.poll_lines().unwrap().0.is_empty());
 
@@ -215,8 +227,6 @@ fn a_notifier_that_fails_is_a_problem_and_the_line_is_still_printed() {
     assert!(t.contains("couldn't notify"), "{t}");
 }
 
-// Windows has no OS timer yet.
-#[cfg(unix)]
 #[test]
 fn the_timer_is_written_reported_by_doctor_and_removed() {
     let repo = Repo::new(&[]);
@@ -253,7 +263,7 @@ fn the_timer_is_written_reported_by_doctor_and_removed() {
         assert!(f.is_file(), "{f:?}");
     }
     let unit = std::fs::read_to_string(&files[0]).unwrap();
-    let bin = std::fs::canonicalize(eom_bin()).unwrap();
+    let bin = eom::paths::canonical(eom_bin()).unwrap();
     assert_eq!(eom::timer::recorded_bin(&unit), Some(bin), "{unit}");
     assert!(unit.contains("--notify"), "{unit}");
     assert!(unit.contains("EOM_DATA_DIR"), "{unit}");

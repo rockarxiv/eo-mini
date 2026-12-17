@@ -452,7 +452,7 @@ pub fn print_status(st: &Status) {
     }
     if !st.unheard.is_empty() && !st.listeners.is_empty() {
         println!(
-            "The session driving {} has no monitor of its own; their lines go to another session's monitor.",
+            "The session driving {} has no monitor. Use `eom poll --notify` for desktop notifications.",
             st.unheard.join(", ")
         );
     }

@@ -232,7 +232,7 @@ pub fn end_job_group(pid: u32) -> bool {
 }
 
 /// This account's security id, like `S-1-5-21-…`.
-fn user_sid() -> io::Result<String> {
+pub(crate) fn user_sid() -> io::Result<String> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: our own process's token, for reading.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -375,4 +375,48 @@ pub fn restore_console(mode: CONSOLE_MODE) {
     unsafe {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
     }
+}
+
+/// Bridge to the built-in COM and WinRT automation APIs. Only constant
+/// scripts are accepted. Values are passed as data, never as shell syntax.
+pub(crate) fn powershell(script: &'static str, vars: &[(&str, &str)]) -> anyhow::Result<String> {
+    use std::os::windows::process::CommandExt;
+    let system_root =
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot is missing"))?;
+    let exe = Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let out = std::process::Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("$ErrorActionPreference = 'Stop'\n{script}"))
+        .envs(vars.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "Windows PowerShell failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Register our own per-user app identity and submit a native Windows toast.
+pub(crate) fn toast(title: &str, message: &str) -> anyhow::Result<()> {
+    powershell(
+        r#"
+$id = 'EO.Mini'
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\AppUserModelId\' + $id)
+try { $key.SetValue('DisplayName', 'EO Mini') } finally { $key.Dispose() }
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$doc = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$text = $doc.GetElementsByTagName('text')
+$null = $text.Item(0).AppendChild($doc.CreateTextNode($env:EOM_TOAST_TITLE))
+$null = $text.Item(1).AppendChild($doc.CreateTextNode($env:EOM_TOAST_MESSAGE))
+$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show($toast)
+"#,
+        &[("EOM_TOAST_TITLE", title), ("EOM_TOAST_MESSAGE", message)],
+    )?;
+    Ok(())
 }

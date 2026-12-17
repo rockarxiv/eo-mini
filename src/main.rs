@@ -264,6 +264,9 @@ enum Command {
     /// One round while no session is open: start due PR checks and queued
     /// jobs, and say which items need an agent or you. The OS timer runs it.
     Poll {
+        /// Poll all enabled projects in the registry, from any folder.
+        #[arg(long)]
+        all: bool,
         /// One round, then exit (the only mode; the timer repeats it).
         #[arg(long)]
         once: bool,
@@ -273,7 +276,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The OS timer that runs `eom poll --once --notify` every 10 minutes.
+    /// The global OS timer that runs `eom poll --all --once --notify` every 10 minutes.
     Timer {
         #[command(subcommand)]
         command: TimerCommand,
@@ -644,7 +647,7 @@ enum SecretCommand {
 
 #[derive(Subcommand)]
 enum TimerCommand {
-    /// Install and start this project's timer (launchd on macOS, a systemd user timer on Linux).
+    /// Install one user timer for all current and future projects. This can run queued jobs and scripts unattended.
     Install {
         /// Write the timer's files without starting it.
         #[arg(long)]
@@ -652,12 +655,26 @@ enum TimerCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Stop this project's timer and remove its files.
+    /// Remove the global timer and old per-project timers for registered projects.
     Uninstall {
         #[arg(long)]
         json: bool,
     },
-    /// Whether this project has a timer.
+    /// Exclude a project from global polling.
+    Disable {
+        #[arg(long, value_name = "NAME")]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Include a project in global polling again.
+    Enable {
+        #[arg(long, value_name = "NAME")]
+        project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show global timer health and project coverage.
     Status {
         #[arg(long)]
         json: bool,
@@ -1770,6 +1787,39 @@ fn run() -> ExitCode {
         }
 
         Command::Poll {
+            all: true,
+            notify,
+            json,
+            ..
+        } => {
+            let report = match current_exe().and_then(|bin| eom::poll::all(&bin, notify)) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            if json {
+                print_json(&report);
+            } else if report.busy {
+                println!("Another global poll is running.");
+            } else {
+                for p in &report.projects {
+                    if let Some(r) = &p.report {
+                        for l in &r.lines {
+                            println!("{}", l.text);
+                        }
+                    }
+                    if let Some(err) = &p.error {
+                        eprintln!("eom: {}: {err}", p.project);
+                    }
+                }
+            }
+            if report.projects.iter().any(|p| p.error.is_some()) {
+                ExitCode::from(exit::PROBLEMS as u8)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Command::Poll {
+            all: false,
             once: _,
             notify,
             json,
@@ -1784,8 +1834,6 @@ fn run() -> ExitCode {
                 Ok(r) => {
                     if json {
                         print_json(&r);
-                    } else if r.listeners > 0 {
-                        println!("A session's eom wait is listening, so it hears about the items.");
                     } else {
                         for l in &r.lines {
                             println!("{}", l.text);
@@ -1804,26 +1852,19 @@ fn run() -> ExitCode {
         }
 
         Command::Timer { command } => {
-            let project = match commands::require_project(&cwd) {
-                Ok(p) => p,
-                Err(e) => return fail(e),
-            };
             let (res, json) = match command {
                 TimerCommand::Install { no_start, json } => (
-                    current_exe()
-                        .map(|b| eom::paths::canonical(&b).unwrap_or(b))
-                        .and_then(|bin| {
-                            let data_dir = project
-                                .store_path()?
-                                .parent()
-                                .map(std::path::Path::to_path_buf)
-                                .unwrap_or_default();
-                            eom::timer::install(&project, &bin, &data_dir, !no_start)
-                        }),
+                    current_exe().and_then(|bin| eom::timer::install(&bin, !no_start)),
                     json,
                 ),
-                TimerCommand::Uninstall { json } => (eom::timer::uninstall(&project), json),
-                TimerCommand::Status { json } => (eom::timer::status(&project), json),
+                TimerCommand::Uninstall { json } => (eom::timer::uninstall(), json),
+                TimerCommand::Status { json } => (eom::timer::status(), json),
+                TimerCommand::Enable { project, json } => {
+                    (eom::timer::set_enabled(&project, true), json)
+                }
+                TimerCommand::Disable { project, json } => {
+                    (eom::timer::set_enabled(&project, false), json)
+                }
             };
             match res {
                 Ok(r) => {
@@ -1848,7 +1889,17 @@ fn run() -> ExitCode {
                                 r.name,
                                 files.join(", ")
                             ),
-                            (false, _) => println!("This project has no timer now ({}).", r.name),
+                            (false, _) => println!("No global timer is installed ({}).", r.name),
+                        }
+                        if let Some(last) = &r.last_poll {
+                            println!("Last global poll finished at {}.", last.finished_at);
+                        }
+                        for p in &r.projects {
+                            println!(
+                                "{}: {}",
+                                p.name,
+                                if p.enabled { "included" } else { "excluded" }
+                            );
                         }
                         for n in &r.notes {
                             println!("{n}");
