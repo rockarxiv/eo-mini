@@ -96,7 +96,7 @@ If `command -v eom` finds nothing, `~/.local/bin` isn't on the person's `PATH`. 
 
 ## 3. Connect Claude Code
 
-Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the `eom-update` skill for updating EO Mini and each repository's `eom/`, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
+Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the `eom-agents` skill for giving the workers extra skills and MCP servers, the `eom-update` skill for updating EO Mini and each repository's `eom/`, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini
@@ -113,7 +113,7 @@ There are two ways. Ask the person which they want: the plugin, set up once for 
 
 ### The Codex plugin (once per user)
 
-The plugin brings the `eom` MCP server and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts` and `eom-update` skills. Codex runs a plugin's tools without asking unless the person set something stricter, which scheduled runs need. Codex loads agents only from its own folders, never from a plugin, so `eom install --agent codex --user` writes the worker agents (`eom_implementer`, `eom_reviewer`, `eom_planner`) to `~/.codex/agents/` (or `$CODEX_HOME/agents/`), once per machine:
+The plugin brings the `eom` MCP server and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts`, `eom-agents` and `eom-update` skills. Codex runs a plugin's tools without asking unless the person set something stricter, which scheduled runs need. Codex loads agents only from its own folders, never from a plugin, so `eom install --agent codex --user` writes the worker agents (`eom_implementer`, `eom_reviewer`, `eom_planner`) to `~/.codex/agents/` (or `$CODEX_HOME/agents/`), once per machine:
 
 ```sh
 codex plugin marketplace add rockarxiv/eo-mini
@@ -132,7 +132,7 @@ cd <the repository>
 eom install --agent codex
 ```
 
-It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts` and `eom-update` skills to `.agents/skills/`. Running it again changes only what differs. Don't use it in a repository where the person also has the plugin: `eom doctor` warns when Codex gets EO Mini both ways.
+It adds an `eom` entry to `.codex/config.toml` (keeping anything else there) that starts a bare `eom` from `PATH` with `default_tools_approval_mode = "auto"`, so EO Mini's tools run without asking, which scheduled runs need. It writes the worker agents to `.codex/agents/` (`eom_implementer`, `eom_reviewer`, `eom_planner`) and the `eom-drive`, `eom-setup`, `eom-projects`, `eom-pipelines`, `eom-scripts`, `eom-agents` and `eom-update` skills to `.agents/skills/`. Running it again changes only what differs. Don't use it in a repository where the person also has the plugin: `eom doctor` warns when Codex gets EO Mini both ways.
 
 Check: `eom doctor` in the repository says Codex starts `eom` with its tools approved, that the agents and skills match this eom, and whether Codex trusts the repository. Codex reads `.codex/config.toml` only in a project it trusts: if the doctor says it doesn't, tell the person to open the folder in Codex and trust it when asked. Don't edit `~/.codex/config.toml` for them. Codex starts `eom` from `PATH`, so `~/.local/bin` must be on it (step 2); ask the person as step 2 says.
 
@@ -164,7 +164,7 @@ Check: `eom validate` says there are no problems.
 
 - **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
 
-- **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both.
+- **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them with the `eom-agents` skill, under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both.
 
 Custom scripts need nothing at install time. When the person wants one, the agent writes it in `eom/scripts/` with the `eom-scripts` skill, on their yes; [`docs/scripts.md`](docs/scripts.md) describes them.
 
@@ -202,7 +202,7 @@ claude plugin update eom@eo-mini
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`. With the Codex plugin: `codex plugin remove eom@eo-mini`, then `codex plugin marketplace remove eo-mini`, and delete `eom_implementer.toml`, `eom_reviewer.toml` and `eom_planner.toml` from `~/.codex/agents/`.
 2. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: run `eom timer uninstall` if a timer was installed, delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+3. In each repository: run `eom timer uninstall` if a timer was installed, delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/`, `eom-agents/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
 4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).

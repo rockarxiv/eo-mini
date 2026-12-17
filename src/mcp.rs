@@ -673,7 +673,7 @@ pub struct RepoRemoveParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuideParams {
-    /// drive, pipelines, scripts, projects, setup, update, reference or shipped-scripts. Leave it out for the list.
+    /// drive, pipelines, scripts, projects, setup, agents, update, reference or shipped-scripts. Leave it out for the list.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -704,6 +704,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "setup",
         "Setting EO Mini up: a project with several repositories, the worktree folder, Codex's scheduled tick.",
         include_str!("../codex/skills/eom-setup/SKILL.md"),
+    ),
+    (
+        "agents",
+        "Giving the workers extra skills and MCP servers.",
+        include_str!("../plugin/skills/eom-agents/SKILL.md"),
     ),
     (
         "update",

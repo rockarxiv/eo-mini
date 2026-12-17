@@ -41,7 +41,7 @@ An agent session started outside any project's folder asks which project you mea
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
-Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` editing skills, the `eom-update` skill, which updates EO Mini and merges its new pipelines into each repository's `eom/`, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors, in a terminal session; in a Remote Control session the driver starts it with the Monitor tool):
+Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-pipelines`, `eom-scripts` and `eom-agents` editing skills, the `eom-update` skill, which updates EO Mini and merges its new pipelines into each repository's `eom/`, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors, in a terminal session; in a Remote Control session the driver starts it with the Monitor tool):
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini
@@ -68,7 +68,7 @@ eom permissions --write     # adds them; only if you agree with them (--user: yo
 
 On Codex, install the Codex plugin (`codex plugin marketplace add rockarxiv/eo-mini`, `codex plugin add eom@eo-mini`) and run `eom install --agent codex --user` once for its agents, or run `eom install --agent codex` in the repository instead; then `$eom-drive` in a new Codex chat. [`INSTALL.md`](INSTALL.md) has the details.
 
-A project can give each worker role more skills and MCP servers, under `agents` in `eom/`; on Claude Code, `eom install --agent claude` then writes the project's own worker agents. [`docs/pipelines.md`](docs/pipelines.md) has the details.
+A project can give each worker role more skills and MCP servers, under `agents` in `eom/`; on Claude Code, `eom install --agent claude` then writes the project's own worker agents. Ask the session for it ("give the implementer the github MCP") and its `eom-agents` skill finds the name the host knows, shows you the change, writes it on your yes, runs the install and checks with `eom doctor`. [`docs/pipelines.md`](docs/pipelines.md) has the details.
 
 Break `eom/pipelines/delivery.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 

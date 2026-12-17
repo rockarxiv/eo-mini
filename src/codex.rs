@@ -85,6 +85,14 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!("../codex/skills/eom-scripts/agents/openai.yaml"),
     ),
     (
+        ".agents/skills/eom-agents/SKILL.md",
+        include_str!("../codex/skills/eom-agents/SKILL.md"),
+    ),
+    (
+        ".agents/skills/eom-agents/agents/openai.yaml",
+        include_str!("../codex/skills/eom-agents/agents/openai.yaml"),
+    ),
+    (
         ".agents/skills/eom-update/SKILL.md",
         include_str!("../codex/skills/eom-update/SKILL.md"),
     ),

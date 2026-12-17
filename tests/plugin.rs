@@ -736,6 +736,93 @@ fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_comma
 }
 
 #[test]
+fn the_agents_skill_is_shipped_everywhere_and_says_how_to_change_the_workers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = plugin_dir().join("skills/eom-agents/SKILL.md");
+    let (fm, body) = front_matter(&path);
+    assert_eq!(fm["name"].as_str(), Some("eom-agents"));
+    assert!(
+        fm["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("MCP") && d.contains("skills")),
+        "it says when to use it"
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    for copy in [
+        "codex/skills/eom-agents/SKILL.md",
+        "codex/plugin/skills/eom-agents/SKILL.md",
+    ] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            text,
+            "{copy} is the same as the Claude Code plugin's"
+        );
+    }
+    for openai in [
+        "codex/skills/eom-agents/agents/openai.yaml",
+        "codex/plugin/skills/eom-agents/agents/openai.yaml",
+    ] {
+        assert!(root.join(openai).is_file(), "{openai}");
+    }
+
+    // What the person asked for: the main agent finds the real name, shows
+    // the change, writes it on their yes, installs and checks.
+    for words in [
+        "only on their yes",
+        "`eom validate`",
+        "`eom install --agent claude`",
+        "`eom doctor`",
+        "`claude mcp list`",
+        "`codex mcp list`",
+        "Never guess one",
+        "mcp_servers:",
+        "permissions.allow",
+        "base branch",
+    ] {
+        assert!(body.contains(words), "it says {words}");
+    }
+    for words in commands_named(&body) {
+        let out = Command::new(eom_bin())
+            .args(&words)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "it names `eom {}`, which the binary doesn't have",
+            words.join(" ")
+        );
+    }
+
+    // The example it gives is one eom/ takes.
+    let example = body
+        .split("```yaml\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .unwrap();
+    let top: std::collections::BTreeMap<String, eom::agents::Agents> =
+        serde_yaml_ng::from_str(example).unwrap();
+    let agents = &top["agents"];
+    assert!(eom::agents::problems(agents).is_empty());
+    assert_eq!(
+        agents["implementer"].mcp_servers,
+        vec!["context7".to_string()]
+    );
+
+    // The skills that send the agent elsewhere point to it.
+    for other in [
+        "plugin/skills/eom-drive/SKILL.md",
+        "codex/skills/eom-drive/SKILL.md",
+        "codex/plugin/skills/eom-drive/SKILL.md",
+        "plugin/skills/eom-projects/SKILL.md",
+        "codex/skills/eom-projects/SKILL.md",
+    ] {
+        let t = fs::read_to_string(root.join(other)).unwrap();
+        assert!(t.contains("`eom-agents`"), "{other} points to it");
+    }
+}
+
+#[test]
 fn the_command_check_would_catch_a_made_up_command() {
     let words = commands_named("Run `eom validate`, then `eom script approve <name>`.");
     assert_eq!(words, [vec!["validate"], vec!["script", "approve"]]);

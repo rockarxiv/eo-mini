@@ -104,6 +104,14 @@ fn install_writes_the_codex_files_and_keeps_the_rest_of_the_config() {
             "skills/eom-scripts/agents/openai.yaml",
         ),
         (
+            ".agents/skills/eom-agents/SKILL.md",
+            "skills/eom-agents/SKILL.md",
+        ),
+        (
+            ".agents/skills/eom-agents/agents/openai.yaml",
+            "skills/eom-agents/agents/openai.yaml",
+        ),
+        (
             ".agents/skills/eom-update/SKILL.md",
             "skills/eom-update/SKILL.md",
         ),
