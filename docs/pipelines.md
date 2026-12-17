@@ -97,6 +97,29 @@ test_profiles:
 
 Two profiles are built in: `all` is `test_cmd`, the whole suite, and `none` runs nothing (a change to docs or comments). The agent filing an item picks one or more profiles in `item_create`'s `test_profiles`, from the ones `item_preview` lists; `item_update` changes them until the item ends, and `[]` goes back to the whole suite. Leaving it out, or picking `all`, runs the whole suite. An unknown name is refused with the names there are, and `none` can't be picked with another. The item's `tests` check then runs only those commands (several profiles run one after another, each once), and its implementer runs only the tests near its change: CI still runs everything on the pull request, and a failure there comes back as usual. A profile the item picked that its rules no longer define runs the whole suite instead. A binary older than these profiles runs the whole suite, but refuses an `eom/` file that sets `test_profiles`.
 
+#### Skills and MCP servers for the workers
+
+A repository can give each worker role more than EO Mini's own tools, under `agents` in `eom/repo.yaml` or `eom/project.yaml`: for each role, the skills its agent gets and the MCP servers whose tools it may use, each by the name the agent host already knows it by.
+
+```yaml
+agents:
+  implementer:
+    skills: [rust-style]
+    mcp_servers: [context7]
+  reviewer:
+    skills: [security-review]
+    mcp_servers: [github]
+```
+
+The names only point at what the person set up for the host: a skill by its name (on Claude Code, a plugin's skill as `plugin:skill`), and an MCP server by the name the host gives it (on Claude Code, the part between `mcp__` and the next `__` in its tools' names, like `plugin_engineering_github` for a plugin's server). EO Mini keeps no server settings, so no secrets go into the repository.
+
+- **Claude Code.** The plugin's agents have fixed tools, and Claude Code ignores MCP servers in a plugin's agents. `eom install --agent claude`, run in the folder sessions start in, writes the project's own copy of each role that has extras to `.claude/agents/eom-<role>.md`: the plugin's agent, with the role's skills loaded at its start and every tool of the role's servers allowed. It removes the copies it wrote for roles that no longer have extras, and never touches an agent file it didn't write. `next` then names `eom-implementer` (and so on) for those roles, with the plugin's agent as the fallback. Each server has to be one the session has (`claude mcp list`), and its tools follow the person's permission rules, so a background worker waits on a tool that asks.
+- **Codex.** A spawned agent already has the session's MCP servers and skills, so nothing is written: each server has to be in the project's `.codex/config.toml` or the person's own Codex config, and each skill in `.agents/skills/` or the person's own skills folder. EO Mini's Codex agents run with plugins and apps off, so a skill or server that only a Codex plugin brings doesn't reach them.
+
+On both hosts, the worker's `brief` lists its role's extras under `agent_extras`, so it knows to use them; a role EO Mini ships no agent for gets a general agent, which has everything the session has, and the same list. The extras come from the settings of the repository the session found its project by. `eom doctor` says when `.claude/agents/` doesn't match them, and, where Codex is set up, which servers or skills Codex can't find. A binary older than this refuses an `eom/` file that sets `agents`.
+
+The person doesn't have to edit this by hand: asked to give a role a skill or a server ("give the implementer the github MCP"), the main session's `eom-agents` skill (served by `guide` as `agents` too) finds the exact name the host knows (`claude mcp list`, `codex mcp list`, the skill folders), shows the change, writes it only on the person's yes, runs `eom validate`, `eom install --agent claude` on Claude Code and `eom doctor`, and offers to allow the server's tools.
+
 Two settings in `eom/project.yaml` shape how `tests` builds:
 
 - `verify.reuse_build` (on unless set to `false`): each item keeps a build folder beside its verify checkout, `verify/<KEY>.build` in the project's data folder, that its check runs reuse, so only the item's first run builds from cold. The commands find it in `EOM_BUILD_DIR`, and cargo builds in its `cargo` folder (`CARGO_TARGET_DIR`). The folder is the item's own, never shared with another item; it's emptied whenever the verify checkout is made anew, and removed with the checkout when the item ends. Each run moves the checkout to the new commit with `checkout --force`, which gives every file the commit changed a new modification time, so the build tools rebuild what changed. Set it to `false` for tests that expect their build inside the checkout (`target/` for cargo).
@@ -219,6 +242,8 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
+| `agent-extras` | Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
+| `agent-extras-role` | (warning) A role under `agents` that EO Mini ships no agent for: its workers are general agents that already have everything the session has, and only their briefs list the extras. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |
