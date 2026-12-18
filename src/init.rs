@@ -283,6 +283,7 @@ key_prefix: {prefix}   # item keys look like {prefix}-12
 base_branch: {base}   # items branch from here
 default_pipeline: {pipeline}   # the pipeline in eom/pipelines/ that new items use
 github_repo: {github}   # owner/name on GitHub, for pull requests; read from origin's URL when null
+forge: {forge}   # where pull requests go when origin's URL doesn't say, like {{kind: gitlab, host: gitlab.example.com}}; kind is github or gitlab, host and repo come from origin when left out; github.com, gitlab.com and hosts named gitlab need nothing here
 regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: where GitHub doesn't allow draft PRs, open a regular one without asking you first
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
@@ -310,6 +311,11 @@ commits:
         base = yaml_scalar(Some(&c.base_branch)),
         pipeline = yaml_scalar(Some(&c.default_pipeline)),
         github = yaml_scalar(c.github_repo.as_deref()),
+        forge = c
+            .forge
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok())
+            .unwrap_or_else(|| "null".into()),
         regular = c.regular_pr_without_drafts,
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
@@ -513,6 +519,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             },
             commits: project::CommitsConfig { sign },
             github_repo: None,
+            forge: None,
             regular_pr_without_drafts: false,
         };
         fs::create_dir_all(&eom_dir)
@@ -683,9 +690,24 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
 /// `approve-push` only when the person asked to say yes before each push
 /// (plan §4).
 fn delivery_pipeline(repo: &Repo, ask_before_push: bool) -> (String, Vec<String>) {
-    let mut notes = vec!["New items use the `delivery` pipeline: it pushes the item's branch, opens a pull request on GitHub, ready for review, and answers its comments.".to_string()];
-    if crate::github::origin_slug(repo).is_none() {
-        notes.push("This repository's origin isn't on GitHub, and `delivery` pushes there and opens its pull requests there, so items here will stop at the push. Point origin at a GitHub repository (or set github_repo in eom/project.yaml) and sign in with `gh auth login`.".to_string());
+    let origin = repo
+        .config("remote.origin.url")
+        .and_then(|u| crate::shipped::forge::Remote::from_url(&u));
+    let mut notes = vec![format!(
+        "New items use the `delivery` pipeline: it pushes the item's branch, opens a {} on {}, ready for review, and answers its comments.",
+        origin.as_ref().map_or("pull request", |o| o.kind.pr_word()),
+        origin.as_ref().map_or("GitHub", |o| o.kind.label()),
+    )];
+    match &origin {
+        None => notes.push("EO Mini can't tell from origin's URL which forge this repository is on, and `delivery` pushes there and opens its pull requests there, so items here will stop at the push. Point origin at a GitHub or GitLab repository, or set `forge` in eom/project.yaml (kind: github or gitlab, and host for your company's own server), then sign in with `gh auth login` or `glab auth login`.".to_string()),
+        Some(o) if o.kind != crate::shipped::forge::Kind::Github => notes.push(format!(
+            "EO Mini reaches {} through `{}`; sign in with `{} auth login{}` if you haven't.",
+            o.describe(),
+            o.kind.cli(),
+            o.kind.cli(),
+            if o.host == o.kind.default_host() { String::new() } else { format!(" --hostname {}", o.host) },
+        )),
+        Some(_) => {}
     }
     if ask_before_push {
         notes.push(
@@ -694,14 +716,19 @@ fn delivery_pipeline(repo: &Repo, ask_before_push: bool) -> (String, Vec<String>
         );
         return (templates::delivery_with_approve_push(), notes);
     }
-    let public = crate::github::origin_slug(repo).and_then(|slug| {
-        let path = format!("repos/{slug}");
-        crate::github::gh(
-            &["api", &path, "--jq", ".private"],
-            std::time::Duration::from_secs(10),
-        )
-        .filter(|p| p == "false")
-        .map(|_| slug)
+    let public = origin.as_ref().and_then(|o| {
+        let public = match o.kind {
+            crate::shipped::forge::Kind::Github => {
+                let path = format!("repos/{}", o.repo);
+                crate::github::gh(
+                    &["api", &path, "--jq", ".private"],
+                    std::time::Duration::from_secs(10),
+                )
+                .is_some_and(|p| p == "false")
+            }
+            _ => o.open().and_then(|f| f.is_public()).unwrap_or(false),
+        };
+        public.then(|| o.repo.clone())
     });
     if let Some(slug) = public {
         notes.push(format!("{slug} is public. `delivery` pushes each verified commit on its own once the secret scan passes; run `eom init --ask-before-push` instead if you want to say yes before each push."));

@@ -119,10 +119,8 @@ impl Engine {
                 };
                 let pushes = runs("eom:sync") || runs("eom:publish");
                 let config = new.rules.config()?;
-                let github_repo = config
-                    .github_repo
-                    .clone()
-                    .or_else(|| crate::github::origin_slug(&new.ctx.repo));
+                let forge = crate::shipped::forge::Remote::for_repo(&config, &new.ctx.repo);
+                let github_repo = forge.as_ref().and_then(|f| f.github_repo());
                 let (can_push, why) = if !pushes {
                     (true, "This pipeline pushes nothing.".to_string())
                 } else if !has_origin {
@@ -130,15 +128,20 @@ impl Engine {
                         false,
                         "This pipeline pushes, but the repository has no `origin` remote.".into(),
                     )
-                } else if github_repo.is_none() {
+                } else if let Some(f) = &forge {
                     (
-                        false,
-                        "This pipeline opens a pull request, but `origin` isn't on GitHub and github_repo isn't set.".into(),
+                        true,
+                        format!(
+                            "Checked here: `origin` and the {} repository ({}). Whether `{}` is signed in and may push is checked when the push runs.",
+                            f.kind.label(),
+                            f.describe(),
+                            f.kind.cli()
+                        ),
                     )
                 } else {
                     (
-                        true,
-                        "Checked here: `origin` and the GitHub repository. Whether `gh` is signed in and may push is checked when the push runs.".into(),
+                        false,
+                        "This pipeline opens a pull request, but `origin` isn't on GitHub or GitLab, and neither `forge` nor github_repo is set.".into(),
                     )
                 };
                 if !can_push {
@@ -150,6 +153,7 @@ impl Engine {
                     "pushes": pushes,
                     "origin": has_origin,
                     "github_repo": github_repo,
+                    "forge": forge,
                     "can_push": can_push,
                     "why": why,
                 });

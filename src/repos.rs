@@ -46,10 +46,12 @@ impl RepoCtx {
 
     /// The GitHub repository its pull requests go to, as `owner/name`.
     pub fn github_repo(&self) -> Option<String> {
-        self.config
-            .github_repo
-            .clone()
-            .or_else(|| crate::github::origin_slug(&self.repo))
+        self.forge().and_then(|f| f.github_repo())
+    }
+
+    /// The forge its pull requests go to.
+    pub fn forge(&self) -> Option<crate::shipped::forge::Remote> {
+        crate::shipped::forge::Remote::for_repo(&self.config, &self.repo)
     }
 
     /// Whether the shipped `delivery` asks before each push here: only when

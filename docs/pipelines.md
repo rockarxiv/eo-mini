@@ -248,6 +248,8 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |
 | `bad-github-repo` | `github_repo`, when set, names a GitHub repository as `owner/name`. |
+| `bad-forge` | `forge`, when set, has a `repo` path that fits its forge (`owner/name` on GitHub, `group/name` or deeper on GitLab), a `host` that is a bare host name, and no `kind` other than `github` beside `github_repo`. |
+| `forge-kind-missing` | (warning) `forge` has no `kind` and its `host` isn't one EO Mini recognises by name, so the forge comes from `origin`'s host alone. |
 | `allowed-findings-parse`, `bad-fingerprint` | `eom/allowed-findings.yaml` is in the right format, and each fingerprint is 16 hexadecimal characters, as `eom decide --for-future-items` writes them. |
 | `no-sandbox` | (warning) `verify.sandbox` is off, so setup and tests run in the person's normal environment. |
 | `no-pipelines`, `default-pipeline` | There's at least one pipeline, and `default_pipeline` names one. |

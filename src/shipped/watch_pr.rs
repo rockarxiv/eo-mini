@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::forge::{FAILING, Gh};
+use super::forge::{Check, Comment, Forge};
 use super::pr::state_of;
 use super::{Input, Output};
 use crate::git::Safe;
@@ -56,82 +56,32 @@ fn clip(s: &str) -> String {
     format!("{}\n[… cut; {} more bytes]", &s[..end], s.len() - end)
 }
 
-/// One comment, review or inline comment, as the entry carries it.
-#[derive(Clone)]
-struct Comment {
-    id: String,
-    kind: &'static str,
-    author: String,
-    body: String,
-    review_state: Option<String>,
-    path: Option<String>,
-    line: Option<i64>,
-    url: String,
+/// A comment as the entry carries it.
+fn comment_json(c: &Comment) -> Value {
+    let mut v = json!({
+        "id": c.id,
+        "kind": c.kind,
+        "author": c.author,
+        "body": clip(&c.body),
+        "url": c.url,
+    });
+    if let Some(s) = &c.review_state {
+        v["review_state"] = json!(s);
+    }
+    if let Some(p) = &c.path {
+        v["path"] = json!(p);
+        v["line"] = json!(c.line);
+    }
+    v
 }
 
-impl Comment {
-    fn json(&self) -> Value {
-        let mut v = json!({
-            "id": self.id,
-            "kind": self.kind,
-            "author": self.author,
-            "body": clip(&self.body),
-            "url": self.url,
-        });
-        if let Some(s) = &self.review_state {
-            v["review_state"] = json!(s);
-        }
-        if let Some(p) = &self.path {
-            v["path"] = json!(p);
-            v["line"] = json!(self.line);
-        }
-        v
-    }
-}
-
-fn comments(gh: &Gh, n: i64) -> Result<Vec<Comment>> {
-    let mut out = Vec::new();
-    for c in gh.issue_comments(n)? {
-        out.push(Comment {
-            id: format!("c{}", c["id"]),
-            kind: "comment",
-            author: c["user"]["login"].as_str().unwrap_or_default().to_string(),
-            body: c["body"].as_str().unwrap_or_default().to_string(),
-            review_state: None,
-            path: None,
-            line: None,
-            url: c["html_url"].as_str().unwrap_or_default().to_string(),
-        });
-    }
-    for r in gh.reviews(n)? {
-        let state = r["state"].as_str().unwrap_or_default().to_string();
-        if state == "PENDING" {
-            continue;
-        }
-        out.push(Comment {
-            id: format!("r{}", r["id"]),
-            kind: "review",
-            author: r["user"]["login"].as_str().unwrap_or_default().to_string(),
-            body: r["body"].as_str().unwrap_or_default().to_string(),
-            review_state: Some(state),
-            path: None,
-            line: None,
-            url: r["html_url"].as_str().unwrap_or_default().to_string(),
-        });
-    }
-    for c in gh.review_comments(n)? {
-        out.push(Comment {
-            id: format!("i{}", c["id"]),
-            kind: "review_comment",
-            author: c["user"]["login"].as_str().unwrap_or_default().to_string(),
-            body: c["body"].as_str().unwrap_or_default().to_string(),
-            review_state: None,
-            path: c["path"].as_str().map(str::to_string),
-            line: c["line"].as_i64().or(c["original_line"].as_i64()),
-            url: c["html_url"].as_str().unwrap_or_default().to_string(),
-        });
-    }
-    Ok(out)
+/// The PR's comments, without reviews still being written.
+fn comments(gh: &dyn Forge, n: i64) -> Result<Vec<Comment>> {
+    Ok(gh
+        .comments(n)?
+        .into_iter()
+        .filter(|c| c.review_state.as_deref() != Some("PENDING"))
+        .collect())
 }
 
 fn ids(state: &Value, key: &str) -> BTreeSet<String> {
@@ -147,15 +97,10 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     let Some(remote) = input.remote.as_ref() else {
         bail!("the job has no remote settings");
     };
-    let Some(slug) = remote.github_repo.as_deref() else {
-        bail!(
-            "origin isn't a GitHub repository EO Mini recognises; set github_repo: owner/name in eom/project.yaml"
-        );
-    };
+    let gh = remote.forge()?;
     let Some(n) = remote.pr_number else {
         bail!("the item has no pull request to watch");
     };
-    let gh = Gh::new(slug)?;
     let now = crate::ids::now_ms();
     let decided = remote.last_decision_at.unwrap_or(0);
     let mut state = match &remote.watch_state {
@@ -165,7 +110,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     let pr = gh.pr(n)?;
     // The checks on the head commit, read once: their summary goes in every
     // entry, so the item's log shows how CI stood at each look.
-    let runs = gh.check_runs(&pr.head_sha);
+    let runs: Result<Vec<Check>> = gh.checks(&pr.head_sha);
     let mut base = json!({ "pr_number": n, "pr_url": pr.url, "pr_state": state_of(&pr), "pr_head": pr.head_sha });
     if let Ok(runs) = &runs {
         base["ci"] = crate::shipped::forge::ci_summary(runs);
@@ -232,7 +177,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     let seen = ids(&state, "seen");
     let mut fresh: Vec<Comment> = Vec::new();
     let mut newly_seen: Vec<String> = Vec::new();
-    for c in comments(&gh, n)? {
+    for c in comments(gh.as_ref(), n)? {
         if seen.contains(&c.id) {
             continue;
         }
@@ -281,18 +226,8 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     // Checks on the head commit.
     let runs = runs?;
     let reported_checks = ids(&state["checks"], &pr.head_sha);
-    let failing: Vec<&Value> = runs
-        .iter()
-        .filter(|r| {
-            r["status"] == "completed"
-                && r["conclusion"]
-                    .as_str()
-                    .is_some_and(|c| FAILING.contains(&c))
-        })
-        .collect();
-    let new_failures = failing
-        .iter()
-        .any(|r| !reported_checks.contains(&r["id"].to_string()));
+    let failing: Vec<&Check> = runs.iter().filter(|r| r.failing()).collect();
+    let new_failures = failing.iter().any(|r| !reported_checks.contains(&r.id));
     let reported_at = state["failed_reported_at"][&pr.head_sha]
         .as_i64()
         .unwrap_or(0);
@@ -313,7 +248,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
             state["no_checks_looks"] = Value::Object(per_head);
             looks >= 2
         } else {
-            runs.iter().all(|r| r["status"] == "completed")
+            runs.iter().all(Check::completed)
         };
 
     let mut seen_all: BTreeSet<String> = seen;
@@ -337,14 +272,14 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         let checks: Vec<Value> = failing
             .iter()
             .map(|r| {
-                reported.insert(r["id"].to_string());
+                reported.insert(r.id.clone());
                 json!({
-                    "name": r["name"],
-                    "conclusion": r["conclusion"],
-                    "title": r["output"]["title"],
-                    "summary": clip(r["output"]["summary"].as_str().unwrap_or_default()),
-                    "text": clip(r["output"]["text"].as_str().unwrap_or_default()),
-                    "url": r["html_url"],
+                    "name": r.name,
+                    "conclusion": r.conclusion,
+                    "title": r.title,
+                    "summary": clip(&r.summary),
+                    "text": clip(&r.text),
+                    "url": r.url,
                 })
             })
             .collect();
@@ -366,7 +301,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         );
         mark(&mut state, &mut seen_all, &list);
         let mut e = base.clone();
-        e["comments"] = json!(list.iter().map(Comment::json).collect::<Vec<_>>());
+        e["comments"] = json!(list.iter().map(comment_json).collect::<Vec<_>>());
         e["untrusted"] = json!(true);
         others.retain(|c| c.kind != "review_comment");
         changes.clear();
@@ -374,14 +309,14 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     } else if !mine.is_empty() {
         mark(&mut state, &mut seen_all, &mine);
         let mut e = base.clone();
-        e["comments"] = json!(mine.iter().map(Comment::json).collect::<Vec<_>>());
+        e["comments"] = json!(mine.iter().map(comment_json).collect::<Vec<_>>());
         e["untrusted"] = json!(true);
         mine.clear();
         ("author_commented", e)
     } else if !others.is_empty() {
         mark(&mut state, &mut seen_all, &others);
         let mut e = base.clone();
-        e["comments"] = json!(others.iter().map(Comment::json).collect::<Vec<_>>());
+        e["comments"] = json!(others.iter().map(comment_json).collect::<Vec<_>>());
         e["untrusted"] = json!(true);
         others.clear();
         ("others_commented", e)

@@ -776,6 +776,7 @@ pub fn test_script(
             repo: engine.main_toplevel(),
             base_branch: config.base_branch.clone(),
             github_repo: config.github_repo.clone(),
+            forge: crate::shipped::forge::Remote::for_repo(config, &engine.project.repo),
             ..Default::default()
         })?,
     };

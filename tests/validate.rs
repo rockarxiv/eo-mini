@@ -607,6 +607,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         verify: Default::default(),
         commits: Default::default(),
         github_repo: None,
+        forge: None,
         regular_pr_without_drafts: false,
         agents: Default::default(),
     };
@@ -740,6 +741,46 @@ fn project_settings() {
     )
     .1;
     has(&f, "project-parse", None);
+}
+
+#[test]
+fn forge_settings() {
+    let base = "project_id: p_abcdefgh\nkey_prefix: EOM\nbase_branch: main\n";
+    let check = |extra: &str| {
+        validate::validate_project_config("project.yaml", &format!("{base}{extra}")).1
+    };
+    clean(&check(
+        "forge: { kind: gitlab, host: gitlab.example.com, repo: team/tools/app }\n",
+    ));
+    clean(&check("forge: { kind: gitlab }\n"));
+    clean(&check(
+        "forge: { kind: github, host: github.example.com }\n",
+    ));
+    has(
+        &check("forge: { kind: github, repo: a/b/c }\n"),
+        "bad-forge",
+        None,
+    );
+    has(
+        &check("forge: { kind: gitlab, host: \"https://gitlab.example.com\" }\n"),
+        "bad-forge",
+        None,
+    );
+    has(
+        &check("forge: { kind: gitlab }\ngithub_repo: acme/app\n"),
+        "bad-forge",
+        None,
+    );
+    has(
+        &check("forge: { host: git.example.com }\n"),
+        "forge-kind-missing",
+        None,
+    );
+    has(
+        &check("forge: { kind: bitbucket }\n"),
+        "project-parse",
+        None,
+    );
 }
 
 // ------------------------------------------------------------------ the rest of the codes

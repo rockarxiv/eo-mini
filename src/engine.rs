@@ -1776,10 +1776,8 @@ impl Engine {
         let config = rules.config()?;
         let ctx = self.item_repo(item)?;
         let has_origin = ctx.repo.config("remote.origin.url").is_some();
-        let github_repo = config
-            .github_repo
-            .clone()
-            .or_else(|| crate::github::origin_slug(&ctx.repo));
+        let forge = crate::shipped::forge::Remote::for_repo(&config, &ctx.repo);
+        let github_repo = forge.as_ref().and_then(|f| f.github_repo());
         let agent_config: Vec<String> = {
             let mut stmt = self.conn().prepare(
                 "SELECT payload FROM entries WHERE item_id = ?1 AND payload LIKE '%agent_config%' ORDER BY id",
@@ -1820,6 +1818,7 @@ impl Engine {
             stacked: targets.stacked,
             stacked_on_branch: targets.stacked_on_branch.clone(),
             github_repo,
+            forge,
             last_verified: item.last_verified_commit.clone(),
             approved: item.approved_commit.clone(),
             pushed: item.pushed_commit.clone(),
@@ -1999,10 +1998,8 @@ impl Engine {
             .ok_or_else(|| anyhow!("{} has no rules recorded", item.key))?;
         let config = rules.config()?;
         let ctx = self.item_repo(item)?;
-        let github_repo = config
-            .github_repo
-            .clone()
-            .or_else(|| crate::github::origin_slug(&ctx.repo));
+        let forge = crate::shipped::forge::Remote::for_repo(&config, &ctx.repo);
+        let github_repo = forge.as_ref().and_then(|f| f.github_repo());
         let input = crate::custom::Input {
             script: name.to_string(),
             step: step.to_string(),
@@ -2019,6 +2016,7 @@ impl Engine {
             last_verified_commit: item.last_verified_commit.clone(),
             pushed_commit: item.pushed_commit.clone(),
             github_repo,
+            forge,
             pr: item.pr_number.map(|number| crate::custom::InputPr {
                 number,
                 url: item.pr_url.clone(),

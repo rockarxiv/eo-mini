@@ -6,6 +6,7 @@
 pub mod client;
 pub mod delivery;
 pub mod github;
+pub mod gitlab;
 pub mod work;
 
 use std::path::{Path, PathBuf};
@@ -58,10 +59,11 @@ pub fn shared() -> &'static Path {
     })
 }
 
-/// The folder with the fake `gh`. On Unix that's `tests/fake_gh`, whose `gh`
-/// is a Python script. Windows runs only `.exe` files by a bare name, so
-/// there it's a folder holding the `fake_gh` example (built by `cargo test`)
-/// as `gh.exe`, which runs that script with Python.
+/// The folder with the fake `gh` and `glab`. On Unix that's `tests/fake_gh`,
+/// whose `gh` and `glab` are Python scripts. Windows runs only `.exe` files
+/// by a bare name, so there it's a folder holding the `fake_gh` example
+/// (built by `cargo test`) as `gh.exe` and `glab.exe`, which run those
+/// scripts with Python.
 fn fake_gh_dir(shared: &Path) -> PathBuf {
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_gh");
     if !cfg!(windows) {
@@ -80,6 +82,7 @@ fn fake_gh_dir(shared: &Path) -> PathBuf {
     let dir = shared.join("fake-gh-bin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(&exe, dir.join("gh.exe")).unwrap();
+    std::fs::copy(&exe, dir.join("glab.exe")).unwrap();
     dir
 }
 

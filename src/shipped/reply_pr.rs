@@ -9,9 +9,9 @@
 //! it twice, and the PR watch skips it.
 
 use anyhow::{Result, bail};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::forge::{self, Gh};
+use super::forge;
 use super::{Input, Output};
 
 pub fn run(input: &Input) -> Output {
@@ -28,11 +28,7 @@ fn reply(input: &Input) -> Result<Output> {
     if remote.replies.is_empty() {
         return Ok(Output::ok("nothing_pending", json!({ "posted": [] })));
     }
-    let Some(slug) = remote.github_repo.as_deref() else {
-        bail!(
-            "origin isn't a GitHub repository EO Mini recognises; set github_repo: owner/name in eom/project.yaml"
-        );
-    };
+    let gh = remote.forge()?;
     let Some(n) = remote.pr_number else {
         bail!("the item has no pull request to reply on");
     };
@@ -72,9 +68,7 @@ fn reply(input: &Input) -> Result<Output> {
         ));
     }
 
-    let gh = Gh::new(slug)?;
-    let mut existing: Vec<Value> = gh.issue_comments(n)?;
-    existing.extend(gh.review_comments(n)?);
+    let existing = gh.comments(n)?;
     let mut posted = Vec::new();
     for r in &remote.replies {
         let mark = forge::marker(
@@ -82,35 +76,31 @@ fn reply(input: &Input) -> Result<Output> {
             &input.item.key,
             &format!("reply-{}", r.id),
         );
-        if let Some(c) = existing
-            .iter()
-            .find(|c| c["body"].as_str().is_some_and(|b| b.contains(&mark)))
-        {
-            posted.push(json!({ "id": r.id, "url": c["html_url"], "again": false }));
+        if let Some(c) = existing.iter().find(|c| c.body.contains(&mark)) {
+            posted.push(json!({ "id": r.id, "url": c.url, "again": false }));
             continue;
         }
-        let url = match r.comment_id.strip_prefix('i') {
+        let url = if r.comment_id.starts_with('i') {
             // An inline review comment: answer in its thread.
-            Some(id) => gh.reply_inline(n, id, &format!("{}\n\n{mark}", r.body))?,
-            None => {
-                let who = r
-                    .author
-                    .as_deref()
-                    .map(|a| format!("@{a} "))
-                    .unwrap_or_default();
-                let to = r
-                    .url
-                    .as_deref()
-                    .map(|u| format!("{who}([comment]({u}))\n\n"))
-                    .unwrap_or_else(|| {
-                        if who.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{who}\n\n")
-                        }
-                    });
-                gh.comment(n, &format!("{to}{}\n\n{mark}", r.body))?
-            }
+            gh.reply_inline(n, &r.comment_id, &format!("{}\n\n{mark}", r.body))?
+        } else {
+            let who = r
+                .author
+                .as_deref()
+                .map(|a| format!("@{a} "))
+                .unwrap_or_default();
+            let to = r
+                .url
+                .as_deref()
+                .map(|u| format!("{who}([comment]({u}))\n\n"))
+                .unwrap_or_else(|| {
+                    if who.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{who}\n\n")
+                    }
+                });
+            gh.comment(n, &format!("{to}{}\n\n{mark}", r.body))?
         };
         posted.push(json!({ "id": r.id, "url": url }));
     }

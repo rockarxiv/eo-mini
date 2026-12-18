@@ -24,7 +24,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::forge::{Gh, Opened, Pr, marker};
+use super::forge::{Opened, Pr, marker};
 use super::verify::{LOCKFILES, binary_paths, item_paths, scan_item};
 use super::{Input, Output, RemoteInput};
 use crate::git::Safe;
@@ -56,15 +56,13 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             "the repository has no `origin` remote to publish to; add one (git remote add origin <url>), then retry"
         );
     };
-    let Some(slug) = remote.github_repo.as_deref() else {
-        bail!(
-            "origin isn't a GitHub repository EO Mini recognises; set github_repo: owner/name in eom/project.yaml on the base branch, then retry"
-        );
+    let gh = match remote.forge() {
+        Ok(f) => f,
+        Err(e) => bail!("{e:#} (on the base branch), then retry"),
     };
     let Some(verified) = remote.last_verified.clone() else {
         bail!("the item has no verified commit to publish yet");
     };
-    let gh = Gh::new(slug)?;
     let repo = Safe::repo(&input.repo.common_dir);
     let branch = remote.branch(input);
 
@@ -169,8 +167,8 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
     let (result, pr) = match pr {
         Some(pr) => {
             // A stacked item's PR goes to its blocker's branch until that
-            // merges, then to the base branch; GitHub keeps whatever base
-            // the PR was opened with, so EO Mini moves it.
+            // merges, then to the base branch; the forge keeps whatever
+            // base the PR was opened with, so EO Mini moves it.
             let pr = if remote.retargets(&pr.base_ref, &target) {
                 let from = pr.base_ref.clone();
                 let moved = gh.set_base(pr.number, &target)?;
