@@ -511,7 +511,8 @@ mod tests {
             assert!(tools.split(", ").any(|x| x == t), "{t} in {tools}");
         }
         assert_eq!(fm["skills"][0].as_str(), Some("rust-style"));
-        assert_eq!(fm["omitClaudeMd"].as_bool(), Some(true));
+        // The project's CLAUDE.md and the host's memory reach the worker.
+        assert!(fm.get("omitClaudeMd").is_none(), "{front}");
         assert!(fm.get("model").is_none());
         let plugin = include_str!("../plugin/agents/eom-implementer.md");
         assert!(plugin.ends_with(body), "the body is the plugin's");

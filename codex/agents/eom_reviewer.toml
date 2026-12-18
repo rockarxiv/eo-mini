@@ -19,6 +19,5 @@ Your last message should give your verdict in a sentence.
 """
 
 [features]
-memories = false
 apps = false
 plugins = false
