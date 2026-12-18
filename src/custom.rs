@@ -602,7 +602,12 @@ pub struct Input {
     pub last_verified_commit: Option<String>,
     /// The newest commit EO Mini pushed.
     pub pushed_commit: Option<String>,
+    /// `owner/name` when the repository is on GitHub.
     pub github_repo: Option<String>,
+    /// The forge the repository's pull requests go to: `kind` (`github`
+    /// or `gitlab`), `host` and `repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<crate::shipped::forge::Remote>,
     pub pr: Option<InputPr>,
     /// For a watch script: the `state` it answered last time, else null.
     #[serde(default)]

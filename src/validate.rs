@@ -1102,6 +1102,48 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
             format!("`github_repo` is `{r}`; it names a GitHub repository as owner/name"),
         );
     }
+    if let Some(f) = &c.forge {
+        use crate::shipped::forge::{Kind, repo_path};
+        if let (Some(_), Some(k)) = (&c.github_repo, f.kind)
+            && k != Kind::Github
+        {
+            out.error(
+                None,
+                "bad-forge",
+                format!("`github_repo` is set, but `forge.kind` is `{k}`; keep one of them"),
+            );
+        }
+        if let Some(r) = &f.repo
+            && repo_path(f.kind.unwrap_or(Kind::Gitlab), r).is_none()
+        {
+            out.error(
+                None,
+                "bad-forge",
+                format!(
+                    "`forge.repo` is `{r}`; it names the repository's path, like owner/name (or group/sub/name on GitLab)"
+                ),
+            );
+        }
+        if let Some(h) = &f.host
+            && (h.is_empty()
+                || !h
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | ':')))
+        {
+            out.error(
+                None,
+                "bad-forge",
+                format!("`forge.host` is `{h}`; it's a host name like gitlab.example.com, with no https:// or path"),
+            );
+        }
+        if f.kind.is_none() && f.host.as_deref().and_then(Kind::from_host).is_none() {
+            out.warn(
+                None,
+                "forge-kind-missing",
+                "`forge` has no `kind`, so EO Mini goes by the host's name; set kind: github or kind: gitlab".into(),
+            );
+        }
+    }
     if !c.verify.sandbox {
         out.warn(
             None,

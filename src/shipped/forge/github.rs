@@ -1,0 +1,476 @@
+//! GitHub, as the shipped scripts see it: pull requests through `gh api`,
+//! on github.com or a GitHub Enterprise host.
+//!
+//! Every value from EO Mini (a branch name, a title, a body) goes to `gh` as
+//! its own argument, never through a shell.
+
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{Check, Comment, Forge, Kind, Opened, Pr, plain_name};
+
+#[derive(Deserialize)]
+struct RawRef {
+    #[serde(default)]
+    sha: String,
+    #[serde(default, rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawPr {
+    number: i64,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    merged: Option<bool>,
+    head: RawRef,
+    base: RawRef,
+    #[serde(default)]
+    mergeable_state: Option<String>,
+}
+
+impl From<RawPr> for Pr {
+    fn from(r: RawPr) -> Pr {
+        Pr {
+            number: r.number,
+            url: r.html_url,
+            state: r.state,
+            draft: r.draft,
+            merged: r.merged.unwrap_or(false) || r.merged_at.is_some(),
+            head_sha: r.head.sha,
+            head_ref: r.head.name,
+            base_ref: r.base.name,
+            mergeable_state: r.mergeable_state,
+        }
+    }
+}
+
+/// A GitHub repository, reached through the signed-in `gh`.
+pub struct Gh {
+    pub repo: String,
+    /// `None` for github.com; a GitHub Enterprise host otherwise, passed
+    /// to `gh` as `--hostname`.
+    pub host: Option<String>,
+}
+
+/// What `gh` answered when a call failed.
+#[derive(Debug)]
+pub struct GhError(pub String);
+
+impl std::fmt::Display for GhError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GhError {}
+
+impl Gh {
+    pub fn new(repo: &str) -> Result<Gh> {
+        if crate::github::slug_from_url(&format!("https://github.com/{repo}")).as_deref()
+            != Some(repo)
+        {
+            bail!("`{repo}` isn't a GitHub repository name like owner/name");
+        }
+        Ok(Gh {
+            repo: repo.to_string(),
+            host: None,
+        })
+    }
+
+    /// The repository on `host`: github.com, or a GitHub Enterprise host.
+    pub fn on_host(host: &str, repo: &str) -> Result<Gh> {
+        let mut gh = Gh::new(repo)?;
+        if !host.eq_ignore_ascii_case(Kind::Github.default_host()) {
+            gh.host = Some(host.to_string());
+        }
+        Ok(gh)
+    }
+
+    pub fn owner(&self) -> &str {
+        self.repo.split('/').next().unwrap_or_default()
+    }
+
+    /// Runs `gh` with these arguments and returns what it printed.
+    pub fn exec(&self, args: &[&str]) -> Result<String> {
+        let started = std::time::Instant::now();
+        let out = Command::new("gh")
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stdin(Stdio::null())
+            .output()
+            .context("can't run gh; is the GitHub CLI installed?")?;
+        crate::runlog::command("gh", args, started, &out);
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(GhError(if err.is_empty() {
+                format!("gh {} failed", args.first().unwrap_or(&""))
+            } else {
+                err
+            })
+            .into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Runs `gh` with these arguments and parses its JSON answer.
+    pub fn run(&self, args: &[&str]) -> Result<Value> {
+        let text = self.exec(args)?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).context("gh's answer wasn't JSON")
+    }
+
+    fn api(&self, args: &[&str]) -> Result<Value> {
+        let mut all = vec!["api"];
+        if let Some(h) = &self.host {
+            all.extend(["--hostname", h.as_str()]);
+        }
+        all.extend_from_slice(args);
+        self.run(&all)
+    }
+
+    /// Every page of a list (at most 1,000 entries).
+    pub fn list(&self, path: &str) -> Result<Vec<Value>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for page in 1..=10 {
+            let v = self.api(&[&format!("{path}{sep}per_page=100&page={page}")])?;
+            let Value::Array(items) = v else {
+                bail!("GitHub's answer for {path} wasn't a list");
+            };
+            let n = items.len();
+            all.extend(items);
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The repository's path in the API: `repos/owner/name`.
+    fn path(&self, rest: &str) -> String {
+        format!("repos/{}/{rest}", self.repo)
+    }
+
+    /// The PR's conversation comments, review comments and reviews, as
+    /// GitHub sends them.
+    pub fn issue_comments(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&self.path(&format!("issues/{number}/comments")))
+    }
+
+    pub fn review_comments(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&self.path(&format!("pulls/{number}/comments")))
+    }
+
+    pub fn reviews(&self, number: i64) -> Result<Vec<Value>> {
+        self.list(&self.path(&format!("pulls/{number}/reviews")))
+    }
+}
+
+impl Forge for Gh {
+    fn kind(&self) -> Kind {
+        Kind::Github
+    }
+
+    /// Whether anyone can read the repository; `eom init` puts `approve-push`
+    /// in front of `publish` when they can.
+    fn is_public(&self) -> Result<bool> {
+        let v = self.api(&[&format!("repos/{}", self.repo)])?;
+        Ok(v["private"] == Value::Bool(false))
+    }
+
+    fn login(&self) -> Result<String> {
+        let v = self.api(&["user"])?;
+        v["login"]
+            .as_str()
+            .map(str::to_string)
+            .context("GitHub didn't say who gh is signed in as")
+    }
+
+    /// Whether `user` can push to the repository (a collaborator, plan §4).
+    fn is_collaborator(&self, user: &str) -> bool {
+        plain_name("GitHub login", user).is_ok()
+            && self
+                .api(&[&self.path(&format!("collaborators/{user}"))])
+                .is_ok()
+    }
+
+    fn pr(&self, number: i64) -> Result<Pr> {
+        let v = self.api(&[&self.path(&format!("pulls/{number}"))])?;
+        Ok(serde_json::from_value::<RawPr>(v)
+            .context("GitHub's answer about the PR wasn't what EO Mini expected")?
+            .into())
+    }
+
+    fn find_pr(&self, branch: &str) -> Result<Option<Pr>> {
+        let v = self.api(&[&self.path(&format!(
+            "pulls?state=all&per_page=100&head={}:{}",
+            self.owner(),
+            branch
+        ))])?;
+        let list: Vec<RawPr> = serde_json::from_value(v)
+            .context("GitHub's list of PRs wasn't what EO Mini expected")?;
+        Ok(list
+            .into_iter()
+            .map(Pr::from)
+            .filter(|p| p.head_ref == branch)
+            .max_by_key(|p| p.number))
+    }
+
+    fn create_pr(
+        &self,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+        regular_body: Option<&str>,
+    ) -> Result<Opened> {
+        let path = self.path("pulls");
+        let fields = |body: &str| {
+            [
+                format!("head={head}"),
+                format!("base={base}"),
+                format!("title={title}"),
+                format!("body={body}"),
+            ]
+        };
+        let call = |fields: &[String], draft: bool| {
+            let mut args: Vec<&str> = vec!["-X", "POST", &path];
+            for f in fields {
+                args.push("-f");
+                args.push(f);
+            }
+            if draft {
+                args.extend(["-F", "draft=true"]);
+            }
+            self.api(&args)
+        };
+        if draft {
+            match call(&fields(body), true) {
+                Ok(v) => return Ok(Opened::Pr(parse_pr(v)?, true)),
+                Err(e)
+                    if e.to_string()
+                        .contains("Draft pull requests are not supported") => {}
+                Err(e) => return Err(e),
+            }
+            let Some(regular) = regular_body else {
+                return Ok(Opened::DraftsUnsupported);
+            };
+            return Ok(Opened::Pr(parse_pr(call(&fields(regular), false)?)?, false));
+        }
+        Ok(Opened::Pr(parse_pr(call(&fields(body), false)?)?, false))
+    }
+
+    fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
+        let v = self.api(&[
+            "-X",
+            "PATCH",
+            &self.path(&format!("pulls/{number}")),
+            "-f",
+            &format!("base={base}"),
+        ])?;
+        parse_pr(v)
+    }
+
+    fn reopen(&self, number: i64) -> Result<Pr> {
+        let v = self.api(&[
+            "-X",
+            "PATCH",
+            &self.path(&format!("pulls/{number}")),
+            "-f",
+            "state=open",
+        ])?;
+        parse_pr(v)
+    }
+
+    /// GitHub's REST API can't mark a PR ready, so this is `gh pr ready`.
+    fn ready(&self, number: i64) -> Result<()> {
+        let repo = match &self.host {
+            Some(h) => format!("{h}/{}", self.repo),
+            None => self.repo.clone(),
+        };
+        self.exec(&["pr", "ready", &number.to_string(), "--repo", &repo])?;
+        Ok(())
+    }
+
+    /// People by login, teams as `org/team`. GitHub keeps reviewers it
+    /// already has, so asking again is harmless.
+    fn request_reviewers(&self, number: i64, people: &[String]) -> Result<()> {
+        let path = self.path(&format!("pulls/{number}/requested_reviewers"));
+        let mut fields = Vec::new();
+        for p in people {
+            match p.split_once('/') {
+                Some((_, team)) => fields.push(format!("team_reviewers[]={team}")),
+                None => fields.push(format!("reviewers[]={p}")),
+            }
+        }
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        self.api(&args)?;
+        Ok(())
+    }
+
+    fn comments(&self, number: i64) -> Result<Vec<Comment>> {
+        let mut out = Vec::new();
+        let login = |v: &Value| v["user"]["login"].as_str().unwrap_or_default().to_string();
+        let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+        for c in self.issue_comments(number)? {
+            out.push(Comment {
+                id: format!("c{}", c["id"]),
+                kind: "comment",
+                author: login(&c),
+                body: text(&c, "body"),
+                review_state: None,
+                path: None,
+                line: None,
+                url: text(&c, "html_url"),
+            });
+        }
+        for r in self.reviews(number)? {
+            let state = text(&r, "state");
+            if state == "PENDING" {
+                continue;
+            }
+            out.push(Comment {
+                id: format!("r{}", r["id"]),
+                kind: "review",
+                author: login(&r),
+                body: text(&r, "body"),
+                review_state: Some(state),
+                path: None,
+                line: None,
+                url: text(&r, "html_url"),
+            });
+        }
+        for c in self.review_comments(number)? {
+            out.push(Comment {
+                id: format!("i{}", c["id"]),
+                kind: "review_comment",
+                author: login(&c),
+                body: text(&c, "body"),
+                review_state: None,
+                path: c["path"].as_str().map(str::to_string),
+                line: c["line"].as_i64().or(c["original_line"].as_i64()),
+                url: text(&c, "html_url"),
+            });
+        }
+        Ok(out)
+    }
+
+    fn comment(&self, number: i64, body: &str) -> Result<String> {
+        let field = format!("body={body}");
+        let v = self.api(&[
+            "-X",
+            "POST",
+            &self.path(&format!("issues/{number}/comments")),
+            "-f",
+            &field,
+        ])?;
+        Ok(v["html_url"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn reply_inline(&self, number: i64, comment_id: &str, body: &str) -> Result<String> {
+        let id = comment_id.strip_prefix('i').unwrap_or(comment_id);
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            bail!("`{comment_id}` isn't a GitHub inline comment");
+        }
+        let field = format!("body={body}");
+        let v = self.api(&[
+            "-X",
+            "POST",
+            &self.path(&format!("pulls/{number}/comments/{id}/replies")),
+            "-f",
+            &field,
+        ])?;
+        Ok(v["html_url"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn checks(&self, sha: &str) -> Result<Vec<Check>> {
+        let v = self.api(&[&self.path(&format!(
+            "commits/{sha}/check-runs?filter=latest&per_page=100"
+        ))])?;
+        Ok(
+            latest_runs(v["check_runs"].as_array().cloned().unwrap_or_default())
+                .iter()
+                .map(check_of)
+                .collect(),
+        )
+    }
+}
+
+fn parse_pr(v: Value) -> Result<Pr> {
+    Ok(serde_json::from_value::<RawPr>(v)
+        .context("GitHub's answer about the new PR wasn't what EO Mini expected")?
+        .into())
+}
+
+/// A check run as a [`Check`]. Its id is the run's number as text, which
+/// is what the PR watch's state has always kept.
+fn check_of(r: &Value) -> Check {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    Check {
+        id: r["id"].to_string(),
+        name: text(&r["name"]),
+        status: text(&r["status"]),
+        conclusion: r["conclusion"].as_str().map(str::to_string),
+        title: r["output"]["title"].as_str().map(str::to_string),
+        summary: text(&r["output"]["summary"]),
+        text: text(&r["output"]["text"]),
+        url: text(&r["html_url"]),
+    }
+}
+
+/// Keeps the newest run of each check (by name, and by the app that ran it
+/// when GitHub says), as GitHub's `filter=latest` does.
+fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for r in runs {
+        let key = |v: &Value| (v["name"].clone(), v["app"]["id"].clone());
+        let newer = |a: &Value, b: &Value| {
+            let at = |v: &Value| v["started_at"].as_str().unwrap_or_default().to_string();
+            (at(a), a["id"].as_i64().unwrap_or(0)) > (at(b), b["id"].as_i64().unwrap_or(0))
+        };
+        match out.iter_mut().find(|o| key(o) == key(&r)) {
+            Some(o) if newer(&r, o) => *o = r,
+            Some(_) => {}
+            None => out.push(r),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::latest_runs;
+    use serde_json::json;
+
+    #[test]
+    fn a_rerun_replaces_the_failed_run_of_the_same_check() {
+        let runs = vec![
+            json!({ "id": 1, "name": "test", "conclusion": "failure" }),
+            json!({ "id": 2, "name": "lint", "conclusion": "success" }),
+            json!({ "id": 3, "name": "test", "conclusion": "success" }),
+        ];
+        let latest = latest_runs(runs);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0]["id"], 3);
+        assert_eq!(latest[1]["id"], 2);
+    }
+}

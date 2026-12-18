@@ -641,6 +641,8 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         },
     }
 
+    forge_checks(p, checks);
+
     let default = &p.config.default_pipeline;
     if !p
         .eom_dir
@@ -851,6 +853,43 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
 pub const MONITORS_SINCE: (u32, u32, u32) = (2, 1, 105);
 
 /// Runs a program and returns its stdout, giving up after a few seconds.
+/// Which forge the project's pull requests go to, and, for one other than
+/// GitHub, whether its CLI is installed (gh is checked for every machine).
+fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
+    use crate::shipped::forge::Kind;
+    let Some(remote) = crate::shipped::forge::Remote::for_repo(&p.config, &p.repo) else {
+        checks.push(warn(
+            "the delivery scripts can't tell which forge this project's pull requests go to",
+            "Add an `origin` remote on GitHub or GitLab, or set `forge: {kind, host, repo}` in eom/project.yaml.",
+        ));
+        return;
+    };
+    if remote.kind == Kind::Github {
+        checks.push(ok(format!("Pull requests go to {}", remote.describe())));
+        return;
+    }
+    let cli = remote.kind.cli();
+    match quick_output(cli, &["--version"]) {
+        Some(v) => checks.push(ok(format!(
+            "Merge requests go to {} ({})",
+            remote.describe(),
+            v.lines().next().unwrap_or(cli).trim()
+        ))),
+        None => checks.push(fail(
+            format!(
+                "{} isn't installed, so the delivery scripts can't reach {}",
+                cli,
+                remote.describe()
+            ),
+            format!(
+                "Install the {} CLI ({cli}) and run `{cli} auth login --hostname {}`.",
+                remote.kind.label(),
+                remote.host
+            ),
+        )),
+    }
+}
+
 fn quick_output(prog: &str, args: &[&str]) -> Option<String> {
     let mut child = std::process::Command::new(prog)
         .args(args)

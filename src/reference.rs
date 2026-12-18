@@ -89,13 +89,13 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "publish",
         0,
         "pushed_draft",
-        "pushed new verified work to the item's PR, which is a draft on GitHub",
+        "pushed new verified work to the item's PR, which is a draft on its forge",
     ),
     (
         "publish",
         0,
         "unchanged_draft",
-        "nothing new to push, and the item's PR is a draft on GitHub",
+        "nothing new to push, and the item's PR is a draft on its forge",
     ),
     (
         "publish",

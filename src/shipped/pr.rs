@@ -7,22 +7,18 @@
 use anyhow::{Result, bail};
 use serde_json::json;
 
-use super::forge::{Gh, Pr};
+use super::forge::{Forge, Pr};
 use super::{Input, Output, RemoteInput};
 
-fn gh_and_number(input: &Input) -> Result<(Gh, i64, &RemoteInput)> {
+fn forge_and_number(input: &Input) -> Result<(Box<dyn Forge>, i64, &RemoteInput)> {
     let Some(remote) = input.remote.as_ref() else {
         bail!("the job has no remote settings");
     };
-    let Some(slug) = remote.github_repo.as_deref() else {
-        bail!(
-            "origin isn't a GitHub repository EO Mini recognises; set github_repo: owner/name in eom/project.yaml"
-        );
-    };
+    let forge = remote.forge()?;
     let Some(n) = remote.pr_number else {
         bail!("the item has no pull request yet");
     };
-    Ok((Gh::new(slug)?, n, remote))
+    Ok((forge, n, remote))
 }
 
 /// `draft`, `open`, `closed` or `merged`.
@@ -44,7 +40,7 @@ fn entry(pr: &Pr) -> serde_json::Value {
 
 pub fn ready(input: &Input) -> Output {
     let go = || -> Result<Output> {
-        let (gh, n, _) = gh_and_number(input)?;
+        let (gh, n, _) = forge_and_number(input)?;
         let pr = gh.pr(n)?;
         match state_of(&pr) {
             "merged" => bail!("PR #{n} is already merged"),
@@ -55,7 +51,10 @@ pub fn ready(input: &Input) -> Output {
         gh.ready(n)?;
         let pr = gh.pr(n)?;
         if pr.draft {
-            bail!("GitHub still shows PR #{n} as a draft after `gh pr ready`");
+            bail!(
+                "{} still shows PR #{n} as a draft after EO Mini marked it ready",
+                gh.kind().label()
+            );
         }
         Ok(Output::ok("done", entry(&pr)))
     };
@@ -64,7 +63,7 @@ pub fn ready(input: &Input) -> Output {
 
 pub fn reopen(input: &Input) -> Output {
     let go = || -> Result<Output> {
-        let (gh, n, _) = gh_and_number(input)?;
+        let (gh, n, _) = forge_and_number(input)?;
         let pr = gh.pr(n)?;
         match state_of(&pr) {
             "merged" => bail!("PR #{n} is merged, and a merged PR can't be reopened"),
@@ -74,7 +73,8 @@ pub fn reopen(input: &Input) -> Output {
         let pr = gh.reopen(n)?;
         if pr.state != "open" {
             bail!(
-                "GitHub didn't reopen PR #{n}; it may have been closed by its branch being deleted"
+                "{} didn't reopen PR #{n}; it may have been closed by its branch being deleted",
+                gh.kind().label()
             );
         }
         Ok(Output::ok("done", entry(&pr)))
@@ -84,13 +84,13 @@ pub fn reopen(input: &Input) -> Output {
 
 pub fn state(input: &Input) -> Output {
     let go = || -> Result<Output> {
-        let (gh, n, _) = gh_and_number(input)?;
+        let (gh, n, _) = forge_and_number(input)?;
         let pr = gh.pr(n)?;
         let mut e = entry(&pr);
         // How CI stands on the head, for the item's log; a check read that
         // fails leaves it out rather than failing the look.
-        if let Ok(runs) = gh.check_runs(&pr.head_sha) {
-            e["ci"] = crate::shipped::forge::ci_summary(&runs);
+        if let Ok(checks) = gh.checks(&pr.head_sha) {
+            e["ci"] = crate::shipped::forge::ci_summary(&checks);
         }
         Ok(Output::ok("checked", e))
     };
@@ -99,11 +99,11 @@ pub fn state(input: &Input) -> Output {
 
 /// `eom:request-reviewers@1`: asks the reviewers the person chose for this
 /// repository to review the item's PR. `ask` when they haven't chosen yet,
-/// `none` when they chose nobody. The PR's own author (the account `gh` is
-/// signed in as) is left out, since GitHub refuses it.
+/// `none` when they chose nobody. The PR's own author (the account the
+/// forge's CLI is signed in as) is left out, since GitHub refuses it.
 pub fn request_reviewers(input: &Input) -> Output {
     let go = || -> Result<Output> {
-        let (gh, n, remote) = gh_and_number(input)?;
+        let (gh, n, remote) = forge_and_number(input)?;
         let Some(chosen) = remote.reviewers.as_ref() else {
             return Ok(Output::ok(
                 "ask",
@@ -130,12 +130,13 @@ pub fn request_reviewers(input: &Input) -> Output {
             return Ok(Output::ok(
                 "none",
                 json!({ "pr_number": n, "reviewers": [], "skipped": skipped,
-                        "note": "The only reviewer chosen is the PR's own author, whom GitHub can't ask." }),
+                        "note": "The only reviewer chosen is the PR's own author, who can't be asked." }),
             ));
         }
         if let Err(e) = gh.request_reviewers(n, &asked) {
             bail!(
-                "GitHub wouldn't ask {} to review PR #{n}: {e:#}. Fix the repository's reviewers (repo_update, or eom repo update --reviewers), then retry.",
+                "{} wouldn't ask {} to review PR #{n}: {e:#}. Fix the repository's reviewers (repo_update, or eom repo update --reviewers), then retry.",
+                gh.kind().label(),
                 asked.join(", ")
             );
         }

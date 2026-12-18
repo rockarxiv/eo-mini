@@ -1,0 +1,660 @@
+//! GitLab, as the shipped scripts see it: merge requests through `glab api`,
+//! on gitlab.com or a company's own GitLab.
+//!
+//! How GitLab's words map onto EO Mini's (the scripts say "PR" throughout):
+//!
+//! - A pull request is a merge request; its number is the MR's `iid`.
+//! - A draft is an MR whose title starts with `Draft:`. GitLab always
+//!   allows drafts, so `publish` never answers `drafts_unsupported` here.
+//! - Comments are the MR's notes. A note on the diff is an inline comment
+//!   (`i<note>.<discussion>`), and a reply goes into its discussion.
+//! - Reviews are GitLab's own system notes: "approved this merge request"
+//!   is an approval and "requested changes" a change request. GitLab has
+//!   no review body; what the reviewer wrote comes as ordinary notes.
+//! - Checks are the commit's statuses: the latest pipeline jobs and any
+//!   outside statuses. A failed job with `allow_failure` counts as neutral,
+//!   a manual job that never ran as skipped. A failed job's text is the end
+//!   of its log.
+//! - Reviewers are people only; GitLab can't ask a group to review an MR.
+//! - Someone can push when they're a member with Developer access or more.
+//!
+//! Every value from EO Mini (a branch name, a title, a body) goes to `glab`
+//! as its own argument, never through a shell.
+
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use super::{Check, Comment, Forge, Kind, Opened, Pr, plain_name, repo_path};
+
+/// The most of a failed job's log passed on, from its end.
+const LOG_TAIL: usize = 3500;
+
+/// Developer access: enough to push.
+const DEVELOPER: i64 = 30;
+
+/// A GitLab project, reached through the signed-in `glab`.
+pub struct Glab {
+    pub host: String,
+    /// `group/sub/name`.
+    pub repo: String,
+}
+
+/// What `glab` answered when a call failed.
+#[derive(Debug)]
+pub struct GlabError(pub String);
+
+impl std::fmt::Display for GlabError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GlabError {}
+
+impl Glab {
+    pub fn new(host: &str, repo: &str) -> Result<Glab> {
+        let Some(repo) = repo_path(Kind::Gitlab, repo) else {
+            bail!("`{repo}` isn't a GitLab project path like group/name");
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
+        {
+            bail!("`{host}` isn't a GitLab host name");
+        }
+        Ok(Glab {
+            host: host.to_string(),
+            repo,
+        })
+    }
+
+    /// The project's path in the API: `projects/group%2Fname/…`.
+    fn path(&self, rest: &str) -> String {
+        let id = encode(&self.repo);
+        if rest.is_empty() {
+            format!("projects/{id}")
+        } else {
+            format!("projects/{id}/{rest}")
+        }
+    }
+
+    fn mr(&self, number: i64, rest: &str) -> String {
+        if rest.is_empty() {
+            self.path(&format!("merge_requests/{number}"))
+        } else {
+            self.path(&format!("merge_requests/{number}/{rest}"))
+        }
+    }
+
+    /// Runs `glab` with these arguments and returns what it printed.
+    pub fn exec(&self, args: &[&str]) -> Result<String> {
+        let started = std::time::Instant::now();
+        let out = Command::new("glab")
+            .args(args)
+            .env("NO_PROMPT", "1")
+            .env("GLAB_CHECK_UPDATE", "false")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .context("can't run glab; is the GitLab CLI installed?")?;
+        crate::runlog::command("glab", args, started, &out);
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(GlabError(if err.is_empty() {
+                format!("glab {} failed", args.first().unwrap_or(&""))
+            } else {
+                err
+            })
+            .into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// `glab api` on this host; the raw answer.
+    fn api_text(&self, args: &[&str]) -> Result<String> {
+        let mut all = vec!["api", "--hostname", self.host.as_str()];
+        all.extend_from_slice(args);
+        self.exec(&all)
+    }
+
+    /// `glab api` on this host; the answer as JSON.
+    fn api(&self, args: &[&str]) -> Result<Value> {
+        let text = self.api_text(args)?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).context("glab's answer wasn't JSON")
+    }
+
+    /// Every page of a list (at most 1,000 entries).
+    fn list(&self, path: &str) -> Result<Vec<Value>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for page in 1..=10 {
+            let v = self.api(&[&format!("{path}{sep}per_page=100&page={page}")])?;
+            let Value::Array(items) = v else {
+                bail!("GitLab's answer for {path} wasn't a list");
+            };
+            let n = items.len();
+            all.extend(items);
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// A user's numeric id, by username.
+    fn user_id(&self, username: &str) -> Result<i64> {
+        plain_name("GitLab username", username)?;
+        let found = self.api(&[&format!("users?username={username}")])?;
+        found
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|u| u["id"].as_i64())
+            .with_context(|| format!("GitLab has no user {username}"))
+    }
+
+    fn put(&self, number: i64, query: &str, fields: &[String]) -> Result<Pr> {
+        let mut path = self.mr(number, "");
+        if !query.is_empty() {
+            path = format!("{path}?{query}");
+        }
+        let mut args: Vec<&str> = vec!["-X", "PUT", &path];
+        for f in fields {
+            args.push("-f");
+            args.push(f);
+        }
+        parse_mr(self.api(&args)?)
+    }
+}
+
+impl Forge for Glab {
+    fn kind(&self) -> Kind {
+        Kind::Gitlab
+    }
+
+    fn is_public(&self) -> Result<bool> {
+        let v = self.api(&[&self.path("")])?;
+        Ok(v["visibility"] == "public")
+    }
+
+    fn login(&self) -> Result<String> {
+        let v = self.api(&["user"])?;
+        v["username"]
+            .as_str()
+            .map(str::to_string)
+            .context("GitLab didn't say who glab is signed in as")
+    }
+
+    fn is_collaborator(&self, user: &str) -> bool {
+        let Ok(id) = self.user_id(user) else {
+            return false;
+        };
+        self.api(&[&self.path(&format!("members/all/{id}"))])
+            .ok()
+            .and_then(|m| m["access_level"].as_i64())
+            .is_some_and(|level| level >= DEVELOPER)
+    }
+
+    fn pr(&self, number: i64) -> Result<Pr> {
+        parse_mr(self.api(&[&self.mr(number, "")])?)
+    }
+
+    fn find_pr(&self, branch: &str) -> Result<Option<Pr>> {
+        let list = self.api(&[&self.path(&format!(
+            "merge_requests?state=all&per_page=100&source_branch={}",
+            encode(branch)
+        ))])?;
+        let Value::Array(list) = list else {
+            bail!("GitLab's list of merge requests wasn't a list");
+        };
+        let mut found = Vec::new();
+        for v in list {
+            // An MR from a fork has the same branch name but isn't ours.
+            if v["source_project_id"] != v["target_project_id"] {
+                continue;
+            }
+            found.push(parse_mr(v)?);
+        }
+        Ok(found
+            .into_iter()
+            .filter(|p| p.head_ref == branch)
+            .max_by_key(|p| p.number))
+    }
+
+    fn create_pr(
+        &self,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+        _regular_body: Option<&str>,
+    ) -> Result<Opened> {
+        let title = if draft {
+            format!("Draft: {title}")
+        } else {
+            title.to_string()
+        };
+        let fields = [
+            format!("source_branch={head}"),
+            format!("target_branch={base}"),
+            format!("title={title}"),
+            format!("description={body}"),
+        ];
+        let path = self.path("merge_requests");
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        let pr = parse_mr(self.api(&args)?)?;
+        let is_draft = pr.draft;
+        Ok(Opened::Pr(pr, is_draft))
+    }
+
+    fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
+        self.put(number, "", &[format!("target_branch={base}")])
+    }
+
+    fn reopen(&self, number: i64) -> Result<Pr> {
+        self.put(number, "", &["state_event=reopen".to_string()])
+    }
+
+    /// GitLab marks a draft by its title, so this takes the `Draft:` off.
+    fn ready(&self, number: i64) -> Result<()> {
+        let v = self.api(&[&self.mr(number, "")])?;
+        let title = v["title"].as_str().unwrap_or_default();
+        let ready = undraft(title);
+        if ready != title {
+            self.put(number, "", &[format!("title={ready}")])?;
+        }
+        Ok(())
+    }
+
+    /// Adds these people to the MR's reviewers, keeping the ones it has.
+    fn request_reviewers(&self, number: i64, people: &[String]) -> Result<()> {
+        if let Some(group) = people.iter().find(|p| p.contains('/')) {
+            bail!(
+                "GitLab can't ask a group ({group}) to review a merge request; name its people instead"
+            );
+        }
+        let v = self.api(&[&self.mr(number, "")])?;
+        let mut ids: Vec<i64> = v["reviewers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        for p in people {
+            let id = self.user_id(p)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let query = ids
+            .iter()
+            .map(|id| format!("reviewer_ids[]={id}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.put(number, &query, &[])?;
+        Ok(())
+    }
+
+    fn comments(&self, number: i64) -> Result<Vec<Comment>> {
+        let url = self.pr(number)?.url;
+        let discussions = self.list(&self.mr(number, "discussions"))?;
+        Ok(comments_of(&discussions, &url))
+    }
+
+    fn comment(&self, number: i64, body: &str) -> Result<String> {
+        let url = self.pr(number)?.url;
+        let field = format!("body={body}");
+        let v = self.api(&["-X", "POST", &self.mr(number, "notes"), "-f", &field])?;
+        Ok(note_url(&url, &v["id"]))
+    }
+
+    fn reply_inline(&self, number: i64, comment_id: &str, body: &str) -> Result<String> {
+        let Some((_, discussion)) = comment_id
+            .strip_prefix('i')
+            .and_then(|rest| rest.split_once('.'))
+            .filter(|(note, d)| {
+                note.chars().all(|c| c.is_ascii_digit())
+                    && !d.is_empty()
+                    && d.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+        else {
+            bail!("`{comment_id}` isn't a GitLab inline comment");
+        };
+        let url = self.pr(number)?.url;
+        let field = format!("body={body}");
+        let v = self.api(&[
+            "-X",
+            "POST",
+            &self.mr(number, &format!("discussions/{discussion}/notes")),
+            "-f",
+            &field,
+        ])?;
+        Ok(note_url(&url, &v["id"]))
+    }
+
+    fn checks(&self, sha: &str) -> Result<Vec<Check>> {
+        if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("`{sha}` isn't a commit");
+        }
+        let statuses = self.list(&self.path(&format!("repository/commits/{sha}/statuses")))?;
+        let mut checks = latest_statuses(statuses)
+            .iter()
+            .map(check_of)
+            .collect::<Vec<_>>();
+        // A failed job's log says why; its end is where the error is.
+        for c in checks.iter_mut().filter(|c| c.failing()) {
+            if !c.url.contains("/-/jobs/") || !c.id.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(log) = self.api_text(&[&self.path(&format!("jobs/{}/trace", c.id))]) {
+                c.text = tail(&log, LOG_TAIL);
+            }
+        }
+        Ok(checks)
+    }
+}
+
+/// An MR as a [`Pr`].
+pub fn parse_mr(v: Value) -> Result<Pr> {
+    let Some(number) = v["iid"].as_i64() else {
+        bail!("GitLab's answer about the merge request wasn't what EO Mini expected");
+    };
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let state = text("state");
+    let merged = state == "merged";
+    let conflict = v["has_conflicts"].as_bool() == Some(true)
+        || v["detailed_merge_status"] == "conflict"
+        || v["merge_status"] == "cannot_be_merged";
+    Ok(Pr {
+        number,
+        url: text("web_url"),
+        state: if state == "opened" {
+            "open".into()
+        } else {
+            "closed".into()
+        },
+        draft: v["draft"].as_bool().unwrap_or(false)
+            || v["work_in_progress"].as_bool().unwrap_or(false),
+        merged,
+        head_sha: text("sha"),
+        head_ref: text("source_branch"),
+        base_ref: text("target_branch"),
+        mergeable_state: (!merged).then(|| if conflict { "dirty" } else { "clean" }.to_string()),
+    })
+}
+
+/// The MR's discussions as comments, reviews and inline comments.
+pub fn comments_of(discussions: &[Value], mr_url: &str) -> Vec<Comment> {
+    let mut out = Vec::new();
+    for d in discussions {
+        let did = d["id"].as_str().unwrap_or_default();
+        for n in d["notes"].as_array().into_iter().flatten() {
+            let id = &n["id"];
+            let author = n["author"]["username"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let body = n["body"].as_str().unwrap_or_default().to_string();
+            let url = note_url(mr_url, id);
+            if n["system"].as_bool() == Some(true) {
+                let said = body.trim().to_ascii_lowercase();
+                let state = if said.starts_with("approved this merge request") {
+                    "APPROVED"
+                } else if said.starts_with("requested changes") {
+                    "CHANGES_REQUESTED"
+                } else {
+                    continue;
+                };
+                out.push(Comment {
+                    id: format!("r{id}"),
+                    kind: "review",
+                    author,
+                    body: String::new(),
+                    review_state: Some(state.into()),
+                    path: None,
+                    line: None,
+                    url,
+                });
+                continue;
+            }
+            let pos = &n["position"];
+            if n["type"] == "DiffNote" || pos.is_object() {
+                let path = pos["new_path"]
+                    .as_str()
+                    .or(pos["old_path"].as_str())
+                    .map(str::to_string);
+                out.push(Comment {
+                    id: format!("i{id}.{did}"),
+                    kind: "review_comment",
+                    author,
+                    body,
+                    review_state: None,
+                    path,
+                    line: pos["new_line"].as_i64().or(pos["old_line"].as_i64()),
+                    url,
+                });
+                continue;
+            }
+            out.push(Comment {
+                id: format!("c{id}"),
+                kind: "comment",
+                author,
+                body,
+                review_state: None,
+                path: None,
+                line: None,
+                url,
+            });
+        }
+    }
+    out
+}
+
+fn note_url(mr_url: &str, id: &Value) -> String {
+    format!("{mr_url}#note_{id}")
+}
+
+/// Keeps the newest status of each name, as a re-run replaces a job.
+fn latest_statuses(statuses: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for s in statuses {
+        let id = |v: &Value| v["id"].as_i64().unwrap_or(0);
+        match out.iter_mut().find(|o| o["name"] == s["name"]) {
+            Some(o) if id(&s) > id(o) => *o = s,
+            Some(_) => {}
+            None => out.push(s),
+        }
+    }
+    out
+}
+
+/// A commit status (a pipeline job, or a status another CI set) as a
+/// [`Check`].
+pub fn check_of(s: &Value) -> Check {
+    let status = s["status"].as_str().unwrap_or_default();
+    let (status, conclusion) = match status {
+        "success" => ("completed", Some("success")),
+        "failed" if s["allow_failure"].as_bool() == Some(true) => ("completed", Some("neutral")),
+        "failed" => ("completed", Some("failure")),
+        "canceled" => ("completed", Some("cancelled")),
+        "skipped" | "manual" => ("completed", Some("skipped")),
+        other => (other, None),
+    };
+    let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+    Check {
+        id: s["id"].to_string(),
+        name: text("name"),
+        status: status.to_string(),
+        conclusion: conclusion.map(str::to_string),
+        title: s["description"].as_str().map(str::to_string),
+        summary: text("description"),
+        text: String::new(),
+        url: text("target_url"),
+    }
+}
+
+/// A title without GitLab's draft marks: `Draft:`, `[Draft]`, `(Draft)`.
+pub fn undraft(title: &str) -> String {
+    let mut t = title.trim_start();
+    loop {
+        let lower = t.to_ascii_lowercase();
+        let cut = ["draft:", "[draft]", "(draft)", "draft -"]
+            .iter()
+            .find(|p| lower.starts_with(*p))
+            .map(|p| p.len());
+        match cut {
+            Some(n) => t = t[n..].trim_start(),
+            None => return t.to_string(),
+        }
+    }
+}
+
+/// The last `limit` bytes of a log, cut at a line.
+fn tail(log: &str, limit: usize) -> String {
+    if log.len() <= limit {
+        return log.to_string();
+    }
+    let mut start = log.len() - limit;
+    while !log.is_char_boundary(start) {
+        start += 1;
+    }
+    let rest = &log[start..];
+    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest);
+    format!(
+        "[… {} earlier bytes of the log cut]\n{rest}",
+        log.len() - rest.len()
+    )
+}
+
+/// Percent-encodes everything but unreserved characters, for a path or a
+/// query value.
+pub fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_merge_request_reads_as_a_pr() {
+        let pr = parse_mr(json!({
+            "iid": 7, "web_url": "https://gitlab.com/a/b/-/merge_requests/7",
+            "state": "opened", "draft": true, "sha": "abc", "source_branch": "EOM-1",
+            "target_branch": "main", "has_conflicts": true,
+        }))
+        .unwrap();
+        assert_eq!(pr.number, 7);
+        assert_eq!(pr.state, "open");
+        assert!(pr.draft);
+        assert_eq!(pr.mergeable_state.as_deref(), Some("dirty"));
+        let pr = parse_mr(json!({ "iid": 7, "state": "merged", "sha": "abc" })).unwrap();
+        assert!(pr.merged);
+        assert_eq!(pr.state, "closed");
+        assert_eq!(pr.mergeable_state, None);
+        assert!(parse_mr(json!({ "message": "404 Not found" })).is_err());
+    }
+
+    #[test]
+    fn notes_read_as_comments_reviews_and_inline_comments() {
+        let d = vec![
+            json!({ "id": "aa11", "notes": [
+                { "id": 1, "body": "Looks fine", "author": { "username": "ann" }, "system": false, "type": null },
+            ]}),
+            json!({ "id": "bb22", "notes": [
+                { "id": 2, "body": "approved this merge request", "author": { "username": "bo" }, "system": true },
+                { "id": 3, "body": "added 1 commit", "author": { "username": "bo" }, "system": true },
+            ]}),
+            json!({ "id": "cc33", "notes": [
+                { "id": 4, "body": "Rename this", "author": { "username": "bo" }, "system": false, "type": "DiffNote",
+                  "position": { "new_path": "src/a.rs", "new_line": 12 } },
+            ]}),
+            json!({ "id": "dd44", "notes": [
+                { "id": 5, "body": "requested changes", "author": { "username": "bo" }, "system": true },
+            ]}),
+        ];
+        let c = comments_of(&d, "https://gitlab.com/a/b/-/merge_requests/7");
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "r2", "i4.cc33", "r5"]);
+        assert_eq!(c[1].review_state.as_deref(), Some("APPROVED"));
+        assert_eq!(c[1].body, "");
+        assert_eq!(c[2].kind, "review_comment");
+        assert_eq!(
+            (c[2].path.as_deref(), c[2].line),
+            (Some("src/a.rs"), Some(12))
+        );
+        assert_eq!(c[3].review_state.as_deref(), Some("CHANGES_REQUESTED"));
+        assert_eq!(c[0].url, "https://gitlab.com/a/b/-/merge_requests/7#note_1");
+    }
+
+    #[test]
+    fn statuses_read_as_checks() {
+        let c = check_of(
+            &json!({ "id": 9, "name": "test", "status": "failed", "allow_failure": false,
+                                  "target_url": "https://gitlab.com/a/b/-/jobs/9" }),
+        );
+        assert!(c.failing());
+        let c = check_of(
+            &json!({ "id": 9, "name": "test", "status": "failed", "allow_failure": true }),
+        );
+        assert!(c.completed() && !c.failing());
+        let c = check_of(&json!({ "id": 9, "name": "deploy", "status": "manual" }));
+        assert_eq!(c.conclusion.as_deref(), Some("skipped"));
+        let c = check_of(&json!({ "id": 9, "name": "test", "status": "running" }));
+        assert!(!c.completed());
+        let latest = latest_statuses(vec![
+            json!({ "id": 1, "name": "test", "status": "failed" }),
+            json!({ "id": 3, "name": "test", "status": "success" }),
+            json!({ "id": 2, "name": "lint", "status": "success" }),
+        ]);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0]["id"], 3);
+    }
+
+    #[test]
+    fn drafts_lose_their_mark() {
+        assert_eq!(undraft("Draft: Fix it"), "Fix it");
+        assert_eq!(undraft("[Draft] (draft) Fix it"), "Fix it");
+        assert_eq!(undraft("Drafting rules"), "Drafting rules");
+    }
+
+    #[test]
+    fn paths_are_encoded() {
+        assert_eq!(encode("group/sub/app"), "group%2Fsub%2Fapp");
+        assert_eq!(encode("feat/a+b"), "feat%2Fa%2Bb");
+        let g = Glab::new("gitlab.example.com", "team/app").unwrap();
+        assert_eq!(
+            g.mr(3, "notes"),
+            "projects/team%2Fapp/merge_requests/3/notes"
+        );
+        assert!(Glab::new("gitlab.com", "app").is_err());
+        assert!(Glab::new("gitlab.com/x", "a/b").is_err());
+    }
+
+    #[test]
+    fn a_long_log_keeps_its_end() {
+        let log = format!("{}\nthe error\n", "x".repeat(5000));
+        let t = tail(&log, 100);
+        assert!(t.ends_with("the error\n"), "{t}");
+        assert!(t.starts_with("[… "));
+    }
+}

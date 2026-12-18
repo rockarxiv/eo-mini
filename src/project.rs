@@ -50,6 +50,11 @@ pub struct ProjectConfig {
     /// `origin`'s URL when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
+    /// The forge pull requests go to, when `origin`'s URL doesn't say:
+    /// `kind` (`github` or `gitlab`), `host` and `repo`, each taken from
+    /// `origin` when left out (`shipped::forge::ForgeConfig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<crate::shipped::forge::ForgeConfig>,
     /// `publish@2`: when the repository doesn't allow draft PRs, open a
     /// regular one without asking. Off unless set: the person decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""A fake `glab` for EO Mini's tests: just enough of GitLab's REST API, kept in
+a JSON file beside the repository's git folder (`<common dir>/fake-gitlab.json`).
+
+Merge requests read their head commit from the fake remote (a bare repository
+whose path the state names), as GitLab does from the real one. Notes live in
+discussions; a test adds them through `tests/common/gitlab.rs`.
+"""
+import atexit
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+
+
+def common_dir():
+    out = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    if out.returncode != 0:
+        fail("not in a git repository")
+    return os.path.abspath(out.stdout.strip())
+
+
+def fail(msg, code=1):
+    sys.stderr.write(f"glab: {msg}\n")
+    sys.exit(code)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        fail("no command")
+    if args[0] in ("--version", "version"):
+        print("glab 0.0.0-fake")
+        return
+    if args[0] != "api":
+        fail(f"the fake glab doesn't know `{args[0]}`")
+    api(args[1:])
+
+
+STATE = None
+LOCK = None
+
+
+def lock():
+    """Holds the state for this whole call, like the fake `gh` does."""
+    global STATE, LOCK
+    STATE = os.path.join(common_dir(), "fake-gitlab.json")
+    LOCK = STATE + ".lock"
+    deadline = time.time() + 30
+    while True:
+        try:
+            os.mkdir(LOCK)
+            break
+        except FileExistsError:
+            if time.time() > deadline:
+                fail("the fake GitLab stayed locked")
+            time.sleep(0.01)
+    atexit.register(lambda: os.rmdir(LOCK))
+
+
+def load():
+    if not os.path.exists(STATE):
+        fail("no fake GitLab here (404 Not Found)")
+    with open(STATE) as f:
+        return json.load(f)
+
+
+def save(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def remote_sha(st, branch):
+    out = subprocess.run(
+        ["git", "--git-dir", st["remote"], "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def parse(args):
+    method, fields, path, host, i = "GET", {}, None, None, 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-X", "--method"):
+            method = args[i + 1]; i += 2; continue
+        if a == "--hostname":
+            host = args[i + 1]; i += 2; continue
+        if a in ("-f", "--raw-field", "-F", "--field"):
+            k, _, v = args[i + 1].partition("=")
+            fields[k] = v
+            i += 2
+            continue
+        if a in ("-H", "--header"):
+            i += 2; continue
+        if a.startswith("-"):
+            i += 1; continue
+        path = a
+        i += 1
+    if fields and method == "GET":
+        method = "POST"
+    return method, path, host, fields
+
+
+def api(args):
+    lock()
+    st = load()
+    st.setdefault("calls", []).append(args)
+    method, path, host, fields = parse(args)
+    if host != st["host"]:
+        save(st)
+        fail(f"none of the git remotes configured for this repository points to a known GitLab host ({host})")
+    url = urllib.parse.urlparse(path)
+    query = urllib.parse.parse_qs(url.query)
+    # The project id comes percent-encoded, as `acme%2Fapp`.
+    parts = [urllib.parse.unquote(p) for p in url.path.strip("/").split("/")]
+    out = None
+    if parts == ["user"]:
+        out = {"id": user_id(st, st["login"]), "username": st["login"]}
+    elif parts == ["users"]:
+        name = query.get("username", [""])[0]
+        out = [{"id": st["users"][name], "username": name}] if name in st["users"] else []
+    elif parts[:2] == ["projects", st["repo"]]:
+        out = project_api(st, method, parts[2:], query, fields)
+    else:
+        save(st)
+        fail(f"404 Not Found: {path}")
+    save(st)
+    if isinstance(out, str):
+        sys.stdout.write(out)
+    elif out is not None:
+        print(json.dumps(out))
+
+
+def user_id(st, name):
+    return st["users"].setdefault(name, 100 + len(st["users"]))
+
+
+def find(st, n):
+    for mr in st["mrs"]:
+        if mr["iid"] == int(n):
+            return mr
+    save(st)
+    fail("404 Not found")
+
+
+def page(items, query):
+    n = int(query.get("page", ["1"])[0])
+    size = int(query.get("per_page", ["20"])[0])
+    return items[(n - 1) * size:n * size]
+
+
+def view(st, mr):
+    if mr["state"] == "opened":
+        sha = remote_sha(st, mr["source_branch"])
+        if sha:
+            mr["sha"] = sha
+    title = mr["title"]
+    return {
+        "id": 5000 + mr["iid"],
+        "iid": mr["iid"],
+        "project_id": 1,
+        "source_project_id": 1,
+        "target_project_id": mr.get("target_project_id", 1),
+        "web_url": f"https://{st['host']}/{st['repo']}/-/merge_requests/{mr['iid']}",
+        "state": mr["state"],
+        "title": title,
+        "description": mr["description"],
+        "draft": title.lower().startswith("draft:"),
+        "author": {"username": mr["author"]},
+        "source_branch": mr["source_branch"],
+        "target_branch": mr["target_branch"],
+        "sha": mr.get("sha", ""),
+        "has_conflicts": mr.get("has_conflicts", False),
+        "reviewers": [{"id": i, "username": next((u for u, v in st["users"].items() if v == i), "")}
+                      for i in mr.get("reviewer_ids", [])],
+    }
+
+
+def project_api(st, method, rest, query, fields):
+    if rest == []:
+        return {"id": 1, "path_with_namespace": st["repo"], "visibility": st.get("visibility", "private")}
+    if rest[:2] == ["members", "all"] and len(rest) == 3:
+        level = st.get("members", {}).get(rest[2])
+        if level is None:
+            save(st)
+            fail("404 Not found")
+        return {"id": int(rest[2]), "access_level": level}
+    if rest == ["merge_requests"] and method == "GET":
+        branch = query.get("source_branch", [None])[0]
+        state = query.get("state", ["all"])[0]
+        out = [view(st, mr) for mr in st["mrs"]
+               if (branch is None or mr["source_branch"] == branch)
+               and (state == "all" or mr["state"] == state)]
+        return page(out, query)
+    if rest == ["merge_requests"] and method == "POST":
+        for mr in st["mrs"]:
+            if mr["source_branch"] == fields["source_branch"] and mr["state"] == "opened":
+                save(st)
+                fail("409 Conflict: Another open merge request already exists for this source branch")
+        if not remote_sha(st, fields["source_branch"]):
+            save(st)
+            fail("400 Bad request: source_branch is invalid")
+        n = st.get("next", 1)
+        st["next"] = n + 1
+        mr = {"iid": n, "title": fields["title"], "description": fields.get("description", ""),
+              "source_branch": fields["source_branch"], "target_branch": fields["target_branch"],
+              "state": "opened", "author": st["login"]}
+        st["mrs"].append(mr)
+        return view(st, mr)
+    if len(rest) >= 2 and rest[0] == "merge_requests":
+        mr = find(st, rest[1])
+        sub = rest[2:]
+        if sub == [] and method == "GET":
+            return view(st, mr)
+        if sub == [] and method == "PUT":
+            if "title" in fields:
+                mr["title"] = fields["title"]
+            if "target_branch" in fields:
+                mr["target_branch"] = fields["target_branch"]
+            if fields.get("state_event") == "reopen":
+                if mr["state"] == "merged":
+                    save(st)
+                    fail("405 Method Not Allowed")
+                mr["state"] = "opened"
+            if "reviewer_ids[]" in query:
+                mr["reviewer_ids"] = [int(i) for i in query["reviewer_ids[]"]]
+            return view(st, mr)
+        if sub == ["discussions"]:
+            return page([d for d in st.get("discussions", []) if d["mr"] == mr["iid"]], query)
+        if sub == ["notes"] and method == "POST":
+            d = new_discussion(st, mr["iid"])
+            return add_note(st, d, st["login"], fields.get("body", ""))
+        if len(sub) == 3 and sub[0] == "discussions" and sub[2] == "notes" and method == "POST":
+            d = next((d for d in st.get("discussions", []) if d["mr"] == mr["iid"] and d["id"] == sub[1]), None)
+            if d is None:
+                save(st)
+                fail("404 Discussion Not Found")
+            first = d["notes"][0]
+            return add_note(st, d, st["login"], fields.get("body", ""), position=first.get("position"))
+    if len(rest) == 4 and rest[:2] == ["repository", "commits"] and rest[3] == "statuses":
+        return page(st.get("statuses", {}).get(rest[2], []), query)
+    if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "trace":
+        return st.get("traces", {}).get(rest[1], "")
+    save(st)
+    fail(f"404 Not Found: {'/'.join(rest)}")
+
+
+def new_discussion(st, iid):
+    n = st.get("next_discussion", 1)
+    st["next_discussion"] = n + 1
+    d = {"id": f"d{n:039x}", "mr": iid, "notes": []}
+    st.setdefault("discussions", []).append(d)
+    return d
+
+
+def add_note(st, d, user, body, system=False, position=None):
+    n = st.get("next_note", 2000)
+    st["next_note"] = n + 1
+    note = {"id": n, "body": body, "author": {"username": user}, "system": system,
+            "type": "DiffNote" if position else None}
+    if position:
+        note["position"] = position
+    d["notes"].append(note)
+    return note
+
+
+main()

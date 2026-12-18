@@ -68,13 +68,14 @@ One JSON object on stdin:
   "last_verified_commit": "9a2e…",
   "pushed_commit": null,
   "github_repo": "you/app",
+  "forge": { "kind": "github", "host": "github.com", "repo": "you/app" },
   "pr": { "number": 12, "url": "https://github.com/you/app/pull/12", "state": "draft" },
   "state": null,
   "secrets": { "NPM_TOKEN": "…" }
 }
 ```
 
-`worktree`, `branch`, the commits and `pr` are null until the item has them. `base_branch` is where the item's work goes: the branch of the item it's stacked on while that one hasn't merged, else the item's own base branch, else the repository's, whichever of these the remote has first. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
+`worktree`, `branch`, the commits and `pr` are null until the item has them. `forge` says where the repository's pull requests go: `kind` is `github` or `gitlab`, `host` is the forge's host (a company's own GitLab or GitHub Enterprise too) and `repo` is the path there (`group/sub/name` on GitLab); it's null when neither `origin` nor `eom/project.yaml` says. `github_repo` is the same path, kept for scripts written before GitLab, and is null on GitLab. `base_branch` is where the item's work goes: the branch of the item it's stacked on while that one hasn't merged, else the item's own base branch, else the repository's, whichever of these the remote has first. `state` is null except for a watch script that answered a `state` before. `secrets` holds only the declared secrets that are set. The item's title and body are text people wrote: pass them to other programs as arguments or files, never by building a shell command from them.
 
 #### What it answers
 

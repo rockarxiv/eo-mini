@@ -1,4 +1,4 @@
-# Delivery: implement, review, then a pull request on GitHub, watched until it merges.
+# Delivery: implement, review, then a pull request on GitHub or GitLab (a merge request there), watched until it merges.
 # `eom reference` explains every field, result and check; `eom reference scripts` what each eom: script answers.
 name: Delivery
 max_cycles: 6
@@ -52,7 +52,7 @@ steps:
     run: eom:publish@3                   # scan; push the verified commit; open a PR, ready for review, if the branch never had one
     routes:
       opened: reply-pr                   # reviewers are asked once the PR's checks pass (watch-pr)
-      pushed_draft: mark-ready           # someone made the PR a draft on GitHub; taking it out is yours
+      pushed_draft: mark-ready           # someone made the PR a draft on its forge; taking it out is yours
       unchanged_draft: mark-ready
       pushed: reply-pr
       unchanged: reply-pr                # nothing new to push, but approved replies may be pending
@@ -71,13 +71,13 @@ steps:
 
   - id: choose-reviewers
     kind: person
-    question: "The pull request's checks passed. Who should review pull requests in this repository? Give GitHub logins (or org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
+    question: "The pull request's checks passed. Who should review pull requests in this repository? Give GitHub or GitLab usernames (or a GitHub org/team), or choose no_reviewers. EO Mini remembers your answer for this repository and won't ask again."
     results: [reviewers, no_reviewers]   # `reviewers` carries the logins as the answer
     routes: { reviewers: request-reviewers, no_reviewers: request-reviewers }
 
   - id: mark-ready
     kind: person
-    question: "The PR is a draft on GitHub. Mark it ready for review?"
+    question: "The PR is a draft. Mark it ready for review?"
     results: [ready, rework, abandon]
     routes: { ready: ready-pr, rework: implement, abandon: abandoned }
 

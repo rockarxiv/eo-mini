@@ -89,9 +89,14 @@ pub struct RemoteInput {
     pub name: String,
     /// The base branch, by its name on the remote.
     pub base_branch: String,
-    /// The GitHub repository as `owner/name`, when there is one.
+    /// The GitHub repository as `owner/name`, when there is one. Kept for
+    /// inputs written before `forge`, which say nothing else.
     #[serde(default)]
     pub github_repo: Option<String>,
+    /// The forge the repository's pull requests go to, when EO Mini knows
+    /// one (`forge::Remote::for_repo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<forge::Remote>,
     /// The last verified commit, which is what gets pushed.
     #[serde(default)]
     pub last_verified: Option<String>,
@@ -184,6 +189,26 @@ pub struct ReplyInput {
 }
 
 impl RemoteInput {
+    /// The repository's forge: `forge`, or GitHub from `github_repo` for
+    /// an input written before there was a choice.
+    pub fn remote(&self) -> Option<forge::Remote> {
+        self.forge.clone().or_else(|| {
+            self.github_repo.as_ref().map(|r| forge::Remote {
+                kind: forge::Kind::Github,
+                host: forge::Kind::Github.default_host().to_string(),
+                repo: r.clone(),
+            })
+        })
+    }
+
+    /// The client for the repository's forge, or why there is none.
+    pub fn forge(&self) -> Result<Box<dyn forge::Forge>> {
+        match self.remote() {
+            Some(r) => r.open(),
+            None => bail!("{}", forge::unknown_forge_message()),
+        }
+    }
+
     /// The item's branch on the remote.
     pub fn branch<'a>(&'a self, input: &'a Input) -> &'a str {
         self.pr_branch.as_deref().unwrap_or(&input.branch)
