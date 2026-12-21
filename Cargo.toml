@@ -27,7 +27,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
 getrandom = "0.4"
 humantime = "2"
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 keyring = "4.2"
 libc = "0.2"
 regex = "1"

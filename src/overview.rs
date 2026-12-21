@@ -240,12 +240,13 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
     Ok((needs_you, running))
 }
 
-/// "plan waiting for you", "needs your attention".
+/// "plan waiting for you" (at `approve-plan`), "needs your attention".
 pub fn waits_for_you(step: &str) -> String {
     if step == "needs-attention" {
         return "needs your attention".to_string();
     }
-    format!("{} waiting for you", step.replace(['-', '_'], " "))
+    let what = step.strip_prefix("approve-").unwrap_or(step);
+    format!("{} waiting for you", what.replace(['-', '_'], " "))
 }
 
 /// Where a running item is: its step, with the try when the step has been
@@ -281,7 +282,8 @@ const FORWARD: &[&str] = &[
 ];
 
 /// A pipeline's main line: from its first step, the steps an item goes
-/// through when every step succeeds, up to the first `done` step. Each step
+/// through when every step succeeds, up to the first `done` step, leaving
+/// out the person's own steps (an approval). Each step
 /// follows the route of the first result in `FORWARD` it has; a step with
 /// none follows its route to the nearest later step. The shipped delivery
 /// pipeline's line is worktree, implement, review, sync, publish, reply-pr
@@ -294,14 +296,19 @@ pub fn main_line(pipeline: &Pipeline) -> Vec<String> {
         .map(|(i, s)| (s.id.as_str(), i))
         .collect();
     let mut line = Vec::new();
+    let mut seen = Vec::new();
     let Some(mut at) = pipeline.steps.first() else {
         return line;
     };
     loop {
-        if at.kind() == Some(Kind::Done) || line.contains(&at.id) {
+        if at.kind() == Some(Kind::Done) || seen.contains(&at.id) {
             break;
         }
-        line.push(at.id.clone());
+        seen.push(at.id.clone());
+        // The person's steps show under "Needs you", not on the bar.
+        if at.kind() != Some(Kind::Person) {
+            line.push(at.id.clone());
+        }
         let here = index[at.id.as_str()];
         let next = FORWARD
             .iter()
@@ -355,10 +362,52 @@ mod tests {
 
     #[test]
     fn delivery_main_line() {
+        // The shipped pipeline as it is: from the worktree to the PR watch,
+        // through implement and review, with no person step on the bar.
+        let p = delivery();
+        let line = main_line(&p);
+        assert_eq!(line.first().map(String::as_str), Some("worktree"));
+        assert_eq!(line.last().map(String::as_str), Some("watch-pr"));
+        for want in ["implement", "review", "sync", "publish", "reply-pr"] {
+            assert!(
+                line.iter().any(|s| s == want),
+                "{want} missing from {line:?}"
+            );
+        }
+        for s in &line {
+            let step = p.steps.iter().find(|x| &x.id == s).unwrap();
+            assert_ne!(step.kind(), Some(Kind::Person), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_planned_delivery_main_line() {
+        // Delivery with a plan step the person approves, as in the mocks:
+        // the approval stays off the bar, which keeps the work steps.
+        let src = crate::templates::DELIVERY.replacen(
+            "routes: { created: implement, failed: needs-attention }",
+            "routes: { created: plan, failed: needs-attention }
+
+  - id: plan
+    kind: agent
+    role: implementer
+    action: implement
+    routes: { planned: approve-plan, needs_input: needs-attention }
+
+  - id: approve-plan
+    kind: person
+    question: Approve the plan?
+    results: [approved, revise]
+    routes: { approved: implement, revise: plan }",
+            1,
+        );
+        assert_ne!(src, crate::templates::DELIVERY, "the worktree step changed");
+        let p = Pipeline::parse(&src).unwrap();
         assert_eq!(
-            main_line(&delivery()),
+            main_line(&p),
             [
                 "worktree",
+                "plan",
                 "implement",
                 "review",
                 "sync",
@@ -393,9 +442,9 @@ steps:
 ",
         )
         .unwrap();
-        // `a` goes on to the nearest later step; `c`'s `done` loops back,
-        // which ends the line.
-        assert_eq!(main_line(&p), ["a", "b", "c"]);
+        // `a` goes on to the nearest later step, `b`, the person's, which
+        // stays off the bar; `c`'s `done` loops back, which ends the line.
+        assert_eq!(main_line(&p), ["a", "c"]);
     }
 
     #[test]
@@ -418,6 +467,7 @@ steps:
         );
         assert_eq!(running_label(step("watch-pr"), 0, None), "watch-pr");
         assert_eq!(waits_for_you("plan"), "plan waiting for you");
+        assert_eq!(waits_for_you("approve-plan"), "plan waiting for you");
         assert_eq!(waits_for_you("mark-ready"), "mark ready waiting for you");
         assert_eq!(waits_for_you("needs-attention"), "needs your attention");
     }

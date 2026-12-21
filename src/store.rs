@@ -107,6 +107,19 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V17,
     },
+    // The worker each lease went to, so an item's next lap can carry on
+    // with the same implementer. An older binary ignores them and spawns a
+    // fresh worker every lap, as it always did.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V18,
+    },
+    // Files attached to items. An older binary ignores them: its workers
+    // aren't shown the files, which they never were.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V19,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -322,6 +335,26 @@ CREATE TABLE outbox (
 ) STRICT;
 "#;
 
+/// Files attached to an item (`crate::attachments`): screenshots, logs,
+/// specs, with their bytes.
+const SCHEMA_V19: &str = r#"
+-- One row per file. `added_with` is `item_create` when the file came with
+-- the item, `item_update` when the person added it later (that edit's
+-- `item_edited` event holds their words).
+CREATE TABLE attachments (
+    id         TEXT PRIMARY KEY,
+    item_id    INTEGER NOT NULL,
+    name       TEXT NOT NULL,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    content    BLOB NOT NULL,
+    added_at   INTEGER NOT NULL,
+    added_with TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
+"#;
+
 /// What the person was shown at each decision: the question EO Mini gave the
 /// driver when it relayed it (`relayed`, JSON), and what the driver says it
 /// put to the person (`shown`, its own words, from `decide`).
@@ -331,6 +364,17 @@ CREATE TABLE outbox (
 /// `stacked_on` the blocker whose branch the item was cut from.
 /// The test profiles an item picked (`crate::profiles`), as a JSON list;
 /// none for the whole suite.
+/// Per lease: the agent EO Mini named and the model it asked for, the
+/// host's own id for the worker the driver ran (`release`'s `worker_id`),
+/// and whether that worker carried on from an earlier lap (1) or was
+/// spawned fresh (0).
+const SCHEMA_V18: &str = r#"
+ALTER TABLE leases ADD COLUMN agent TEXT;
+ALTER TABLE leases ADD COLUMN model TEXT;
+ALTER TABLE leases ADD COLUMN worker_id TEXT;
+ALTER TABLE leases ADD COLUMN continued INTEGER;
+"#;
+
 const SCHEMA_V17: &str = r#"
 ALTER TABLE items ADD COLUMN test_profiles TEXT;
 "#;

@@ -77,6 +77,8 @@ On Codex, install the Codex plugin (`codex plugin marketplace add rockarxiv/eo-m
 
 A project can give each worker role more skills and MCP servers, under `agents` in `eom/`; on Claude Code, `eom install --agent claude` then writes the project's own worker agents. Ask the session for it ("give the implementer the github MCP") and its `eom-agents` skill finds the name the host knows, shows you the change, writes it on your yes, runs the install and checks with `eom doctor`. [`docs/pipelines.md`](docs/pipelines.md) has the details.
 
+Give the session a screenshot, a log or a spec with the work and it attaches the files to the item (`item_create`'s `attachments`, or `item_update` for an item already filed). EO Mini keeps a copy, every brief lists them, and the workers read them with `attachment_read`.
+
 Break `eom/pipelines/delivery.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
 The rest of the design:

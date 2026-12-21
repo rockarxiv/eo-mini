@@ -325,6 +325,9 @@ enum Command {
         /// Why, in a few words.
         #[arg(long)]
         reason: Option<String>,
+        /// The host's id for the worker that held the order, so the item's next lap can carry on with it.
+        #[arg(long)]
+        worker_id: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2055,6 +2058,7 @@ fn run() -> ExitCode {
         Command::Release {
             order,
             reason,
+            worker_id,
             json,
         } => {
             let engine = match current_exe()
@@ -2063,7 +2067,11 @@ fn run() -> ExitCode {
                 Ok(e) => e,
                 Err(e) => return fail(e),
             };
-            match engine.release(&order, reason.as_deref()) {
+            let worker = eom::orders::WorkerReport {
+                id: worker_id,
+                continued: None,
+            };
+            match engine.release_with(&order, reason.as_deref(), &worker) {
                 Ok(v) => {
                     if json {
                         print_json(&v);
