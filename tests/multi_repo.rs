@@ -64,7 +64,7 @@ fn to_watch(
     file: &str,
     reviewers: Option<&str>,
 ) {
-    wait_for_step(engine, key, "implement");
+    plan_approved(engine, driver, key);
     let tok = lease(engine, driver, key, "implement");
     std::fs::write(repo.worktree(key).join(file), "hello\n").unwrap();
     done(engine, &tok, &format!("Write {file}"));

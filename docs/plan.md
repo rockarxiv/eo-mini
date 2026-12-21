@@ -203,7 +203,22 @@ steps:
   - id: worktree
     kind: script
     run: eom:worktree@1                  # also runs project.yaml's setup command
-    routes: { created: implement, failed: needs-attention }
+    routes: { created: plan, failed: needs-attention }
+
+  - id: plan
+    kind: agent
+    role: driver                         # the agent session itself writes the plan; no worker, no edits
+    action: plan
+    routes:
+      planned: approve-plan
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+
+  - id: approve-plan
+    kind: person
+    question: "Here is the plan for this item. Approve it to start the implementer, choose revise and say what to change, or abandon the item."
+    results: [approved, revise, abandon]   # `revise` carries what to change as the answer
+    routes: { approved: implement, revise: plan, abandon: abandoned }   # the approved plan stays on the item, in every later brief
 
   - id: implement
     kind: agent
@@ -350,6 +365,8 @@ steps:
     cleanup: [worktree, branch]          # local branch only; the PR is left as it is
 ```
 
+**Planning first.** Since December 21, 2026 `delivery.yaml` plans before it builds, at the person's request: "a step before we run the implementer, where we say to the main agent to make a plan and present it to the user, and then push that plan into the item." The `plan` step has `role: driver`, the one role with no worker: `next` answers `driver_step`, and the driving session itself calls `brief`, reads the item's worktree (editing nothing; a driver step can't have `verify`), and submits the `plan` action's `planned` answer with the plan and a summary. `approve-plan` then puts the whole plan to the person. `approved` keeps it on the item, as the entry their approval made (kind `plan_approved`; no new table), and every later brief carries it through `{{plan}}` (the `implement` and `review` actions; an older action file gets it as `approved_plan` beside its instructions), as does `item_detail`. `revise` needs the person's words on what to change and sends the item back to `plan` with them and the plan they read (kind `plan_changes`); later briefs' history keeps only their words, not the plan they sent back. A repository that doesn't want to plan routes `worktree` straight to `implement` in its own copy. The plan is the person's approval of an approach, not a check: nothing stops the implementer leaving it, but the reviewer is asked to check the change against it, and the implementer to say where it left it.
+
 Phase 1's pipeline was the same shape, cut down. EO Mini shipped it until December 15, when it was removed (decision 12), because its work stayed on a local branch; a repository that keeps its copy runs it as its own pipeline:
 
 ```yaml
@@ -485,6 +502,10 @@ Every answer says the one rule that matters for its kind, so a driver that lost 
 { "kind": "spawn_subagent", "replaces": "tok_81a.2", …,
   "rule": "If the worker for tok_81a.2 is still running, stop it first. Then spawn this agent with this prompt word for word." }
 
+// a step the driver does itself (`role: driver`, the item's plan): no worker
+{ "kind": "driver_step", "contract": 1, "item": "EOM-12", "step": "plan", "role": "driver", "order": "tok_77d.1",
+  "rule": "This step is yours, not a worker's: don't spawn a subagent for it. Call brief with order_token \"tok_77d.1\", do what its instructions say here in this session, reading the item's worktree but editing nothing, and finish by calling submit with the same token (or ask, if you can't go on without the person). Then call next." }
+
 // an order this driver leased is still held: no submit, no ask and no release yet
 { "kind": "worker_running", "contract": 1, "item": "EOM-12", "order": "tok_81a.3", "last_heard": "40s ago",
   "rule": "If you spawned a worker for this order and it is still running, stop here and wait for its completion notification, then call release. If no worker is running for it (the spawn failed or was interrupted, the person stopped it, or you lost track after a /clear), call release now." }
@@ -595,6 +616,8 @@ EO Mini has **no memory system** of its own. A subagent's view of EO Mini is its
 - `eom-implementer`: edits files and runs the project's commands in the worktree. It doesn't commit; EO Mini does (§7).
 - `eom-reviewer`: reads the diff and the code, runs read-only commands.
 - `eom-planner`: reads PR comments, which are other people's text, and the code, and writes a plan. On Claude Code its `tools:` list is Read, Grep, Glob and the EO Mini tools. On Codex its agent file switches off the shell tool (`features.shell_tool = false`).
+
+The item's own plan, before anything is built, is no worker's: a `role: driver` step (§5, "Planning first") is done by the driving session, which already has the person's conversation and the host's context, and has no agent file or model choice of its own. Its brief's rules say to read only and start no subagent.
 
 **Working in the worktree.** Worktrees sit inside the repository (§3), which is where the host lets the session's subagents edit, but only if the host's permissions allow it without asking:
 
@@ -836,6 +859,7 @@ Optional work, outside the build order. Nothing in phases 5 to 7 depends on it.
 10. **Failed steps.** The driver judges a failed job first: retry, rework, or ask the person with its reason. Abandon and every approval stay the person's, `agent_tries` is a backstop, and every choice is logged (§12). Decided December 13, at the person's request.
 11. **Multi-repo projects.** From phase 6 a project lives in EO Mini's database with its repositories and their descriptions, as in EO; each repository keeps its own committed `eom/` (or the shipped templates), an item belongs to one repository, the agent picks it from the descriptions, and worktrees go in one folder per project (§3, "Projects and repositories"). Decided December 13, at the person's request; the open questions are listed there.
 12. **One shipped pipeline, and updates by an agent.** From December 15 EO Mini ships only `delivery.yaml`, the default for new items: `minimal.yaml` ended on a local branch, so its work never reached a pull request. `delivery` pushes and opens a pull request, ready for review, without asking, and asks once per repository who reviews (kept on this computer, not in `eom/`). EO Mini never rewrites a repository's `eom/` when it's updated; the `eom-update` skill has the agent list the person's projects and repositories, compare each `eom/` with `eom template show`, and merge the new version into it, keeping the person's changes, on their yes. Decided December 15.
+13. **The item's plan is the driver's.** From December 21, 2026 `delivery.yaml` has the driving session write a plan before the implementer starts, and the person approves it or asks for changes; the approved plan stays on the item for every later brief (§5, "Planning first"). It's the driver's step rather than a planner worker's at the person's request ("it's not that the implementer proposes"). Decided December 21.
 
 **Assumptions:** one person on one machine, the agent runs where the repositories are, macOS or Linux, GitHub as the forge.
 

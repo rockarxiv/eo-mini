@@ -293,8 +293,24 @@ pub struct Detail {
     pub decisions: Vec<PendingDecision>,
     pub jobs: Vec<JobView>,
     pub archives: Vec<String>,
+    /// The plan the person approved for the item, if its pipeline has a
+    /// plan step and they approved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ApprovedPlan>,
     /// The files attached to it, without their bytes.
     pub attachments: Vec<crate::attachments::AttachmentView>,
+}
+
+/// A plan the driver wrote and the person approved (the `plan` action).
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovedPlan {
+    pub text: String,
+    pub summary: Option<String>,
+    pub approved_at: String,
+    /// The person's words when they approved it.
+    pub quote: Option<String>,
+    /// What they added to the approval, for the implementer.
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2211,6 +2227,74 @@ impl Engine {
     /// puts the person's own text in their place (or in place of the blocked
     /// ones), `rejected` drops what was blocked. Answers the plan's change
     /// when the person approved one, for the implementer's entry.
+    /// The driver's plan the item is waiting on at `step`, if the entry that
+    /// brought it there is one (a `planned` answer from the `plan` action):
+    /// its text and summary.
+    fn driver_plan_at(&self, item_id: i64, step: &str) -> Result<Option<Value>> {
+        let latest: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM entries WHERE item_id = ?1 AND step = ?2 ORDER BY id DESC LIMIT 1",
+                params![item_id, step],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let latest = latest
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .unwrap_or(Value::Null);
+        if latest["result"].as_str() != Some("planned") {
+            return Ok(None);
+        }
+        let Some(text) = latest["plan"].as_str().filter(|t| !t.trim().is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
+            "text": text.trim(),
+            "summary": latest["summary"],
+        })))
+    }
+
+    /// The plan the person last approved for the item, kept as the entry
+    /// their approval made: its text, summary, when, and their words.
+    pub fn approved_plan(&self, item_id: i64) -> Result<Option<ApprovedPlan>> {
+        let row: Option<(String, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT payload, created_at FROM entries WHERE item_id = ?1 AND kind = 'plan_approved'
+                 ORDER BY id DESC LIMIT 1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((payload, at)) = row else {
+            return Ok(None);
+        };
+        let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        let Some(text) = p["plan"]["text"].as_str() else {
+            return Ok(None);
+        };
+        let quote: Option<String> = match p["decision"].as_str() {
+            Some(d) => self
+                .conn()
+                .query_row("SELECT quote FROM decisions WHERE id = ?1", [d], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        Ok(Some(ApprovedPlan {
+            text: text.to_string(),
+            summary: p["plan"]["summary"].as_str().map(str::to_string),
+            approved_at: crate::ids::format_ms(at),
+            quote,
+            answer: p["answer"]
+                .as_str()
+                .filter(|a| !a.trim().is_empty())
+                .map(str::to_string),
+        }))
+    }
+
     fn settle_replies(
         &self,
         item_id: i64,
@@ -2989,6 +3073,11 @@ impl Engine {
         if result == "edited" && answer.is_none_or(|a| a.trim().is_empty()) {
             bail!("`edited` posts your own reply, so give its text as the answer");
         }
+        if result == "revise" && answer.is_none_or(|a| a.trim().is_empty()) {
+            bail!(
+                "`revise` sends the plan back to be changed, so give what the person wants changed as the answer"
+            );
+        }
         match result {
             "reviewers" => {
                 let list = crate::registry::parse_reviewers(answer.unwrap_or_default())?;
@@ -3020,8 +3109,13 @@ impl Engine {
             let item = self.item_by_id(item_id)?;
             if item.state == "open" && item.step.as_deref() == Some(step.as_str()) {
                 let plan = self.settle_replies(item_id, &step, result, answer, id)?;
+                let item_plan = self.driver_plan_at(item_id, &step)?;
                 let kind = if plan.is_some() {
                     "approved_plan"
+                } else if item_plan.is_some() && result == "approved" {
+                    "plan_approved"
+                } else if item_plan.is_some() && result == "revise" {
+                    "plan_changes"
                 } else if worker_question.is_some() {
                     "answer"
                 } else if result == "rework" {
@@ -3051,6 +3145,17 @@ impl Engine {
                 });
                 if let Some(plan) = plan {
                     payload["plan"] = plan;
+                } else if let Some(p) = item_plan.filter(|_| matches!(kind, "plan_approved" | "plan_changes")) {
+                    // An approved plan is kept as this entry: every later
+                    // brief on the item shows it (`Engine::approved_plan`).
+                    payload["plan"] = p;
+                    if kind == "plan_approved" {
+                        self.event(
+                            Some(item_id),
+                            "plan_approved",
+                            json!({ "decision": id, "quote": quote }),
+                        )?;
+                    }
                 }
                 self.route(item_id, &step, result, kind, payload)?;
             }
@@ -3136,6 +3241,7 @@ impl Engine {
             }
             Err(_) => Vec::new(),
         };
+        let plan = self.approved_plan(item.id)?;
         Ok(Detail {
             waiting_on: self.waiting_on(&item)?,
             attachments: self.attachments(item.id)?,
@@ -3144,6 +3250,7 @@ impl Engine {
             decisions,
             jobs,
             archives,
+            plan,
         })
     }
 
@@ -4508,9 +4615,25 @@ fn check_runnable(name: &str, pipeline: &Pipeline, rules: &Rules, in_tree: &Path
     Ok(())
 }
 
-/// A planner's plan, for the person's question (plan §8).
+/// A planner's plan, or the driver's plan for the item, for the person's
+/// question (plan §8).
 fn plan_text(payload: &Value) -> Option<String> {
     let result = payload["result"].as_str()?;
+    if result == "planned" {
+        // The driver's plan for the item: the person reads it whole.
+        let plan = payload["plan"].as_str()?.trim();
+        let mut text = String::from("The plan");
+        if let Some(s) = payload["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            text.push_str(&format!(" ({s})"));
+        }
+        text.push_str(":\n");
+        text.push_str(plan);
+        return Some(text);
+    }
     if !matches!(result, "planned_change" | "planned_reply") {
         return None;
     }

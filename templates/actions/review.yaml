@@ -9,6 +9,7 @@ brief: |
 
   {{item.body}}
 
+  {{plan}}
   Review {{review_range}} in {{workdir}}. The last verified commit is {{last_verified_commit}}.
   Read the change; don't edit any file.
 
@@ -29,6 +30,9 @@ brief: |
 
   Submit only when your review is finished: don't submit or ask while a command you started
   is still running.
+
+  If the person approved a plan for this item (above), check the change against it too: where
+  the change leaves the plan, the implementer's notes should say why.
 
   Submit "approved" if the change does what the item asks, breaks nothing it shouldn't, and is ready to keep.
   Submit "changes_requested" with each change the implementer should make.

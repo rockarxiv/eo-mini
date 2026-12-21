@@ -42,8 +42,14 @@ pub const VERIFY_CHECKS: &[&str] = &[
     "tests",
 ];
 
-/// The worker roles the shipped agent definitions cover.
-pub const ROLES: &[&str] = &["implementer", "reviewer", "planner"];
+/// The roles an agent step may name: the workers the shipped agent
+/// definitions cover, and the driver itself.
+pub const ROLES: &[&str] = &["implementer", "reviewer", "planner", DRIVER_ROLE];
+
+/// The role of a step the driver (the agent session itself) does, with no
+/// worker: `next` answers `driver_step` for it, and the driver reads the
+/// brief, does the step in its own session and submits.
+pub const DRIVER_ROLE: &str = "driver";
 
 /// What a `done` step's `cleanup:` may name.
 pub const CLEANUPS: &[&str] = &["worktree", "branch"];
