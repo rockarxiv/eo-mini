@@ -3397,10 +3397,13 @@ impl Engine {
             }
             let limit_ms = job.time_limit_secs.unwrap_or(3600) * 1000;
             let started = job.started_at.unwrap_or(now);
-            let gone = match job.pid {
-                Some(pid) => !proc::alive(pid as u32, job.pid_start_time),
-                None => now - started > UNRECORDED_GRACE_MS,
-            };
+            // The runner's lock says for sure; the process table is only
+            // asked when there's no lock to go by.
+            let gone =
+                jobs::runner_gone(&self.data_dir, &job.id).unwrap_or_else(|| match job.pid {
+                    Some(pid) => !proc::alive(pid as u32, job.pid_start_time),
+                    None => now - started > UNRECORDED_GRACE_MS,
+                });
             if gone {
                 // It may have written its result just before exiting.
                 if let Some(res) = jobs::read_result(&self.data_dir, &job.id) {

@@ -258,6 +258,46 @@ fn dead_jobs_are_told_by_pid_and_start_time() {
     assert_eq!(job_state(&engine, "j_alive"), "running");
 }
 
+/// A runner's lock is the final word on whether it still runs: a process
+/// table that briefly can't see the runner (as `ps` on macOS sometimes
+/// can't) doesn't make a running job dead, and a lock nobody holds means the
+/// runner is gone even if its pid shows up alive.
+#[test]
+fn a_held_job_lock_outweighs_the_process_table() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let me = proc::me();
+    let start = proc::start_time(me).unwrap();
+    let now = ids::now_ms();
+    fs::create_dir_all(jobs::dir(&engine.data_dir)).unwrap();
+
+    // Its recorded start time doesn't match, so by the process table it's
+    // gone; but its lock is held, so it's running.
+    insert_running_job(&engine, "j_locked", Some(me as i64), Some(start + 7), now);
+    let lock = fs::File::create(jobs::lock_path(&engine.data_dir, "j_locked")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(jobs::runner_gone(&engine.data_dir, "j_locked"), Some(false));
+    engine.tick_at(now).unwrap();
+    assert_eq!(job_state(&engine, "j_locked"), "running");
+    let w = jobs::wait(&engine.data_dir, "j_locked", Duration::from_millis(700)).unwrap();
+    assert!(matches!(w, jobs::Waited::Running { .. }), "{w:?}");
+
+    // Once nothing holds the lock and there's no result, it's dead.
+    drop(lock);
+    assert_eq!(jobs::runner_gone(&engine.data_dir, "j_locked"), Some(true));
+    engine.tick_at(now).unwrap();
+    assert_eq!(job_state(&engine, "j_locked"), "dead");
+
+    // A lock nobody holds outweighs a live pid too.
+    insert_running_job(&engine, "j_let_go", Some(me as i64), Some(start), now);
+    fs::write(jobs::lock_path(&engine.data_dir, "j_let_go"), "").unwrap();
+    engine.tick_at(now).unwrap();
+    assert_eq!(job_state(&engine, "j_let_go"), "dead");
+
+    // With no lock file, the process table still decides.
+    assert_eq!(jobs::runner_gone(&engine.data_dir, "j_none"), None);
+}
+
 #[test]
 fn job_wait_waits_for_the_result_file() {
     assert_eq!(jobs::WAIT_DEFAULT, Duration::from_secs(50));
