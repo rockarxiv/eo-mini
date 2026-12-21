@@ -293,7 +293,7 @@ fn an_approved_plan_moves_on_from_the_persons_older_answer() {
         })
         .unwrap()
         .key;
-    wait_for_step(&engine, &key, "implement");
+    plan_approved(&engine, &driver, &key);
     let tok = lease(&engine, &driver, &key, "implement");
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(&engine, &tok, "Write hello.txt");

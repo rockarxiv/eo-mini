@@ -514,6 +514,14 @@ fn agent_steps_need_a_known_action_and_role() {
     set(&mut v, "review", "role", "boss".into());
     has(&check(&v), "unknown-role", Some("review"));
 
+    // The driver may do a step itself, but never one that commits.
+    let mut v = minimal();
+    set(&mut v, "review", "role", "driver".into());
+    assert!(check(&v).iter().all(|f| f.code != "unknown-role"));
+    let mut v = minimal();
+    set(&mut v, "implement", "role", "driver".into());
+    has(&check(&v), "driver-step-verify", Some("implement"));
+
     let mut v = minimal();
     unset(&mut v, "review", "role");
     has(&check(&v), "missing-field", Some("review"));

@@ -21,7 +21,7 @@ The pipeline's own fields: `name` (required), `max_cycles`, `agent_tries` and `s
 
 | Kind | What it does | Fields | Results it can give |
 |---|---|---|---|
-| `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. | `role` (`implementer`, `reviewer`, `planner`), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
+| `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. With `role: driver`, the driver does it itself, in its own session. | `role` (`implementer`, `reviewer`, `planner`, `driver`), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
 | `script` | EO Mini runs a script as a job and routes by its answer. | `run`, optional `verify`, `max_attempts`, `agent_judges` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
 | `watch` | EO Mini runs a watch script every `every` until it reports something. | `run` (a watch script), `every` (default 10m), `give_up_after`, `agent_judges` | the script's results, `failed`; with `give_up_after`, `timed_out` |
 | `person` | The driver asks the person `question` and they pick one of `results`. | `question`, `results` | exactly the `results` listed |
@@ -31,7 +31,7 @@ Any step that can move back may also route `cycles_exhausted`.
 
 ### The fields
 
-- `role`: the worker who does an agent step. Each role has an agent file the plugin installs (`eom-implementer`, `eom-reviewer`, `eom-planner`), with the rules that worker always keeps. The implementer edits the item's worktree; the reviewer reads it and runs read-only commands; the planner only reads.
+- `role`: the worker who does an agent step. Each role has an agent file the plugin installs (`eom-implementer`, `eom-reviewer`, `eom-planner`), with the rules that worker always keeps. The implementer edits the item's worktree; the reviewer reads it and runs read-only commands; the planner only reads. `driver` is the one role with no worker and no agent file: `next` answers `driver_step` for the step, and the agent session driving the item reads the brief, does the step itself (reading the worktree, editing nothing) and submits. A `driver` step can't have `verify`.
 - `action`: the name of the action the step asks for, `eom/actions/<name>.yaml` or a shipped one (see "Action rules" below). The action holds the brief the worker gets, the results it may answer and the JSON Schema of its answer.
 - `isolation`: where the worker runs. `in_session` (the default) is a subagent of the driving session; `sealed` isn't available yet, and a step may route `failed` ahead of time for when it is.
 - `verify`: the checks EO Mini runs on the step's work, below.
@@ -41,7 +41,7 @@ Any step that can move back may also route `cycles_exhausted`.
 - `every`: how often a watch step checks, a duration like `10m` or `2h`.
 - `give_up_after`: how long a watch step waits for something to happen, counted from the step's start, from the last activity the script reports, or from the person's last decision, whichever is latest. Past it, the step answers `timed_out`.
 - `question`: what the driver asks the person at a person step. Without it, the driver says why the item is there.
-- `results`: the answers a person step offers. Some names are special: `retry` and `allow_finding` usually route to `$return`; `rework` is offered only once the item has a worktree, `allow_finding` only after a secret-scan finding, `reopen` only for a closed PR, `new_pr` only where there was a PR, `finish` only for a merged one, and `approved` not while a reply is blocked.
+- `results`: the answers a person step offers. Some names are special: `retry` and `allow_finding` usually route to `$return`; `revise` needs the person's words as the answer (what to change); `rework` is offered only once the item has a worktree, `allow_finding` only after a secret-scan finding, `reopen` only for a closed PR, `new_pr` only where there was a PR, `finish` only for a merged one, and `approved` not while a reply is blocked.
 - `outcome`: how a done step ends the item.
 - `cleanup`: what a done step removes, after archiving the item's work under `refs/eom/archive`: `worktree` removes the item's worktree, `branch` its local branch. The PR and the remote branch are left as they are.
 - `routes`: for each result, the id of the step that comes next, or `$return`.
@@ -125,6 +125,16 @@ Two settings in `eom/project.yaml` shape how `tests` builds:
 - `verify.reuse_build` (on unless set to `false`): each item keeps a build folder beside its verify checkout, `verify/<KEY>.build` in the project's data folder, that its check runs reuse, so only the item's first run builds from cold. The commands find it in `EOM_BUILD_DIR`, and cargo builds in its `cargo` folder (`CARGO_TARGET_DIR`). The folder is the item's own, never shared with another item; it's emptied whenever the verify checkout is made anew, and removed with the checkout when the item ends. Each run moves the checkout to the new commit with `checkout --force`, which gives every file the commit changed a new modification time, so the build tools rebuild what changed. Set it to `false` for tests that expect their build inside the checkout (`target/` for cargo).
 - `verify.jobs`: the most build jobs a check run starts at once, set as `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and `EOM_JOBS`. Unset, it's half the machine's CPUs (at least 1); `0` sets no limit. A value of your own for one of those variables wins over it only when `verify.env` names it.
 
+## The plan step
+
+`delivery.yaml` plans before it builds: after `worktree`, the `plan` step (`role: driver`, `action: plan`) has the driver itself read the item and its worktree and write a plan, with no worker and no edits. It submits `planned` with the plan and a one-line summary, and `approve-plan` puts the whole plan to the person:
+
+- `approved` keeps the plan on the item and sends it to `implement`. Every later brief on the item has it, through `{{plan}}` (the shipped `implement` and `review` use it; a project's own copy of an action written before it existed gets it in the brief's `approved_plan` field), and `item_detail` shows it under `plan`, with when the person approved it and their words. Anything the person adds to their approval reaches the implementer too.
+- `revise` sends the plan back to `plan` with what the person wants changed, which they must give as the answer; the driver's next brief has their words and the plan they read.
+- `abandon` ends the item.
+
+A pipeline without a plan step works as before: `{{plan}}` is empty and no brief carries a plan. To skip planning in a repository, route `worktree`'s `created` straight to `implement` in its own copy of `delivery.yaml`.
+
 ## How a step, its action and the worker's agent file fit together
 
 An agent step's behaviour comes from three places:
@@ -177,6 +187,7 @@ The pull request's title starts with the item's outside ticket when it has one, 
 | `bad-step-id`, `duplicate-step` | Step ids are lower-case names, each used once. |
 | `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
 | `unknown-role`, `unknown-action` | Agent steps name a shipped role and an action in `eom/actions/` or shipped with eom. |
+| `driver-step-verify` | A `driver` step has no `verify`: the driver never edits the worktree, so there's nothing to commit or check. |
 | `bad-isolation`, `not-yet-available` | `isolation` is `in_session`; `sealed` isn't available yet. |
 | `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/`, and the script fits the step (a watch script on a watch step). |
 | `bad-verify`, `unknown-check` | `verify` lists known checks, each once, and isn't empty. |
@@ -206,9 +217,9 @@ schema:                              # JSON Schema of the answer; `result` must 
 
 `result_field` names the answer field that holds the result, `result` by default.
 
-`handles` lists the kinds of entry, why an item is at the step, that the brief is written for: `first_run` (the item's first step), `handoff` (the step before finished), `answer` (the person answered a worker's question), `rework` (the person asked for rework, with instructions), `retry` (the person asked to try again), `verify_failed`, `changes_requested`, `conflict` (a merge left conflict markers), `review_changed`, `checks_failed` (CI failed on the PR), `approved_plan` (the person approved a planner's plan), `secret_finding`, `pr_comments`, `publish_blocked` (publish found a secret or a large file) and `script_text` (a project script reported text from outside the project).
+`handles` lists the kinds of entry, why an item is at the step, that the brief is written for: `first_run` (the item's first step), `handoff` (the step before finished), `answer` (the person answered a worker's question), `rework` (the person asked for rework, with instructions), `retry` (the person asked to try again), `verify_failed`, `changes_requested`, `conflict` (a merge left conflict markers), `review_changed`, `checks_failed` (CI failed on the PR), `approved_plan` (the person approved a planner's plan), `plan_approved` (the person approved the driver's plan for the item), `plan_changes` (the person asked for changes to the driver's plan), `secret_finding`, `pr_comments`, `publish_blocked` (publish found a secret or a large file) and `script_text` (a project script reported text from outside the project).
 
-A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the item's tests: the commands of the test profiles it picked, `none`, or the project's test command, or where to find one) and `{{untrusted}}` (other people's text, marked as data). The shipped `implement`, `review` and `plan_comment_response` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run only the tests that cover the code it changed before it submits (none for an item whose tests are `none`), not the whole suite, since the `tests` check runs the item's tests and CI runs everything, and to say which tests it ran and which it couldn't run (no network in a Codex sandbox, say). The shipped `review` asks the reviewer to check the change against the item's whole history, not only the last round, and to flag anything public that is removed, renamed or changed in a way existing users would notice.
+A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.body}}`, `{{item.fields}}`, `{{workdir}}`, `{{base_branch}}`, `{{base_commit}}`, `{{last_verified_commit}}`, `{{review_range}}`, `{{entry}}` (why the item is here now), `{{history}}` (every earlier handoff on the item, oldest first), `{{leftovers}}`, `{{test_cmd}}` (the item's tests: the commands of the test profiles it picked, `none`, or the project's test command, or where to find one), `{{untrusted}}` (other people's text, marked as data) and `{{plan}}` (the plan the person approved for the item, as a short section, or nothing when there's none). The shipped `implement`, `review`, `plan_comment_response` and `plan` actions use `{{history}}`; a project's own copy written before it existed still gets the history in the brief's `history` field. The shipped `implement` tells the implementer to run only the tests that cover the code it changed before it submits (none for an item whose tests are `none`), not the whole suite, since the `tests` check runs the item's tests and CI runs everything, and to say which tests it ran and which it couldn't run (no network in a Codex sandbox, say). The shipped `review` asks the reviewer to check the change against the item's whole history, not only the last round, and to flag anything public that is removed, renamed or changed in a way existing users would notice.
 
 | Code | Rule |
 |---|---|

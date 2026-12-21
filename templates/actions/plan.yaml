@@ -1,0 +1,45 @@
+# The plan step's action: the driver (the agent session itself, not a worker) writes the plan
+# the person approves before the implementer starts. EO Mini ships this default; edit it to change
+# the brief or the answer for this project.
+name: plan
+description: Write the plan for the item, for the person to approve before anything is built.
+results: [planned]
+handles: [first_run, handoff, answer, rework, retry, plan_changes]
+brief: |
+  You are planning {{item.key}}: {{item.title}}
+
+  {{item.body}}
+
+  This step is yours, the driver's: do it in this session, and don't start a subagent for it.
+  Read the code in {{workdir}} (the item's worktree, at {{base_branch}} {{base_commit}}), using
+  absolute paths, but don't edit, create or delete any file there.
+
+  Write the plan the implementer will follow, in plain words: what changes and why, which files
+  or parts of the code, how it will be tested, and anything left out on purpose. Keep it short
+  enough for the person to read in a minute or two. If something has to be settled before the
+  work starts, write it in the plan as an open question with the choice you'd make: the person
+  reads the plan, and can answer or change it, before anything is built.
+
+  Why you're here:
+  {{entry}}
+
+  What happened on this item before, oldest first:
+  {{history}}
+
+  Submit "planned" with the plan and a one-line summary. Don't show the plan to the person
+  yourself first: once you submit, `next` gives you the question for them with the plan in it.
+schema:
+  type: object
+  additionalProperties: false
+  required: [result, plan, summary]
+  properties:
+    result:
+      enum: [planned]
+    plan:
+      type: string
+      minLength: 1
+      description: The plan, as the person and then the implementer will read it.
+    summary:
+      type: string
+      minLength: 1
+      description: The plan in one line.
