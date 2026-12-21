@@ -4,6 +4,9 @@
 //! shipped script through `eom script-run`, writes its result to
 //! `<project data>/jobs/<id>.json`, then does the bookkeeping itself and starts
 //! the next due job, so jobs carry themselves forward without anyone polling.
+//! While it runs the job it holds a lock on `<id>.lock`, which is how others
+//! tell a running job from a dead one; the pid and its start time are only
+//! asked when there's no lock file.
 //!
 //! `eom job wait` reads only those files, never the store, so it works inside
 //! an agent's command sandbox.
@@ -42,6 +45,13 @@ pub fn result_path(data_dir: &Path, id: &str) -> PathBuf {
 
 pub fn pid_path(data_dir: &Path, id: &str) -> PathBuf {
     dir(data_dir).join(format!("{id}.pid"))
+}
+
+/// The file a job's runner keeps locked for as long as it runs the job, so
+/// whether it's still running is the operating system's answer, not a guess
+/// from the process table (which `ps` on macOS can briefly get wrong).
+pub fn lock_path(data_dir: &Path, id: &str) -> PathBuf {
+    dir(data_dir).join(format!("{id}.lock"))
 }
 
 pub fn log_path(data_dir: &Path, id: &str) -> PathBuf {
@@ -117,6 +127,38 @@ pub fn read_result(data_dir: &Path, id: &str) -> Option<JobResult> {
 pub fn clear_files(data_dir: &Path, id: &str) {
     let _ = fs::remove_file(result_path(data_dir, id));
     let _ = fs::remove_file(pid_path(data_dir, id));
+    let _ = fs::remove_file(lock_path(data_dir, id));
+}
+
+/// Locks the job's lock file for this runner and keeps it locked until the
+/// returned file is dropped or the process ends, however it ends. The file is
+/// locked under another name first and then moved into place, so nobody ever
+/// sees it there unlocked while the runner lives. `None` where the file
+/// system can't lock: then there's no lock file, and the job is told by its
+/// process as before.
+fn hold_lock(data_dir: &Path, id: &str) -> Option<fs::File> {
+    let path = lock_path(data_dir, id);
+    let tmp = path.with_file_name(format!(".{id}.{}.lock-eom", std::process::id()));
+    let held = fs::File::create(&tmp)
+        .and_then(|f| f.lock().map(|()| f))
+        .and_then(|f| fs::rename(&tmp, &path).map(|()| f));
+    if held.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    held.ok()
+}
+
+/// Whether the job's runner is gone, by its lock: `Some(false)` while a
+/// runner holds it, `Some(true)` once nothing does, `None` when there's no
+/// lock file to tell by (the runner hasn't started yet, or an older `eom`
+/// started it), so the caller goes by the process instead.
+pub fn runner_gone(data_dir: &Path, id: &str) -> Option<bool> {
+    let file = fs::File::open(lock_path(data_dir, id)).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => Some(true),
+        Err(fs::TryLockError::WouldBlock) => Some(false),
+        Err(fs::TryLockError::Error(_)) => None,
+    }
 }
 
 /// Checks that this process may write job files, which it can't inside a
@@ -186,6 +228,9 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     let me = proc::me();
     let start = proc::start_time(me);
     paths::ensure_private_dir(&dir(&data_dir))?;
+    // Held until this runner has written the job's result and returns (or
+    // ends some other way): while it's held, nobody takes the job for dead.
+    let _running = hold_lock(&data_dir, id);
     paths::write_atomic(
         &pid_path(&data_dir, id),
         &format!("{me} {}\n", start.unwrap_or(0)),
@@ -662,9 +707,9 @@ pub fn wait(data_dir: &Path, id: &str, timeout: Duration) -> Result<Waited> {
                 error: r.error,
             });
         }
-        let gone = fs::read_to_string(pid_path(data_dir, id))
-            .ok()
-            .and_then(|t| {
+        let gone = runner_gone(data_dir, id)
+            .or_else(|| {
+                let t = fs::read_to_string(pid_path(data_dir, id)).ok()?;
                 let mut parts = t.split_whitespace();
                 let pid: u32 = parts.next()?.parse().ok()?;
                 let start: i64 = parts.next()?.parse().ok()?;
