@@ -61,11 +61,14 @@ pub struct ItemEdit {
     /// The test profiles its checks and implementer run; empty goes back
     /// to the whole suite.
     pub test_profiles: Option<Vec<String>>,
+    /// Files to attach (`crate::attachments`), already read. Like the title
+    /// and body, they are what the item asks for.
+    pub add_attachments: Vec<crate::attachments::NewAttachment>,
 }
 
 impl ItemEdit {
     fn content(&self) -> bool {
-        self.title.is_some() || self.body.is_some()
+        self.title.is_some() || self.body.is_some() || !self.add_attachments.is_empty()
     }
 
     fn blockers(&self) -> bool {
@@ -115,7 +118,7 @@ impl Engine {
             && edit.test_profiles.is_none()
         {
             bail!(
-                "say what to change: title, body, add_blocked_by, remove_blocked_by, branch, ticket, base_branch or test_profiles"
+                "say what to change: title, body, add_attachments, add_blocked_by, remove_blocked_by, branch, ticket, base_branch or test_profiles"
             );
         }
         let item = self.item(key)?;
@@ -143,7 +146,11 @@ impl Engine {
             None => None,
         };
         let body = edit.body.clone().filter(|b| *b != item.body);
-        if title.is_some() || body.is_some() {
+        let files = !edit.add_attachments.is_empty();
+        if files {
+            crate::attachments::check_new(&edit.add_attachments, &self.attachment_names(item.id)?)?;
+        }
+        if title.is_some() || body.is_some() || files {
             self.check_content_editable(&item)?;
         }
 
@@ -273,6 +280,13 @@ impl Engine {
         if let Some(b) = &body {
             changes.insert("body".into(), json!({ "from": item.body, "to": b }));
         }
+        if files {
+            // Replaced by what was written, with ids, once it is.
+            changes.insert(
+                "attachments".into(),
+                json!({ "added": edit.add_attachments.iter().map(|f| f.name.trim()).collect::<Vec<_>>() }),
+            );
+        }
         if gates != before {
             let added: Vec<String> = gates
                 .iter()
@@ -338,7 +352,7 @@ impl Engine {
             if now_item.state == "done" {
                 bail!("{key} ended meanwhile, so nothing changed");
             }
-            if title.is_some() || body.is_some() {
+            if title.is_some() || body.is_some() || files {
                 self.check_content_editable(&now_item)?;
             }
             if (gates != before || branch.is_some() || base.is_some())
@@ -392,6 +406,12 @@ impl Engine {
                     )?;
                 }
             }
+            let mut changes = changes.clone();
+            if files {
+                let added =
+                    self.insert_attachments(item.id, &edit.add_attachments, "item_update")?;
+                changes.insert("attachments".into(), json!({ "added": added }));
+            }
             self.conn().execute(
                 "UPDATE items SET updated_at = ?1 WHERE id = ?2",
                 params![now, item.id],
@@ -429,6 +449,12 @@ impl Engine {
                     .unwrap_or_default()
             ));
         }
+        if files {
+            notes.push(
+                "Every later brief for it lists the new files, and its workers read them with attachment_read."
+                    .into(),
+            );
+        }
         if (title.is_some() || body.is_some()) && item.state != "blocked" {
             notes.push(
                 "Every later brief for it shows the new text, with the person's words. Work already done isn't redone unless it goes back to a worker."
@@ -453,6 +479,9 @@ impl Engine {
         });
         if let Some(b) = &after.base_branch {
             out["base_branch"] = json!(b);
+        }
+        if files {
+            out["attachments"] = json!(self.attachments(item.id)?);
         }
         if profiles.is_some() {
             out["test_profiles"] = json!(
@@ -661,16 +690,21 @@ impl Engine {
             .into_iter()
             .filter_map(|(at, d)| {
                 let d: Value = serde_json::from_str(&d).ok()?;
-                let fields: Vec<&str> = ["title", "body"]
+                let fields: Vec<&str> = ["title", "body", "attachments"]
                     .into_iter()
                     .filter(|f| d["changes"].get(*f).is_some())
                     .collect();
                 (!fields.is_empty()).then(|| {
-                    json!({
+                    let mut e = json!({
                         "at": crate::ids::format_ms(at),
                         "changed": fields,
                         "quote": d["quote"],
-                    })
+                    });
+                    if let Some(added) = d["changes"]["attachments"]["added"].as_array() {
+                        e["files_added"] =
+                            json!(added.iter().map(|f| f["name"].clone()).collect::<Vec<_>>());
+                    }
+                    e
                 })
             })
             .take(EDITS_IN_BRIEF as usize)

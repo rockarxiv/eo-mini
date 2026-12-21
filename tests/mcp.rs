@@ -24,6 +24,7 @@ fn tools_and_their_annotations() {
             "agent_model_set",
             "agent_models",
             "ask",
+            "attachment_read",
             "branch_prefix_set",
             "brief",
             "decide",
@@ -71,6 +72,7 @@ fn tools_and_their_annotations() {
     assert_eq!(ann("item_cancel")["destructiveHint"], false);
     assert_eq!(ann("item_cancel")["idempotentHint"], true);
     assert_eq!(ann("brief")["readOnlyHint"], true);
+    assert_eq!(ann("attachment_read")["readOnlyHint"], true);
     assert_eq!(ann("submit")["idempotentHint"], true);
     assert_eq!(ann("release")["idempotentHint"], true);
     for t in ["project_list", "project_read", "guide", "agent_models"] {
@@ -107,7 +109,13 @@ fn tools_and_their_annotations() {
     }
     let create = tools.iter().find(|t| t["name"] == "item_create").unwrap();
     assert!(create["inputSchema"]["properties"]["title"].is_object());
-    for f in ["branch", "ticket", "base_branch", "blocked_by"] {
+    for f in [
+        "branch",
+        "ticket",
+        "base_branch",
+        "blocked_by",
+        "attachments",
+    ] {
         assert!(create["inputSchema"]["properties"][f].is_object(), "{f}");
     }
 }
