@@ -514,8 +514,9 @@ enum RepoCommand {
         /// Mini pushes each verified, scanned commit on its own.
         #[arg(long)]
         ask_before_push: bool,
-        /// Who reviews the pull requests EO Mini opens here: GitHub logins
-        /// or org/team, separated by commas; `none` for nobody. Without it,
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins,
+        /// GitLab usernames or a GitHub org/team, separated by commas; `none`
+        /// for nobody. Without it,
         /// EO Mini asks you at the first pull request.
         #[arg(long)]
         reviewers: Option<String>,
@@ -561,8 +562,9 @@ enum RepoCommand {
         ask_before_push: Option<bool>,
         #[arg(long)]
         no_sandbox: Option<bool>,
-        /// Who reviews the pull requests EO Mini opens here: GitHub logins
-        /// or org/team, separated by commas; `none` for nobody. Kept on this
+        /// Who reviews the pull requests EO Mini opens here: GitHub logins,
+        /// GitLab usernames or a GitHub org/team, separated by commas; `none`
+        /// for nobody. Kept on this
         /// computer, never in the repository.
         #[arg(long, conflicts_with = "ask_reviewers_again")]
         reviewers: Option<String>,

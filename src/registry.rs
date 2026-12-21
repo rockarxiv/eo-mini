@@ -168,16 +168,24 @@ pub struct RepoSettings {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_sandbox: bool,
     /// Who reviews the pull requests EO Mini opens in this repository:
-    /// GitHub logins, or `org/team`. Missing until the person says; empty
+    /// GitHub logins or GitLab usernames, or a GitHub `org/team`. Missing
+    /// until the person says; empty
     /// when they said nobody. Kept here, out of the repository, whether or
     /// not it has `eom/`, since the list is the person's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
 }
 
-/// The reviewers in the person's words: GitHub logins (an `@` in front is
-/// fine) or `org/team`, separated by commas or spaces. `none`, `nobody` or
-/// an empty answer means no reviewers; whatever follows `none` is ignored.
+/// The reviewers in the person's words: GitHub logins or GitLab usernames
+/// (an `@` in front is fine), or a GitHub `org/team`, separated by commas or
+/// spaces. `none`, `nobody` or an empty answer means no reviewers; whatever
+/// follows `none` is ignored.
+///
+/// The list belongs to the repository, not to a forge, so a name is
+/// accepted when it could be either: a GitLab username may have `.` and `_`
+/// (as in `jane.doe`), which a GitHub login can't, and GitHub refuses those
+/// itself when asked. Anything else (spaces, slashes outside `org/team`,
+/// quotes, shell or URL characters, `..`) is refused here.
 pub fn parse_reviewers(text: &str) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     let words = text
@@ -188,26 +196,19 @@ pub fn parse_reviewers(text: &str) -> Result<Vec<String>> {
         if i == 0 && matches!(r.to_ascii_lowercase().as_str(), "none" | "nobody") {
             break;
         }
-        let login = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 39
-                && !s.starts_with('-')
-                && !s.ends_with('-')
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        };
         let ok = match r.split_once('/') {
             Some((org, team)) => {
-                login(org)
+                github_login(org)
                     && !team.is_empty()
                     && team
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             }
-            None => login(r),
+            None => github_login(r) || gitlab_username(r),
         };
         if !ok {
             bail!(
-                "`{r}` isn't a GitHub login or an org/team name; give logins separated by commas, or none"
+                "`{r}` isn't a GitHub login, a GitLab username or a GitHub org/team; give usernames separated by commas, or none"
             );
         }
         if !out.iter().any(|o| o.eq_ignore_ascii_case(r)) {
@@ -215,6 +216,33 @@ pub fn parse_reviewers(text: &str) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// A GitHub login (or organization): letters, digits and hyphens,
+/// not at either end, up to 39 characters.
+fn github_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A GitLab username, by GitLab's own path rule: letters, digits, `_`, `-`
+/// and `.`, up to 255 characters, not starting with `-`, not ending with
+/// `.`, and not ending in `.git` or `.atom`. Two dots in a row are refused
+/// too, though GitLab never hands those out anyway.
+fn gitlab_username(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    !s.is_empty()
+        && s.len() <= 255
+        && !s.starts_with('-')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && !lower.ends_with(".git")
+        && !lower.ends_with(".atom")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// A repository as the registry has it.
@@ -1283,15 +1311,44 @@ mod tests {
         assert!(v("").is_empty());
         for bad in [
             "-alice",
-            "alice-",
-            "a_b",
+            ".git",
+            "alice.",
+            "alice.git",
+            "alice.ATOM",
+            "a..b",
             "acme/",
             "/team",
             "a/b/c",
-            &"x".repeat(40),
+            "jane.doe/team",
+            "a;b",
+            "a$b",
+            "a?b",
+            "a&b",
+            "\"a\"",
+            "a=b",
+            "a%2eb",
+            "jöhn",
+            &"x".repeat(256),
         ] {
             assert!(parse_reviewers(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn gitlab_usernames_with_dots_and_underscores_are_reviewers() {
+        let v = |s: &str| parse_reviewers(s).unwrap();
+        assert_eq!(
+            v("riccardo.rossi, @lusine.h gohar_m"),
+            ["riccardo.rossi", "lusine.h", "gohar_m"]
+        );
+        // GitLab's own rule: a `-` may end a username, `_` may start one, and
+        // a name may be longer than GitHub's 39.
+        assert_eq!(v("alice-"), ["alice-"]);
+        assert_eq!(v("_bot"), ["_bot"]);
+        assert_eq!(v(&"x".repeat(40)), ["x".repeat(40)]);
+        assert_eq!(v("Jane.Doe jane.doe"), ["Jane.Doe"]);
+        // A GitHub team keeps GitHub's rule for its organization.
+        assert_eq!(v("acme/web.team"), ["acme/web.team"]);
     }
 
     #[test]

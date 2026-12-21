@@ -2982,7 +2982,7 @@ impl Engine {
                 let list = crate::registry::parse_reviewers(answer.unwrap_or_default())?;
                 if list.is_empty() {
                     bail!(
-                        "`reviewers` needs the GitHub logins (or org/team) as the answer, separated by commas; choose no_reviewers for nobody"
+                        "`reviewers` needs the GitHub logins or GitLab usernames (or a GitHub org/team) as the answer, separated by commas; choose no_reviewers for nobody"
                     );
                 }
                 self.remember_reviewers(item_id, &list, quote, channel)?;

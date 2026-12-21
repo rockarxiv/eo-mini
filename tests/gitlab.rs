@@ -119,13 +119,15 @@ fn a_delivery_item_goes_through_its_merge_request_to_the_merge() {
     assert_ne!(pushed, pushed2);
 
     // The pipeline passes: the person is asked once who reviews, and the
-    // reviewer is added to the MR by username.
-    let rev = gl.add_member("rev", DEVELOPER);
+    // reviewer is added to the MR by username, dots and all.
+    let rev = gl.add_member("rev.one", DEVELOPER);
     gl.status(&pushed2, "test", "success", false, "ok");
     run_now(&engine, &key, "watch");
     wait_for_step(&engine, &key, "choose-reviewers");
     let d = decision(&engine, &key);
-    engine.decide(&d, "reviewers", Some("rev"), "cli").unwrap();
+    engine
+        .decide(&d, "reviewers", Some("@rev.one"), "cli")
+        .unwrap();
     wait_for_step(&engine, &key, "watch-pr");
     assert_eq!(gl.mr(1)["reviewer_ids"], json!([rev]));
     run_now(&engine, &key, "watch");
@@ -145,9 +147,9 @@ fn a_delivery_item_goes_through_its_merge_request_to_the_merge() {
     assert!(n[0].to_string().contains("outsider"), "{n:?}");
 
     // A member requests changes and leaves a note on the diff: a plan.
-    gl.system_note(1, "rev", "requested changes");
-    let inline = gl.diff_note(1, "rev", "Say hello to the world here.", "hello.txt", 1);
-    let general = gl.comment(1, "rev", "Why a text file?");
+    gl.system_note(1, "rev.one", "requested changes");
+    let inline = gl.diff_note(1, "rev.one", "Say hello to the world here.", "hello.txt", 1);
+    let general = gl.comment(1, "rev.one", "Why a text file?");
     run_now(&engine, &key, "watch");
     wait_for_step(&engine, &key, "plan-replies");
     let (_, result, payload) = latest(&engine, &key);
@@ -245,7 +247,7 @@ fn a_delivery_item_goes_through_its_merge_request_to_the_merge() {
     let answer = &mine[1];
     assert_ne!(answer.0, discussion);
     let body = answer.1["body"].as_str().unwrap();
-    assert!(body.starts_with("@rev"), "{body}");
+    assert!(body.starts_with("@rev.one "), "{body}");
     assert!(body.contains(&format!("#note_{general}")), "{body}");
     assert!(
         body.contains("It's the smallest thing to greet with."),
