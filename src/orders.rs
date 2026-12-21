@@ -164,6 +164,38 @@ impl Host {
         }
     }
 
+    /// How to send an earlier lap's worker its next order: on Claude Code
+    /// `SendMessage` resumes a finished subagent with its whole conversation;
+    /// on Codex a new message to the agent starts another turn on its thread.
+    fn continue_rule_for(self, worker: &str) -> String {
+        match self {
+            Host::ClaudeCode | Host::ClaudePlugin => format!(
+                "Send that subagent continue.prompt, word for word, with the SendMessage tool, `to` set to {worker} (load SendMessage with ToolSearch first if it isn't loaded). It carries on in the background with everything it learned on the earlier lap; wait for its completion notification, as for a spawn."
+            ),
+            Host::Codex | Host::CodexAgents => format!(
+                "Send that agent continue.prompt, word for word, as a new message: send_input with id {worker} (if it was closed, call resume_agent with that id first), or followup_task with target {worker} where your agents are addressed by path. It carries on with everything it learned on the earlier lap. Wait for it to finish."
+            ),
+            Host::Other => format!(
+                "If your host can send a finished subagent a new message, send {worker} continue.prompt, word for word, and wait for it to finish."
+            ),
+        }
+    }
+
+    /// What `release` should carry so the next lap can find this worker.
+    fn worker_id_rule(self) -> &'static str {
+        match self {
+            Host::ClaudeCode | Host::ClaudePlugin => {
+                "When you call release, pass worker_id: the agent id Claude Code gave this subagent (the agentId in the Agent tool's result or its completion notification), so the item's next lap can carry on with the same worker."
+            }
+            Host::Codex | Host::CodexAgents => {
+                "When you call release, pass worker_id: the id spawn_agent returned for this agent (its path, where agents are addressed by path), so the item's next lap can carry on with the same worker. Don't close the agent: the next lap may need it. If a spawn is refused because too many agents are open, close the implementers of items that have ended, then spawn again."
+            }
+            Host::Other => {
+                "When you call release, pass worker_id: your host's id for this worker, if it has one, so the item's next lap can carry on with the same worker."
+            }
+        }
+    }
+
     fn waiting_rule(self) -> &'static str {
         match self {
             Host::Codex | Host::CodexAgents => {
@@ -289,6 +321,57 @@ fn worker_prompt(role: &str, tok: &str) -> String {
     };
     format!(
         "You are working EO Mini order {tok}. Call the eom MCP server's brief tool with order_token \"{tok}\" first. {work} Finish by calling its submit tool with the same token. If you can't go on without the person, call its ask tool with the token and your question instead."
+    )
+}
+
+/// The roles whose worker carries on across an item's laps when the host can
+/// continue it: the implementer keeps what it learned about the change (EO
+/// keeps one implementer thread per item). A reviewer starts fresh each time,
+/// for a fresh read.
+pub const CONTINUED_ROLES: &[&str] = &["implementer"];
+
+/// The longest `worker_id` EO Mini keeps.
+const WORKER_ID_MAX: usize = 200;
+
+/// A host's id for a worker, as the driver reports it on `release`: checked
+/// before it is stored, since it goes back into a rule.
+pub fn check_worker_id(id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("worker_id is empty; leave it out if the host gave the worker no id");
+    }
+    if id.len() > WORKER_ID_MAX {
+        bail!(
+            "worker_id is longer than {WORKER_ID_MAX} characters; pass the id the host gave the worker"
+        );
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@'))
+    {
+        bail!(
+            "worker_id may hold only letters, digits and - _ . : / @; pass the id the host gave the worker"
+        );
+    }
+    Ok(id.to_string())
+}
+
+/// What the driver says of the worker when it releases an order.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerReport {
+    /// The host's id for the worker that held the order.
+    pub id: Option<String>,
+    /// It carried on from an earlier lap (true) or was spawned fresh (false).
+    pub continued: Option<bool>,
+}
+
+fn continue_prompt(role: &str, tok: &str, from: &str) -> String {
+    format!(
+        "There's a new EO Mini order for the item you worked on as order {from}: {tok}. That earlier token has ended; use only {tok} from now on. Call the eom MCP server's brief tool with order_token \"{tok}\" first: it says why the item came back to you. {}",
+        worker_prompt(role, tok)
+            .split_once(" first. ")
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default()
     )
 }
 
@@ -930,7 +1013,7 @@ impl Engine {
             )
             .optional()?;
         if let Some(order) = open {
-            return self.lease(&order, driver, opts.host, now);
+            return self.lease(&order, driver, opts.host, opts.watcher, now);
         }
         // 2. A question the driver hasn't put to the person yet. The
         // scheduled tick never asks; it reports questions among its items.
@@ -1307,7 +1390,14 @@ impl Engine {
         }))
     }
 
-    fn lease(&self, order: &Order, driver: &str, host: Host, now: i64) -> Result<Value> {
+    fn lease(
+        &self,
+        order: &Order,
+        driver: &str,
+        host: Host,
+        watcher: bool,
+        now: i64,
+    ) -> Result<Value> {
         let generation = order.generation + 1;
         let replaces = (order.generation > 0).then(|| token(&order.token_id, order.generation));
         // Who held the order before: only this driver's own worker can still
@@ -1386,14 +1476,56 @@ impl Engine {
         if let Some(m) = &model {
             rule = format!("{rule} {}", host.model_rule(m, &role));
         }
+        self.conn().execute(
+            "UPDATE leases SET agent = ?1, model = ?2 WHERE order_id = ?3 AND generation = ?4",
+            params![agent, model, order.id, generation],
+        )?;
+        let carry_on = CONTINUED_ROLES.contains(&role.as_str());
+        let earlier = if carry_on && !watcher && !self.is_watcher(driver)? {
+            self.earlier_worker(
+                &item,
+                &ir,
+                order,
+                generation,
+                &role,
+                driver,
+                &agent,
+                model.as_deref(),
+            )?
+        } else {
+            None
+        };
         if let Some(r) = replaces
             .as_ref()
             .filter(|_| previous.as_deref() == Some(driver))
+            .filter(|_| earlier.is_none())
         {
             rule = format!(
                 "If the worker for {r} is still running, stop it first. Then {}",
                 lowercase_first(&rule)
             );
+        }
+        if carry_on {
+            rule = format!("{rule} {}", host.worker_id_rule());
+        }
+        let continued = earlier.as_ref().map(|(worker, from)| {
+            json!({
+                "worker_id": worker,
+                "from_order": from,
+                "prompt": continue_prompt(&role, &tok, from),
+            })
+        });
+        if let Some((worker, from)) = &earlier {
+            rule = format!(
+                "This item's {role} from its last lap ({from}) was worker {worker}. {} Only if that fails (the host has no way to message it, refuses, or says the worker is gone or was stopped), do this instead: {} Either way, call release with this order's token once the worker has finished, with worker_id set to the id of the worker that did it and continued set to true if {worker} carried on, false if you spawned a fresh one.",
+                host.continue_rule_for(worker),
+                lowercase_first(&rule)
+            );
+            self.event(
+                Some(order.item_id),
+                "worker_continue_offered",
+                json!({ "order": tok, "worker_id": worker, "from_order": from }),
+            )?;
         }
         let mut v = json!({
             "kind": "spawn_subagent",
@@ -1412,7 +1544,82 @@ impl Engine {
         if let Some(r) = replaces {
             v["replaces"] = json!(r);
         }
+        if let Some(c) = continued {
+            v["continue"] = c;
+        }
         Ok(v)
+    }
+
+    /// The worker of this item's last lap in `role`, when this driver can
+    /// carry on with it: its newest earlier lease in that role went to this
+    /// driver, ended because the worker submitted, asked or was released,
+    /// was reported with a worker id, and was for the same agent and model.
+    /// Anything else, and the driver spawns a fresh worker as before.
+    #[allow(clippy::too_many_arguments)]
+    fn earlier_worker(
+        &self,
+        item: &Item,
+        ir: &crate::engine::ItemRules,
+        order: &Order,
+        generation: i64,
+        role: &str,
+        driver: &str,
+        agent: &str,
+        model: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        type Row = (
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT o.id, o.token_id, o.step, l.generation, l.driver_id, l.end_reason,
+                        l.worker_id, l.agent, l.model
+                 FROM leases l JOIN orders o ON o.id = l.order_id
+                 WHERE o.item_id = ?1 AND NOT (o.id = ?2 AND l.generation = ?3)
+                 ORDER BY o.id DESC, l.generation DESC",
+            )?;
+            stmt.query_map(params![item.id, order.id, generation], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let role_of = |step: &str| {
+            ir.pipeline
+                .step(step)
+                .and_then(|s| s.role.clone())
+                .unwrap_or_else(|| "implementer".into())
+        };
+        let Some((_, token_id, _, lap, by, why, worker, was_agent, was_model)) = rows
+            .into_iter()
+            .find(|(_, _, step, ..)| role_of(step) == role)
+        else {
+            return Ok(None);
+        };
+        let ended_well = matches!(why.as_deref(), Some("submitted" | "asked" | "released"));
+        let same =
+            by == driver && was_agent.as_deref() == Some(agent) && was_model.as_deref() == model;
+        Ok(match worker {
+            Some(w) if ended_well && same => Some((w, token(&token_id, lap))),
+            _ => None,
+        })
     }
 
     // ---- the worker's calls --------------------------------------------------
@@ -2115,11 +2322,41 @@ impl Engine {
     /// `release`: gives an order back. Harmless on an order that already
     /// ended. Deferred while its worker may still be at work.
     pub fn release(&self, tok: &str, reason: Option<&str>) -> Result<Value> {
+        self.release_with(tok, reason, &WorkerReport::default())
+    }
+
+    /// `release`, with what the driver says of the worker: its host id is
+    /// kept on the lease whatever state the order is in, so the item's next
+    /// lap can carry on with it (`CONTINUED_ROLES`).
+    pub fn release_with(
+        &self,
+        tok: &str,
+        reason: Option<&str>,
+        worker: &WorkerReport,
+    ) -> Result<Value> {
         let now = self.now();
         let (token_id, generation) = parse_token(tok)?;
+        let worker_id = worker.id.as_deref().map(check_worker_id).transpose()?;
         let order = self
             .order_by_token(&token_id)?
             .ok_or_else(|| anyhow!("there's no order {tok}"))?;
+        if worker_id.is_some() || worker.continued.is_some() {
+            self.tx(|| {
+                let n = self.conn().execute(
+                    "UPDATE leases SET worker_id = COALESCE(?1, worker_id), continued = COALESCE(?2, continued)
+                     WHERE order_id = ?3 AND generation = ?4",
+                    params![worker_id, worker.continued.map(i64::from), order.id, generation],
+                )?;
+                if n > 0 {
+                    self.event(
+                        Some(order.item_id),
+                        "worker_reported",
+                        json!({ "order": tok, "worker_id": worker_id, "continued": worker.continued }),
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
         let item = self.item_by_id(order.item_id)?;
         let nothing = |message: String| json!({ "status": "nothing_to_do", "item": item.key, "order": tok, "message": message, "rule": "Call next." });
         if generation < order.generation {

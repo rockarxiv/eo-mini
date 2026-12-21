@@ -351,6 +351,10 @@ pub struct AskParams {
     pub question: String,
 }
 
+fn eom_worker(id: Option<String>, continued: Option<bool>) -> crate::orders::WorkerReport {
+    crate::orders::WorkerReport { id, continued }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReleaseParams {
     /// The token of the order to give back, like t_ab12cd34ef56.1.
@@ -358,6 +362,12 @@ pub struct ReleaseParams {
     /// Why, in a few words, like "worker finished without submitting".
     #[serde(default)]
     pub reason: Option<String>,
+    /// The host's id for the worker that held the order (Claude Code's agentId, the id Codex's spawn_agent returned), so the item's next lap can carry on with the same worker.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    /// True if the worker carried on from an earlier lap as `next`'s `continue` said, false if you spawned it fresh.
+    #[serde(default)]
+    pub continued: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1606,7 +1616,7 @@ impl Server {
 
     #[tool(
         name = "release",
-        description = "Give an order back once its worker has finished without submitting or asking, or never started. While the worker may still be at work, EO Mini waits until it has been quiet for 3 minutes.",
+        description = "Give an order back once its worker has finished (whether it submitted, asked or neither), or never started. While the worker may still be at work, EO Mini waits until it has been quiet for 3 minutes. Pass worker_id, the host's id for the worker, so the item's next lap can carry on with it.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1618,7 +1628,11 @@ impl Server {
         Parameters(p): Parameters<ReleaseParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_engine("release", None, move |_, engine| {
-            engine.release(&p.order_token, p.reason.as_deref())
+            engine.release_with(
+                &p.order_token,
+                p.reason.as_deref(),
+                &eom_worker(p.worker_id, p.continued),
+            )
         })
         .await
     }
