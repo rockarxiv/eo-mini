@@ -190,10 +190,10 @@ pub struct NextOpts<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct Order {
+pub(crate) struct Order {
     id: i64,
     token_id: String,
-    item_id: i64,
+    pub(crate) item_id: i64,
     step: String,
     entry_id: Option<i64>,
     state: String,
@@ -1419,7 +1419,7 @@ impl Engine {
 
     /// Checks a worker's token and records its call: the lease is renewed, and
     /// a deferred release is called off. Runs inside a transaction.
-    fn worker_call(&self, tok: &str, now: i64) -> Result<Order> {
+    pub(crate) fn worker_call(&self, tok: &str, now: i64) -> Result<Order> {
         let (token_id, generation) = parse_token(tok)?;
         let order = self
             .order_by_token(&token_id)?
@@ -1632,7 +1632,7 @@ impl Engine {
             "results": action.results,
             "result_field": action.result_field,
             "answer_schema": action.schema,
-            "rules": "Use only brief, item_detail, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat while you wait for them; an order that hears nothing for two hours is given to someone else. Call submit or ask only when nothing you started is still running: wait for every background command, test run, subagent or other process to finish, or stop it, and read its result first. Your order ends when you submit, so anything still running after that is cut off unseen.",
+            "rules": "Use only brief, item_detail, attachment_read, heartbeat, ask and submit, and only with this token. Run long commands in the background and call heartbeat while you wait for them; an order that hears nothing for two hours is given to someone else. Call submit or ask only when nothing you started is still running: wait for every background command, test run, subagent or other process to finish, or stop it, and read its result first. Your order ends when you submit, so anything still running after that is cut off unseen.",
         });
         // An action file written before `{{history}}` existed still gets
         // the item's history, beside its instructions.
@@ -1646,13 +1646,16 @@ impl Engine {
         if !edits.is_empty() {
             brief["item_edits"] = json!({
                 "edits": edits,
-                "rule": "The person changed this item's title or body after it was filed, in their own words below. The title and body in these instructions are the current ones: work to them, not to an earlier version you may see in the item's history.",
+                "rule": "The person changed this item's title, body or files after it was filed, in their own words below. The title and body in these instructions are the current ones, and attachments lists every file: work to them, not to an earlier version you may see in the item's history.",
             });
         }
         // The role's extras, as `next` reads them (no role is the implementer).
         let role = step.role.as_deref().unwrap_or("implementer");
         if let Some(e) = crate::agents::for_role(&self.project.config, role) {
             brief["agent_extras"] = crate::agents::brief_part(e);
+        }
+        if let Some(files) = self.brief_attachments(item.id)? {
+            brief["attachments"] = files;
         }
         if !notes.is_empty() {
             brief["person_notes"] = json!({

@@ -199,6 +199,10 @@ A project becomes a record in EO Mini's database with its repositories, as in EO
 
 One slice, as in §16: the optional minimal UI. It was phase 6 until December 13.
 
+## Later additions
+
+**Item attachments (December 21, 2026).** `item_create` takes `attachments` and `item_update` `add_attachments`: files given by path, as text or as base64, copied into the store (schema 18). Briefs and `item_detail` list them, and workers read them with `attachment_read` (plan §6, §9). `src/attachments.rs`; tests in `tests/attachments.rs`.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.
