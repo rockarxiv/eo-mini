@@ -41,7 +41,7 @@ pub const TICK_EVERY: Duration = Duration::from_secs(5);
 const INSTRUCTIONS: &str = "EO Mini runs work items through the project's pipeline (eom/pipelines/). \
 Create an item with item_create, then call next and do what its answer says, following its rule, until it says idle or tells you to stop. \
 next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
-Workers use brief, submit, ask and heartbeat with the order token in their prompt. \
+Workers use brief, attachment_read, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
 Follow items with item_detail or project_status, find older ones with item_list and read a long history with item_timeline. \
@@ -92,6 +92,79 @@ pub struct ItemCreateParams {
     /// The tests this item's checks run, picked by you from the repository's test profiles (item_preview lists them): one or more names, run in place of the whole suite. "none" runs no tests (a change to docs or comments only); "all", or leaving this out, runs the whole suite. CI still runs everything on the pull request.
     #[serde(default)]
     pub test_profiles: Vec<String>,
+    /// Files the person gave for this work (screenshots, logs, specs), copied into EO Mini now; its workers read them with attachment_read. At most 8, 20 MiB each.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentParam>,
+}
+
+/// One file to attach: a file on disk (`path`), or text or bytes given here.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AttachmentParam {
+    /// A file to copy, by absolute path or relative to the folder this session started in.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The file's content as text, such as a log or an error the person pasted. Needs name.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The file's bytes, base64-encoded, such as a picture you have only in memory. Needs name.
+    #[serde(default)]
+    pub base64: Option<String>,
+    /// The name it's kept under, like screenshot.png; its type comes from the name. Defaults to the file's own name for path.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Reads the files a call attaches, from disk or from the call.
+fn read_attachments(
+    start: &Path,
+    list: Vec<AttachmentParam>,
+) -> Result<Vec<crate::attachments::NewAttachment>> {
+    use crate::attachments::NewAttachment;
+    if list.len() > crate::attachments::MAX_PER_CALL {
+        anyhow::bail!(
+            "{} files were given, and one call may attach at most {}; attach the rest with item_update",
+            list.len(),
+            crate::attachments::MAX_PER_CALL
+        );
+    }
+    list.into_iter()
+        .map(|a| {
+            let named = |what: &str| -> Result<String> {
+                a.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "an attachment given as {what} needs a name, like build.log"
+                        )
+                    })
+            };
+            match (&a.path, &a.text, &a.base64) {
+                (Some(path), None, None) => {
+                    let path = Path::new(path.trim());
+                    let path = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        start.join(path)
+                    };
+                    NewAttachment::from_path(&path, a.name.as_deref())
+                }
+                (None, Some(text), None) => Ok(NewAttachment {
+                    name: named("text")?,
+                    content: text.clone().into_bytes(),
+                }),
+                (None, None, Some(b64)) => {
+                    let name = named("base64")?;
+                    let content = crate::attachments::unbase64(b64)
+                        .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+                    Ok(NewAttachment { name, content })
+                }
+                _ => anyhow::bail!("give each attachment exactly one of path, text or base64"),
+            }
+        })
+        .collect()
 }
 
 /// One item another waits on.
@@ -319,6 +392,9 @@ pub struct ItemUpdateParams {
     /// The test profiles its checks run, as in item_create; [] goes back to the whole suite. Any time before it ends; the next check and brief use them.
     #[serde(default)]
     pub test_profiles: Option<Vec<String>>,
+    /// Files to add, as in item_create's attachments; the ones it has stay. Like the title and body, until it ends, but not while a worker holds an order on it or it's in review.
+    #[serde(default)]
+    pub add_attachments: Vec<AttachmentParam>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -333,6 +409,20 @@ pub struct PauseParams {
 pub struct TokenParams {
     /// The order token from your prompt, like t_ab12cd34ef56.1.
     pub order_token: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AttachmentReadParams {
+    /// The order token from your prompt, like t_ab12cd34ef56.1.
+    pub order_token: String,
+    /// The file's id from the brief's attachments, like a_ab12cd34ef56, or its name.
+    pub attachment: String,
+    /// For text and other files, the byte to start from: the next_offset of the page before. Default 0.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// For text and other files, how many bytes to give back, up to 262144. Default 65536.
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -351,6 +441,10 @@ pub struct AskParams {
     pub question: String,
 }
 
+fn eom_worker(id: Option<String>, continued: Option<bool>) -> crate::orders::WorkerReport {
+    crate::orders::WorkerReport { id, continued }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReleaseParams {
     /// The token of the order to give back, like t_ab12cd34ef56.1.
@@ -358,6 +452,12 @@ pub struct ReleaseParams {
     /// Why, in a few words, like "worker finished without submitting".
     #[serde(default)]
     pub reason: Option<String>,
+    /// The host's id for the worker that held the order (Claude Code's agentId, the id Codex's spawn_agent returned), so the item's next lap can carry on with the same worker.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    /// True if the worker carried on from an earlier lap as `next`'s `continue` said, false if you spawned it fresh.
+    #[serde(default)]
+    pub continued: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1061,7 +1161,7 @@ impl Server {
 
     #[tool(
         name = "item_create",
-        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out).",
+        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. attachments copies files the person gave (screenshots, logs, specs) onto it for its workers. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out).",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
@@ -1074,6 +1174,7 @@ impl Server {
         meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
         self.with_engine("item_create", Some(meta), move |me, engine| {
+            let attachments = read_attachments(&me.start, p.attachments)?;
             let driver = me.driver_id(engine).ok();
             let (blocked_by, blocker_steps) = blocker_gates(p.blocked_by)?;
             let created = engine.create_item(&NewItem {
@@ -1089,6 +1190,7 @@ impl Server {
                 ticket: p.ticket,
                 base_branch: p.base_branch,
                 test_profiles: p.test_profiles,
+                attachments,
             })?;
             Ok(serde_json::to_value(created)?)
         })
@@ -1417,7 +1519,7 @@ impl Server {
 
     #[tool(
         name = "item_update",
-        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\"). Its title and body can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles can change until it ends. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
+        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\", \"add this screenshot to EOM-12\"). Its title and body, and files added with add_attachments, can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles can change until it ends. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1429,7 +1531,8 @@ impl Server {
         Parameters(p): Parameters<ItemUpdateParams>,
         meta: RequestMetaObject,
     ) -> Result<CallToolResult, McpError> {
-        self.with_engine("item_update", Some(meta), move |_, engine| {
+        self.with_engine("item_update", Some(meta), move |me, engine| {
+            let add_attachments = read_attachments(&me.start, p.add_attachments)?;
             let (add_blocked_by, blocker_steps) = blocker_gates(p.add_blocked_by)?;
             engine.edit_item(
                 &p.item,
@@ -1443,6 +1546,7 @@ impl Server {
                     ticket: p.ticket,
                     base_branch: p.base_branch,
                     test_profiles: p.test_profiles,
+                    add_attachments,
                 },
                 &p.quote,
                 "mcp",
@@ -1586,6 +1690,35 @@ impl Server {
     }
 
     #[tool(
+        name = "attachment_read",
+        description = "For a worker: read one of your item's attached files (a screenshot, log or spec), by the id the brief lists. A picture comes back as an image; text, and any other file as base64, a page at a time, with next_offset while more is left.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn attachment_read(
+        &self,
+        Parameters(p): Parameters<AttachmentReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let engine = me.engine()?;
+            me.note_call(&engine, "attachment_read", None);
+            engine.attachment_read(&p.order_token, &p.attachment, p.offset, p.limit)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("the call stopped: {e}"), None))?;
+        match out {
+            Ok(read) => {
+                let mut r = CallToolResult::structured(read.meta);
+                if let Some((data, mime)) = read.image {
+                    r.content.push(rmcp::model::ContentBlock::image(data, mime));
+                }
+                Ok(r)
+            }
+            Err(e) => result(Err(e)),
+        }
+    }
+
+    #[tool(
         name = "heartbeat",
         description = "For a worker: say you're still at work on a long step. Any call with your token does this; an order that hears nothing for two hours goes to someone else.",
         annotations(
@@ -1606,7 +1739,7 @@ impl Server {
 
     #[tool(
         name = "release",
-        description = "Give an order back once its worker has finished without submitting or asking, or never started. While the worker may still be at work, EO Mini waits until it has been quiet for 3 minutes.",
+        description = "Give an order back once its worker has finished (whether it submitted, asked or neither), or never started. While the worker may still be at work, EO Mini waits until it has been quiet for 3 minutes. Pass worker_id, the host's id for the worker, so the item's next lap can carry on with it.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1618,7 +1751,11 @@ impl Server {
         Parameters(p): Parameters<ReleaseParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_engine("release", None, move |_, engine| {
-            engine.release(&p.order_token, p.reason.as_deref())
+            engine.release_with(
+                &p.order_token,
+                p.reason.as_deref(),
+                &eom_worker(p.worker_id, p.continued),
+            )
         })
         .await
     }

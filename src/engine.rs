@@ -203,6 +203,8 @@ pub struct NewItem {
     /// The test profiles its checks and its implementer run, picked by the
     /// agent filing it; none for the whole suite (`crate::profiles`).
     pub test_profiles: Vec<String>,
+    /// Files to attach (`crate::attachments`), already read.
+    pub attachments: Vec<crate::attachments::NewAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,6 +226,9 @@ pub struct Created {
     /// The test profiles it runs, when it picked any; else the whole suite.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_profiles: Option<Vec<String>>,
+    /// The files attached to it, without their bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::AttachmentView>,
     /// False when `request_id` matched an item made earlier.
     pub created: bool,
     pub pipeline: String,
@@ -292,6 +297,8 @@ pub struct Detail {
     /// plan step and they approved one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<ApprovedPlan>,
+    /// The files attached to it, without their bytes.
+    pub attachments: Vec<crate::attachments::AttachmentView>,
 }
 
 /// A plan the driver wrote and the person approved (the `plan` action).
@@ -739,6 +746,7 @@ impl Engine {
             branch_prefix: None,
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
+            attachments: self.attachments(item.id)?,
             key: key.to_string(),
             created: false,
             pipeline: item.pipeline,
@@ -760,6 +768,7 @@ impl Engine {
         if title.chars().count() > 200 || title.contains('\n') {
             bail!("the title must be one line of at most 200 characters; put the rest in the body");
         }
+        crate::attachments::check_new(&new.attachments, &[])?;
         let mut blockers: Vec<(Item, Option<String>)> = Vec::new();
         for k in &new.blocked_by {
             let k = k.trim();
@@ -978,6 +987,7 @@ impl Engine {
                     ],
                 )?;
             }
+            let attached = self.insert_attachments(id, &new.attachments, "item_create")?;
             let mut waiting = self.store.open_gates(id)?;
             waiting.extend(self.failed_blockers(id)?);
             self.event(
@@ -995,6 +1005,7 @@ impl Engine {
                     "base_commit": base_commit,
                     "rules_from": rules_from,
                     "driver": new.driver_id,
+                    "attachments": attached,
                 }),
             )?;
             if waiting.is_empty() {
@@ -1028,6 +1039,7 @@ impl Engine {
             branch_prefix: Some(branch_prefix),
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
+            attachments: self.attachments(item.id)?,
             key,
             created: true,
             pipeline: name,
@@ -3232,6 +3244,7 @@ impl Engine {
         let plan = self.approved_plan(item.id)?;
         Ok(Detail {
             waiting_on: self.waiting_on(&item)?,
+            attachments: self.attachments(item.id)?,
             item,
             entries,
             decisions,
