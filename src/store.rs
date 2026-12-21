@@ -107,6 +107,13 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V17,
     },
+    // The worker each lease went to, so an item's next lap can carry on
+    // with the same implementer. An older binary ignores them and spawns a
+    // fresh worker every lap, as it always did.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V18,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -331,6 +338,17 @@ CREATE TABLE outbox (
 /// `stacked_on` the blocker whose branch the item was cut from.
 /// The test profiles an item picked (`crate::profiles`), as a JSON list;
 /// none for the whole suite.
+/// Per lease: the agent EO Mini named and the model it asked for, the
+/// host's own id for the worker the driver ran (`release`'s `worker_id`),
+/// and whether that worker carried on from an earlier lap (1) or was
+/// spawned fresh (0).
+const SCHEMA_V18: &str = r#"
+ALTER TABLE leases ADD COLUMN agent TEXT;
+ALTER TABLE leases ADD COLUMN model TEXT;
+ALTER TABLE leases ADD COLUMN worker_id TEXT;
+ALTER TABLE leases ADD COLUMN continued INTEGER;
+"#;
+
 const SCHEMA_V17: &str = r#"
 ALTER TABLE items ADD COLUMN test_profiles TEXT;
 "#;
