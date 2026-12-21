@@ -38,6 +38,9 @@ enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Height(u32),
+    /// Every [`TICK`], from a thread of its own: the event loop's own timer
+    /// (`ControlFlow::WaitUntil`) stops waking it on Linux's GTK loop.
+    Tick,
 }
 
 struct State {
@@ -93,6 +96,15 @@ fn main() {
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let _ = p.send_event(UserEvent::Menu(e));
         })));
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(TICK);
+                if p.send_event(UserEvent::Tick).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     let theme = Theme::native();
@@ -134,7 +146,9 @@ fn main() {
     let mut tray: Option<TrayIcon> = None;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + TICK);
+        if *control_flow != ControlFlow::Exit {
+            *control_flow = ControlFlow::Wait;
+        }
         match event {
             Event::NewEvents(StartCause::Init) => {
                 if !state.windowed {
@@ -165,7 +179,7 @@ fn main() {
                 }
                 refresh(&mut state, &webview, tray.as_ref());
             }
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+            Event::UserEvent(UserEvent::Tick) => {
                 if state.read_at.is_none_or(|t| t.elapsed() >= READ_EVERY) {
                     refresh(&mut state, &webview, tray.as_ref());
                 } else if state.visible {
