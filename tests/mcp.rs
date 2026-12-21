@@ -419,7 +419,36 @@ fn item_detail_and_project_status_only_read() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Its runner goes on to tick after the job has ended (that tick is what
+    // would start a blocked item), so wait for the runner itself to exit,
+    // not for a fixed moment, which a slow machine can outlast.
+    let runners: Vec<(i64, Option<i64>)> = {
+        let conn = engine.store.conn();
+        let mut st = conn
+            .prepare(
+                "SELECT pid, pid_start_time FROM jobs
+                 WHERE item_id = (SELECT id FROM items WHERE key = ?1) AND pid IS NOT NULL",
+            )
+            .unwrap();
+        st.query_map([&first], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(
+        !runners.is_empty(),
+        "the first job's runner wasn't recorded"
+    );
+    while runners
+        .iter()
+        .any(|(pid, start)| eom::proc::alive(*pid as u32, *start))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first job's runner never exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let key = new("Add a farewell", vec![first.clone()]);
     // The blocker ends; the next tick would start the blocked item.
     engine
