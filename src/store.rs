@@ -114,6 +114,12 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V18,
     },
+    // Files attached to items. An older binary ignores them: its workers
+    // aren't shown the files, which they never were.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V19,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -327,6 +333,26 @@ CREATE TABLE outbox (
     created_at   INTEGER NOT NULL,
     sent_at      INTEGER
 ) STRICT;
+"#;
+
+/// Files attached to an item (`crate::attachments`): screenshots, logs,
+/// specs, with their bytes.
+const SCHEMA_V19: &str = r#"
+-- One row per file. `added_with` is `item_create` when the file came with
+-- the item, `item_update` when the person added it later (that edit's
+-- `item_edited` event holds their words).
+CREATE TABLE attachments (
+    id         TEXT PRIMARY KEY,
+    item_id    INTEGER NOT NULL,
+    name       TEXT NOT NULL,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    content    BLOB NOT NULL,
+    added_at   INTEGER NOT NULL,
+    added_with TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
 "#;
 
 /// What the person was shown at each decision: the question EO Mini gave the

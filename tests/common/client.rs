@@ -36,13 +36,24 @@ impl Client {
     /// Starts `cmd`, which serves MCP, in `dir`.
     pub fn spawn(mut cmd: Command, dir: &Path, client_name: &str) -> Client {
         shared();
-        let mut child = cmd
-            .current_dir(dir)
+        cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        // A test that has just copied a binary can't start it while another
+        // test's process, forked meanwhile, still holds the copy open for
+        // writing until it execs (Linux answers "Text file busy"); that
+        // ends within moments.
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                other => break other.unwrap(),
+            }
+        };
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = channel();
