@@ -201,7 +201,7 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 ## Later additions
 
-**Item attachments (December 21, 2026).** `item_create` takes `attachments` and `item_update` `add_attachments`: files given by path, as text or as base64, copied into the store (schema 18). Briefs and `item_detail` list them, and workers read them with `attachment_read` (plan §6, §9). `src/attachments.rs`; tests in `tests/attachments.rs`.
+**Item attachments (December 21, 2026).** `item_create` takes `attachments` and `item_update` `add_attachments`: files given by path, as text or as base64, copied into the store (schema 19). Briefs and `item_detail` list them, and workers read them with `attachment_read` (plan §6, §9). `src/attachments.rs`; tests in `tests/attachments.rs`.
 
 ## Backlog
 
