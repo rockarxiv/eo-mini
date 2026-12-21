@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use common::*;
 use eom::engine::{Engine, NewItem};
-use eom::orders::{Host, LEASE_MS, NextOpts, QUIET_MS};
+use eom::orders::{Host, LEASE_MS, NextOpts, QUIET_MS, WorkerReport};
 use eom::{ids, jobs, proc};
 
 /// A fake host session: a process that stands in for the agent session, so
@@ -33,13 +33,17 @@ impl Driver {
     }
 
     fn next_opts(&self, engine: &Engine, item: Option<&str>, force: bool) -> Value {
+        self.next_on(engine, item, force, Host::ClaudeCode)
+    }
+
+    fn next_on(&self, engine: &Engine, item: Option<&str>, force: bool, host: Host) -> Value {
         let v = engine
             .next(
                 &self.id,
                 &NextOpts {
                     item,
                     force,
-                    host: Host::ClaudeCode,
+                    host,
                     watcher: false,
                 },
             )
@@ -756,4 +760,193 @@ fn the_implementer_runs_only_the_tests_near_its_change() {
         .unwrap()
         .to_string();
     assert!(text.contains("names no test command"), "{text}");
+}
+
+// ---------------------------------------------------------------- the same implementer across laps
+
+fn changes() -> Value {
+    json!({ "result": "changes_requested", "summary": "Not yet.", "changes": ["Rename the flag"] })
+}
+
+fn worker(id: &str, continued: Option<bool>) -> WorkerReport {
+    WorkerReport {
+        id: Some(id.into()),
+        continued,
+    }
+}
+
+/// Implement, release with `id`, review asks for changes: the item is back
+/// at implement with its second order not yet leased.
+fn first_lap(engine: &Engine, d: &Driver, key: &str, id: Option<&str>) -> String {
+    let v = d.next(engine);
+    let t1 = spawned(&v, key, "implement");
+    assert!(v.get("continue").is_none(), "{v}");
+    assert!(
+        v["rule"].as_str().unwrap().contains("pass worker_id"),
+        "{v}"
+    );
+    engine.submit(&t1, &done()).unwrap();
+    // The driver releases once the worker's completion notification comes,
+    // after it submitted: harmless, and it carries the worker's id.
+    let report = id.map(|i| worker(i, Some(false))).unwrap_or_default();
+    let r = engine.release_with(&t1, None, &report).unwrap();
+    assert_eq!(r["status"], "nothing_to_do", "{r}");
+    let v = d.next(engine);
+    let t2 = spawned(&v, key, "review");
+    // A reviewer starts fresh every time, and isn't asked for an id.
+    assert!(v.get("continue").is_none(), "{v}");
+    assert!(!v["rule"].as_str().unwrap().contains("worker_id"), "{v}");
+    engine.submit(&t2, &changes()).unwrap();
+    engine
+        .release_with(&t2, None, &worker("rev-1", None))
+        .unwrap();
+    t1
+}
+
+#[test]
+fn the_next_lap_carries_on_with_the_same_implementer() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "Add a flag");
+    let t1 = first_lap(&engine, &d, &key, Some("a1b2c3d4"));
+
+    let v = d.next(&engine);
+    let t3 = spawned(&v, &key, "implement");
+    assert_eq!(v["continue"]["worker_id"], "a1b2c3d4", "{v}");
+    assert_eq!(v["continue"]["from_order"], t1.as_str(), "{v}");
+    let prompt = v["continue"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(&t3) && prompt.contains(&t1), "{prompt}");
+    assert!(prompt.contains("brief tool"), "{prompt}");
+    assert!(prompt.contains("Don't commit"), "{prompt}");
+    // The fresh prompt stays as it was, for the fallback.
+    assert!(!v["prompt"].as_str().unwrap().contains(&t1), "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(rule.contains("SendMessage"), "{rule}");
+    assert!(rule.contains("`to` set to a1b2c3d4"), "{rule}");
+    assert!(rule.contains("Only if that fails"), "{rule}");
+    assert!(rule.contains("spawn a general-purpose subagent"), "{rule}");
+    assert!(rule.contains("continued set to true"), "{rule}");
+
+    // The brief says why it's back, as for a fresh worker.
+    let b = engine.brief(&t3).unwrap();
+    assert_eq!(b["entry"]["kind"], "changes_requested");
+    engine.submit(&t3, &done()).unwrap();
+    engine
+        .release_with(&t3, None, &worker("a1b2c3d4", Some(true)))
+        .unwrap();
+    let events = engine.store.events(Some(&key)).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    assert!(kinds.contains(&"worker_continue_offered"), "{kinds:?}");
+    assert!(kinds.contains(&"worker_reported"), "{kinds:?}");
+    let reported: i64 = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE worker_id = 'a1b2c3d4' AND continued = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reported, 1);
+}
+
+#[test]
+fn without_a_worker_id_every_lap_spawns_fresh() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    first_lap(&engine, &d, &key, None);
+    let v = d.next(&engine);
+    spawned(&v, &key, "implement");
+    assert!(v.get("continue").is_none(), "{v}");
+}
+
+#[test]
+fn another_session_never_carries_on_with_the_first_ones_worker() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let a = Driver::start(&engine);
+    let key = create(&engine, &a, "x");
+    first_lap(&engine, &a, &key, Some("a1b2c3d4"));
+    // Another session takes the item over: the first one's subagents aren't
+    // its to message.
+    let b = Driver::start(&engine);
+    let v = b.next_opts(&engine, Some(&key), true);
+    spawned(&v, &key, "implement");
+    assert!(v.get("continue").is_none(), "{v}");
+}
+
+#[test]
+fn a_worker_whose_lease_ran_out_is_not_carried_on() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let t1 = spawned(&d.next(&engine), &key, "implement");
+    engine.brief(&t1).unwrap();
+    advance(&engine, LEASE_MS + 1);
+    engine.tick_at(engine.now()).unwrap();
+    // The driver reports the id late; the worker may still be running.
+    engine
+        .release_with(&t1, None, &worker("a1b2c3d4", None))
+        .unwrap();
+    let v = d.next(&engine);
+    spawned(&v, &key, "implement");
+    assert_eq!(v["replaces"], t1.as_str(), "{v}");
+    assert!(v.get("continue").is_none(), "{v}");
+    assert!(v["rule"].as_str().unwrap().contains("stop it first"), "{v}");
+}
+
+#[test]
+fn codex_is_told_to_message_its_agent() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let v = d.next_on(&engine, None, false, Host::Codex);
+    let t1 = spawned(&v, &key, "implement");
+    assert!(
+        v["rule"]
+            .as_str()
+            .unwrap()
+            .contains("Don't close the agent"),
+        "{v}"
+    );
+    engine.submit(&t1, &done()).unwrap();
+    engine
+        .release_with(&t1, None, &worker("019a-77ee", Some(false)))
+        .unwrap();
+    let t2 = spawned(
+        &d.next_on(&engine, None, false, Host::Codex),
+        &key,
+        "review",
+    );
+    engine.submit(&t2, &changes()).unwrap();
+    let v = d.next_on(&engine, None, false, Host::Codex);
+    spawned(&v, &key, "implement");
+    assert_eq!(v["continue"]["worker_id"], "019a-77ee", "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(rule.contains("send_input with id 019a-77ee"), "{rule}");
+    assert!(rule.contains("resume_agent"), "{rule}");
+    assert!(rule.contains("followup_task"), "{rule}");
+}
+
+#[test]
+fn a_worker_id_that_could_carry_instructions_is_refused() {
+    let repo = Repo::new(&[]);
+    let (engine, _) = held(&repo);
+    let d = Driver::start(&engine);
+    let key = create(&engine, &d, "x");
+    let t1 = spawned(&d.next(&engine), &key, "implement");
+    for bad in ["", "two words", "a\nb", &"x".repeat(201)] {
+        let e = err(engine.release_with(&t1, None, &worker(bad, None)));
+        assert!(e.contains("worker_id"), "{bad}: {e}");
+    }
+    assert!(
+        engine
+            .release_with(&t1, None, &worker("toolu_01AbC-9.x/y:z@1", None))
+            .is_ok()
+    );
 }
