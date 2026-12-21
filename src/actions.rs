@@ -46,6 +46,8 @@ pub const ENTRY_KINDS: &[&str] = &[
     "review_changed",    // sync changed the diff a reviewer approved
     "checks_failed",     // CI failed on the pull request
     "approved_plan",     // the person approved a planner's plan
+    "plan_approved",     // the person approved the driver's plan for the item
+    "plan_changes",      // the person asked for changes to the driver's plan
     "secret_finding",    // a scan found something that looks like a secret
     "pr_comments",       // new pull request comments
     "publish_blocked",   // publish found a secret or a large file before pushing
@@ -68,6 +70,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "leftovers",
     "test_cmd",
     "untrusted",
+    "plan",
 ];
 
 impl Action {
@@ -125,5 +128,6 @@ mod tests {
         assert!(b.contains_key("implement"));
         assert!(b.contains_key("review"));
         assert!(b.contains_key("plan_comment_response"));
+        assert!(b.contains_key("plan"));
     }
 }

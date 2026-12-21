@@ -381,30 +381,11 @@ mod tests {
     }
 
     #[test]
-    fn a_planned_delivery_main_line() {
-        // Delivery with a plan step the person approves, as in the mocks:
-        // the approval stays off the bar, which keeps the work steps.
-        let src = crate::templates::DELIVERY.replacen(
-            "routes: { created: implement, failed: needs-attention }",
-            "routes: { created: plan, failed: needs-attention }
-
-  - id: plan
-    kind: agent
-    role: implementer
-    action: implement
-    routes: { planned: approve-plan, needs_input: needs-attention }
-
-  - id: approve-plan
-    kind: person
-    question: Approve the plan?
-    results: [approved, revise]
-    routes: { approved: implement, revise: plan }",
-            1,
-        );
-        assert_ne!(src, crate::templates::DELIVERY, "the worktree step changed");
-        let p = Pipeline::parse(&src).unwrap();
+    fn the_shipped_delivery_bar() {
+        // The plan step is on the bar; the person's approval of it stays
+        // off it, and shows under Needs you as "plan waiting for you".
         assert_eq!(
-            main_line(&p),
+            main_line(&delivery()),
             [
                 "worktree",
                 "plan",

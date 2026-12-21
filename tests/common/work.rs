@@ -89,6 +89,27 @@ pub fn lease(engine: &Engine, driver: &Driver, key: &str, step: &str) -> String 
     v["order"].as_str().unwrap().to_string()
 }
 
+/// Takes a delivery item through its plan step: the driver leases it as its
+/// own step (no worker), submits a plan, and the person approves it, so the
+/// item goes on to the implementer.
+pub fn plan_approved(engine: &Engine, driver: &Driver, key: &str) {
+    wait_for_step(engine, key, "plan");
+    let v = driver.next(engine, key);
+    assert_eq!(v["kind"], "driver_step", "{v}");
+    assert_eq!(v["item"], key, "{v}");
+    let tok = v["order"].as_str().unwrap().to_string();
+    engine.brief(&tok).unwrap();
+    let r = engine
+        .submit(
+            &tok,
+            &json!({ "result": "planned", "plan": "Make the change the item asks for.", "summary": "The change." }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "routed", "{r}");
+    wait_for_step(engine, key, "approve-plan");
+    decide(engine, key, "approved");
+}
+
 pub fn done(engine: &Engine, tok: &str, message: &str) -> Value {
     engine
         .submit(tok, &json!({ "result": "done", "commit_message": message }))

@@ -432,6 +432,9 @@ pub fn decide_command(decision: &str, results: &Value, worker_question: bool) ->
     let mut cmd = format!("eom decide {decision} <{choices}>");
     if worker_question {
         cmd.push_str(" --answer \"<your answer>\"");
+    } else if choices.split('|').any(|c| c == "revise") {
+        // `revise` sends a plan back with what to change, so it needs words.
+        cmd.push_str(" [--answer \"<what to change, with revise>\"]");
     }
     cmd
 }

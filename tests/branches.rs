@@ -67,7 +67,7 @@ fn an_items_branch_comes_from_its_key_a_ticket_or_a_name() {
         })
         .unwrap();
     assert_eq!(n.branch.as_deref(), Some("feature/greeting"));
-    wait_for_step(&engine, &n.key, "implement");
+    wait_for_step(&engine, &n.key, "plan");
     assert_eq!(
         git(&repo.worktree(&n.key), &["symbolic-ref", "--short", "HEAD"]),
         "feature/greeting"
@@ -190,7 +190,7 @@ fn the_most_specific_prefix_wins() {
 /// Takes a delivery item through implement and review to its PR watch,
 /// past its checks, answering the reviewers question if it's asked.
 fn to_watch(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, file: &str) {
-    wait_for_step(engine, key, "implement");
+    plan_approved(engine, driver, key);
     let tok = lease(engine, driver, key, "implement");
     std::fs::write(repo.worktree(key).join(file), format!("{file}\n")).unwrap();
     done(engine, &tok, &format!("Write {file}"));
@@ -323,7 +323,7 @@ fn an_item_waiting_for_a_step_stacks_on_its_blocker_and_moves_off_it_when_it_mer
     // B takes its PR; A starts once B reached review, from B's branch.
     to_watch(&engine, &driver, &repo, &b, "base.txt");
     let b_branch = engine.item(&b).unwrap().branch.unwrap();
-    wait_for_step(&engine, &a, "implement");
+    wait_for_step(&engine, &a, "plan");
     assert!(repo.worktree(&a).join("base.txt").is_file());
     let unblocked = events(&engine, &a)
         .into_iter()
@@ -423,7 +423,7 @@ fn a_stack_is_one_blocker_deep_and_a_reached_step_already_starts_the_item() {
 
     // B is already past implement: an item waiting for that starts now,
     // stacked.
-    wait_for_step(&engine, &b, "implement");
+    plan_approved(&engine, &driver, &b);
     let tok = lease(&engine, &driver, &b, "implement");
     std::fs::write(repo.worktree(&b).join("one.txt"), "one\n").unwrap();
     done(&engine, &tok, "Write one.txt");
@@ -441,7 +441,7 @@ fn a_stack_is_one_blocker_deep_and_a_reached_step_already_starts_the_item() {
         "{:?}",
         s.notes
     );
-    wait_for_step(&engine, &s.key, "implement");
+    wait_for_step(&engine, &s.key, "plan");
     assert!(repo.worktree(&s.key).join("one.txt").is_file());
 }
 
