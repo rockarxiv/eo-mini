@@ -465,6 +465,11 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
                 list(pipeline::ROLES)
             ),
         ),
+        Some(pipeline::DRIVER_ROLE) if s.verify.is_some() => out.error(
+            step,
+            "driver-step-verify",
+            "a `driver` step can't have `verify:`: the driver reads and plans, it never edits the worktree, so there's nothing to commit or check".into(),
+        ),
         Some(_) => {}
     }
     match s.action.as_deref() {

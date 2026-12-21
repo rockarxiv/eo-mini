@@ -1,4 +1,4 @@
-# Delivery: implement, review, then a pull request on GitHub or GitLab (a merge request there), watched until it merges.
+# Delivery: plan, implement, review, then a pull request on GitHub or GitLab (a merge request there), watched until it merges.
 # `eom reference` explains every field, result and check; `eom reference scripts` what each eom: script answers.
 name: Delivery
 max_cycles: 6
@@ -6,7 +6,22 @@ steps:
   - id: worktree
     kind: script
     run: eom:worktree@1                  # also runs project.yaml's setup command
-    routes: { created: implement, failed: needs-attention }
+    routes: { created: plan, failed: needs-attention }
+
+  - id: plan
+    kind: agent
+    role: driver                         # the agent session itself writes the plan; no worker, no edits
+    action: plan
+    routes:
+      planned: approve-plan
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+
+  - id: approve-plan
+    kind: person
+    question: "Here is the plan for this item. Approve it to start the implementer, choose revise and say what to change, or abandon the item."
+    results: [approved, revise, abandon]   # `revise` carries what to change as the answer
+    routes: { approved: implement, revise: plan, abandon: abandoned }   # the approved plan stays on the item, in every later brief
 
   - id: implement
     kind: agent

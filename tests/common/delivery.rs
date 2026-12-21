@@ -55,7 +55,7 @@ pub fn watching(engine: &Engine, driver: &Driver, repo: &Repo, gh: &Github) -> S
         })
         .unwrap()
         .key;
-    wait_for_step(engine, &key, "implement");
+    plan_approved(engine, driver, &key);
     let tok = lease(engine, driver, &key, "implement");
     std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
     done(engine, &tok, "Write hello.txt");

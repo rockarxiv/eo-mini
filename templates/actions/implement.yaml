@@ -3,12 +3,13 @@
 name: implement
 description: Make the change the item asks for, in the item's worktree.
 results: [done, no_change]
-handles: [first_run, handoff, answer, rework, retry, verify_failed, changes_requested, conflict, checks_failed, pr_comments, approved_plan]
+handles: [first_run, handoff, answer, rework, retry, verify_failed, changes_requested, conflict, checks_failed, pr_comments, approved_plan, plan_approved]
 brief: |
   You are implementing {{item.key}}: {{item.title}}
 
   {{item.body}}
 
+  {{plan}}
   Work only in {{workdir}}, using absolute paths. Don't commit and don't touch the worktree's .git file:
   EO Mini commits your work when you submit, then runs the project's checks on that commit.
 
