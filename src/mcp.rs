@@ -709,7 +709,7 @@ pub struct RepoAddParams {
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
-    /// Who reviews the pull requests EO Mini opens here: GitHub logins or org/team, as the person said; [] for nobody. Leave it out if they haven't said, and EO Mini asks them when it opens the first PR.
+    /// Who reviews the pull requests EO Mini opens here: GitHub logins or GitLab usernames (dots are fine, as in jane.doe), or a GitHub org/team, as the person said; [] for nobody. Leave it out if they haven't said, and EO Mini asks them when it opens the first PR.
     #[serde(default)]
     pub reviewers: Option<Vec<String>>,
     /// For a repository without eom/: run setup and tests outside the OS sandbox, on a machine that has none.
@@ -752,7 +752,7 @@ pub struct RepoUpdateParams {
     pub ask_before_push: Option<bool>,
     #[serde(default)]
     pub no_sandbox: Option<bool>,
-    /// Who reviews the pull requests EO Mini opens in this repository, as the person said: GitHub logins or org/team; [] for nobody. Kept on this computer, never in the repository.
+    /// Who reviews the pull requests EO Mini opens in this repository, as the person said: GitHub logins or GitLab usernames (dots are fine, as in jane.doe), or a GitHub org/team; [] for nobody. Kept on this computer, never in the repository.
     #[serde(default)]
     pub reviewers: Option<Vec<String>>,
     /// Forget the reviewers, so EO Mini asks the person again at the next pull request.

@@ -115,7 +115,8 @@ pub struct RemoteInput {
     #[serde(default)]
     pub pr_number: Option<i64>,
     /// For `request-reviewers@1`: who the person said reviews this
-    /// repository's PRs (GitHub logins, or `org/team`). Missing when they
+    /// repository's PRs (GitHub logins or GitLab usernames, or a GitHub
+    /// `org/team`). Missing when they
     /// haven't said yet; empty when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
