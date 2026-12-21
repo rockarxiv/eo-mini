@@ -30,6 +30,7 @@ pub mod listen;
 pub mod mcp;
 pub mod models;
 pub mod orders;
+pub mod overview;
 pub mod paths;
 pub mod pause;
 pub mod pipeline;

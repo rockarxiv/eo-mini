@@ -1,0 +1,34 @@
+# eom-tray
+
+EO Mini's read-only tray (phase 7). An icon in the menu bar, the system tray or the top bar shows how many items are open, with an orange dot when one needs you. Click it and a small panel lists them: **Needs you** (each item's key, title and what it waits on) and **Running** (key, title, the step it's on, such as `implement · try 2 of 3` or `watching PR #93`, and a bar with a segment per step of its pipeline's main line). The footer says when it last looked.
+
+It only reads. It reads the same registry and stores as `eom status`, every minute and whenever the panel opens, and offers nothing to press: you answer in your agent session, as before. It needs no daemon and changes nothing.
+
+## Build and run
+
+It's a crate of its own, so the `eom` binary carries none of its window libraries:
+
+```sh
+cargo build --release --locked -p eom-tray
+target/release/eom-tray            # eom-tray.exe on Windows
+```
+
+CI builds it on Linux, macOS and Windows and keeps the binaries as artifacts (`eom-tray-<os>`). It isn't in the release archives yet.
+
+To start it when you log in: on macOS add it under System Settings, General, Login Items; on Windows put a shortcut to it in `shell:startup`; on Linux add it to your desktop's autostart (`~/.config/autostart/`).
+
+## Per platform
+
+- **macOS**: an icon in the menu bar, drawn in the menu bar's own colour, with the count and the dot beside it. No Dock icon. Right click for Quit.
+- **Windows**: an icon in the notification area, dark on a light taskbar and white on a dark one, with the dot in its corner; the count is in its tooltip. The panel opens above the taskbar. Right click for Quit. It uses WebView2, which Windows 10 and 11 have.
+- **Linux**: the icon goes to the desktop's StatusNotifierItem host over D-Bus, with the count and the dot drawn beside the mark. KDE Plasma, Xfce, Cinnamon, Budgie and most other desktops show it. **GNOME shows no tray icons on its own**: it needs the "AppIndicator and KStatusNotifierItem Support" extension, which Ubuntu, Fedora's Workstation spins and many others ship turned on, and which you can add from extensions.gnome.org elsewhere. Without it, run `eom-tray --window` to see the same panel in an ordinary window. A left click opens the panel under the top bar; a right click shows the menu (Show EO Mini, Quit). It needs GTK 3 and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch, `libwebkit2gtk-4.1-0` on Debian and Ubuntu); building needs their `-dev` packages. On Wayland it runs through XWayland, since Wayland lets no window place itself under an icon; set `GDK_BACKEND` yourself to change that.
+
+## Layout
+
+- `src/panel.rs`: the panel's page with the three looks from the mocks (macOS light, Windows light, GNOME dark), and the HTML drawn from an overview. Item text is escaped; the page allows no network and no scripts but its own.
+- `src/icon.rs`: the icon's pixels, drawn in code (no image files), and the tooltip.
+- `src/place.rs`: where the panel opens: under an icon at the top of the screen, above one at the bottom, in the top right corner when the tray doesn't say.
+- `src/main.rs` (the `gui` feature): the window (`tao`), the web view (`wry`) and the tray icon (`tray-icon`).
+- The data comes from `eom::overview` in the main crate.
+
+`cargo test -p eom-tray --no-default-features` tests the panel, the icon and the placement on any machine without the window libraries.

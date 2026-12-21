@@ -7,8 +7,11 @@ description = "EO Mini (working name): a pipeline control that agent sessions dr
 repository = "https://github.com/rockarxiv/eo-mini"
 publish = false
 
-# One package for now; the workspace section lets later crates join without moving anything.
+# The tray (phase 7) is a crate of its own, so the `eom` binary carries none
+# of its window libraries. `cargo build` and `cargo test` here still build
+# `eom` alone; `-p eom-tray` builds the tray.
 [workspace]
+members = ["tray"]
 
 [lib]
 name = "eom"
