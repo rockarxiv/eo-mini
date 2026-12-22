@@ -367,9 +367,9 @@ fn layout() -> Layout {
     }
 }
 
-/// The colour the icon's mark is drawn in: dark on Windows' light taskbar,
-/// white on its dark one and on GNOME's top bar. macOS draws its template
-/// in the menu bar's own colour.
+/// The bar's text colour, for the count beside the icon and to pick the
+/// robot's purple: dark on Windows' light taskbar, white on its dark one and
+/// on GNOME's top bar. macOS draws its template in the menu bar's own colour.
 fn foreground() -> [u8; 4] {
     #[cfg(windows)]
     if win::light_taskbar() {
