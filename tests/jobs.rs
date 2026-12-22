@@ -282,9 +282,18 @@ fn a_held_job_lock_outweighs_the_process_table() {
     let w = jobs::wait(&engine.data_dir, "j_locked", Duration::from_millis(700)).unwrap();
     assert!(matches!(w, jobs::Waited::Running { .. }), "{w:?}");
 
-    // Once nothing holds the lock and there's no result, it's dead.
+    // Once nothing holds the lock and there's no result, it's dead. A
+    // process that another test is starting at this moment can share the
+    // lock until it execs (a fork copies open files), so give it a moment.
     drop(lock);
-    assert_eq!(jobs::runner_gone(&engine.data_dir, "j_locked"), Some(true));
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while jobs::runner_gone(&engine.data_dir, "j_locked") != Some(true) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the job's lock was still held long after it was let go"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     engine.tick_at(now).unwrap();
     assert_eq!(job_state(&engine, "j_locked"), "dead");
 
