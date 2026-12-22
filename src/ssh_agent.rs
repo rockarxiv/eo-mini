@@ -382,7 +382,17 @@ mod tests {
         let file = tmp.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(answers(&live));
-        assert!(!answers(&dead), "a socket nobody listens on");
+        // A process that another test is starting at this moment can hold a
+        // copy of the closed listener until it execs (a fork copies open
+        // files), so the dead socket may answer for a moment longer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answers(&dead) {
+            assert!(
+                std::time::Instant::now() < until,
+                "a socket nobody listens on"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!answers(&file));
         assert!(!answers(&tmp.path().join("missing")));
     }
