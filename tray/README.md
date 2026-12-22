@@ -15,7 +15,7 @@ target/release/eom-tray            # eom-tray.exe on Windows
 
 CI builds it on Linux, macOS and Windows and keeps the binaries as artifacts (`eom-tray-<os>`). It isn't in the release archives yet.
 
-To start it when you log in: on macOS add it under System Settings, General, Login Items; on Windows put a shortcut to it in `shell:startup`; on Linux add it to your desktop's autostart (`~/.config/autostart/`).
+[`INSTALL.md`](../INSTALL.md#3c-install-the-tray-app) installs it next to `eom` and starts it when you log in: an XDG autostart entry (`~/.config/autostart/eom-tray.desktop`) on Linux, a launchd user agent (`com.eo-mini.tray`) on macOS, and a value named `EO Mini tray` under the `Run` key of your own registry on Windows. An agent that installs or updates EO Mini does this too; on an update it stops the running tray, replaces it and starts it again.
 
 ## Per platform
 

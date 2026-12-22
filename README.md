@@ -48,6 +48,8 @@ An agent session started outside any project's folder asks which project you mea
 
 `eom init` asks for the test command and the setup command (which installs dependencies); both go in `eom/project.yaml`. A project set up before slice 4 can delete `eom/pipelines/try.yaml`, which nothing uses now.
 
+Install the tray too, `eom-tray`, and have it start at login: it isn't in the release archives yet, so build it with `cargo build --release --locked -p eom-tray` at the same version as `eom`, put it next to `eom` in `~/.local/bin`, and add its start-at-login entry (an XDG autostart file on Linux, a launchd agent on macOS, the `Run` key on Windows). [`INSTALL.md`](INSTALL.md#3c-install-the-tray-app) has the commands for each, and an agent that installs or updates EO Mini runs them.
+
 Install the Claude Code plugin, once per user. It brings the `eom` MCP server (through a small shim that runs the `eom` that `eom install` recorded), the `eom-drive` skill, the `eom-pipelines`, `eom-scripts` and `eom-agents` editing skills, the `eom-update` skill, which updates EO Mini and merges its new pipelines into each repository's `eom/`, the `eom-implementer`, `eom-reviewer` and `eom-planner` agents, and the `eom-wait` monitor, which starts with the skill and prints a line when an item needs the session (Claude Code 2.1.105 or later runs plugin monitors, in a terminal session; in a Remote Control session the driver starts it with the Monitor tool):
 
 ```sh
