@@ -796,7 +796,7 @@ Written as instructions to an agent, numbered, each step with a check. Anything 
 6. **Run the doctor.** `eom doctor` checks every step above, the plugin's and binary's contracts, the Claude Code version against what plugin monitors need, the permission rules, the session's sandbox mode, the verify sandbox and the timer's environment, and prints what's missing.
 7. **Report back** in plain words: what was installed, what the person still needs to do, and how to start (`/eom:eom-drive` in Claude Code, `$eom-drive` in Codex, then "create an item for …").
 
-Also in the guide: updating (`eom self-update`, then the plugin's update), and uninstalling cleanly (remove the plugin or MCP entry, `eom uninstall`, and delete the data folder only after asking).
+Also in the guide: the tray (phase 7), built from source at `eom`'s version until the releases carry it, put next to `eom` and started at login (an XDG autostart entry on Linux, a launchd user agent on macOS, the `Run` key on Windows), on every install and update; updating (`eom self-update`, then the plugin's update, then the tray again), and uninstalling cleanly (remove the plugin or MCP entry, `eom uninstall`, and delete the data folder only after asking).
 
 ## 15. Skills that ship
 

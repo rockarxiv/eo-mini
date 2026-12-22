@@ -1049,3 +1049,63 @@ fn workers_finish_what_they_started_before_they_hand_in() {
         assert!(action.contains("is still running"), "{action}");
     }
 }
+
+/// An agent that installs or updates EO Mini learns to set up the tray too:
+/// `INSTALL.md` builds it at `eom`'s version and starts it at login on each
+/// platform, and the `eom-update` skill (served by `guide` and written for
+/// Codex) sends the agent there on every update.
+#[test]
+fn install_and_update_set_up_the_tray_and_start_it_at_login() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let install = fs::read_to_string(root.join("INSTALL.md")).unwrap();
+    let (_, tray) = install
+        .split_once("## 3c. Install the tray app")
+        .expect("INSTALL.md has a step for the tray");
+    let tray = tray.split("\n## ").next().unwrap();
+    for needle in [
+        "cargo build --release --locked -p eom-tray",
+        "git checkout \"v$(~/.local/bin/eom --version",
+        // Linux: XDG autostart.
+        "$HOME/.config}/autostart",
+        "/eom-tray.desktop",
+        "Exec=$HOME/.local/bin/eom-tray",
+        // macOS: a launchd user agent that starts at login.
+        "com.eo-mini.tray.plist",
+        "<key>RunAtLoad</key><true/>",
+        "launchctl bootstrap",
+        // Windows: the person's own Run key, and the old tray stopped first.
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "taskkill /IM eom-tray.exe",
+        // GNOME without the extension has no tray.
+        "--window",
+    ] {
+        assert!(
+            tray.contains(needle),
+            "INSTALL.md's tray step names {needle}"
+        );
+    }
+    let (_, updating) = install.split_once("## Updating").unwrap();
+    let updating = updating.split("\n## ").next().unwrap();
+    assert!(
+        updating.contains("update the tray"),
+        "updating covers the tray"
+    );
+    let (_, uninstall) = install.split_once("## Uninstalling").unwrap();
+    for needle in ["eom-tray.desktop", "com.eo-mini.tray", "'EO Mini tray'"] {
+        assert!(uninstall.contains(needle), "uninstalling removes {needle}");
+    }
+
+    let skill = fs::read_to_string(plugin_dir().join("skills/eom-update/SKILL.md")).unwrap();
+    for needle in [
+        "`eom-tray`",
+        "cargo build --release --locked -p eom-tray",
+        "step 3c",
+    ] {
+        assert!(skill.contains(needle), "eom-update names {needle}");
+    }
+    assert_eq!(
+        skill,
+        fs::read_to_string(root.join("codex/plugin/skills/eom-update/SKILL.md")).unwrap(),
+        "the Codex plugin's eom-update says the same"
+    );
+}

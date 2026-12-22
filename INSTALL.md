@@ -2,7 +2,7 @@
 
 These instructions are for an agent (Claude Code, say) installing EO Mini for a person. Do the steps in order, run each check, and stop to ask the person wherever a step says so. Don't decide those things for them. At the end, report back as step 7 says.
 
-EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it. This version runs on macOS (Apple silicon and Intel), Linux (x86_64) and Windows (x86_64). On anything else, build from source (step 2b).
+EO Mini is one binary, `eom`, plus a Claude Code plugin that runs it, and a tray app, `eom-tray`, that shows the items in flight. Install all of them: step 3c installs the tray and starts it at login. This version runs on macOS (Apple silicon and Intel), Linux (x86_64) and Windows (x86_64). On anything else, build from source (step 2b).
 
 The project's tests and setup commands run inside an OS sandbox: `sandbox-exec` on macOS (built in) and `bwrap` (bubblewrap) on Linux. On Linux, check `bwrap --version`; if it's missing, ask the person to install it (`apt install bubblewrap`, `dnf install bubblewrap` or their distribution's package). Don't install it for them. `eom doctor` checks that the sandbox starts.
 
@@ -146,6 +146,93 @@ Tell the person to commit `.codex/config.toml`, `.codex/agents/` and `.agents/sk
 
 In the Codex app, a scheduled task can check the repository every 10 minutes and carry items on with no chat open. It costs a short model turn each run. Tell the person about it; if they want it, they run `$eom-setup` in a Codex chat there, which explains it and creates the task with their go-ahead. Don't create it for them. The Codex CLI has no scheduled tasks; there, the person runs `$eom-drive` again, or relies on the OS timer's notifications.
 
+## 3c. Install the tray app
+
+`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. It only reads EO Mini's stores and offers nothing to press, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
+
+### Build it
+
+The release archives don't carry the tray yet, so build it from source, at the same version as `eom`: it reads the same stores, and an older tray can misread a newer store.
+
+```sh
+cargo --version
+```
+
+If Rust is missing, ask the person whether to install it (rustup.rs) or leave the tray for now. Don't install it for them. On Linux the build also needs GTK 3 and WebKitGTK 4.1 with their headers: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` on Debian and Ubuntu, `gtk3-devel` and `webkit2gtk4.1-devel` on Fedora, `gtk3` and `webkit2gtk-4.1` on Arch. If the build says one is missing, ask the person to install it; don't install it for them.
+
+With a source build (2b), build in the same checkout. With a release (2a), clone the repository and check out the release's tag first:
+
+```sh
+gh repo clone rockarxiv/eo-mini && cd eo-mini      # skip if 2b already cloned it
+git checkout "v$(~/.local/bin/eom --version | awk '{print $2}')"   # only after 2a: the tag eom came from
+cargo build --release --locked -p eom-tray
+```
+
+### Install it and start it at login
+
+Each block stops a tray that is already running (an update replaces it, and Windows can't replace a running `.exe`), puts the binary next to `eom` in `~/.local/bin`, adds the entry that starts it when the person logs in, and starts it now. Running a block again changes nothing else, so it's the same for an install and an update.
+
+**Linux.** An XDG autostart entry, which GNOME, KDE Plasma, Xfce, Cinnamon and most other desktops read:
+
+```sh
+pkill -x eom-tray || true
+install -m 755 target/release/eom-tray ~/.local/bin/eom-tray
+AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+mkdir -p "$AUTOSTART"
+cat > "$AUTOSTART/eom-tray.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=EO Mini tray
+Comment=EO Mini's items in flight and the ones that need you
+Exec=$HOME/.local/bin/eom-tray
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+setsid -f ~/.local/bin/eom-tray >/dev/null 2>&1 < /dev/null
+```
+
+Check: `pgrep -x eom-tray` prints a process id.
+
+GNOME shows no tray icons without the "AppIndicator and KStatusNotifierItem Support" extension. If `echo "$XDG_CURRENT_DESKTOP"` names GNOME and `gnome-extensions list --enabled` lists nothing with `appindicator` in its name, tell the person the icon won't show, and ask which they want: turn the extension on themselves (Ubuntu and Fedora ship it; elsewhere it's on extensions.gnome.org), or have the tray open as an ordinary window at login, which you do by changing the `Exec=` line to end in ` --window` and starting it again with `--window`. Don't install the extension for them.
+
+**macOS.** A launchd user agent, `com.eo-mini.tray`, beside EO Mini's timer:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.eo-mini.tray" 2>/dev/null || true
+pkill -x eom-tray || true
+install -m 755 target/release/eom-tray ~/.local/bin/eom-tray
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/com.eo-mini.tray.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.eo-mini.tray</string>
+  <key>ProgramArguments</key><array><string>$HOME/.local/bin/eom-tray</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.eo-mini.tray.plist
+```
+
+Check: `launchctl print "gui/$(id -u)/com.eo-mini.tray"` says `state = running`. It has no `KeepAlive`, so when the person quits the tray from its menu it stays closed until they next log in. macOS may show a "Background Items Added" notice; that's this entry. It also lists it under System Settings, General, Login Items, where the person can turn it off.
+
+**Windows.** In Git Bash. A value under the `Run` key of the person's own registry hive, which needs no administrator:
+
+```sh
+export MSYS_NO_PATHCONV=1     # keep Git Bash from rewriting /IM, /v and the other switches as paths
+taskkill /IM eom-tray.exe /F 2>/dev/null && sleep 1 || true
+cp target/release/eom-tray.exe ~/.local/bin/eom-tray.exe
+TRAY="$(cygpath -w ~/.local/bin/eom-tray.exe)"
+reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v 'EO Mini tray' /t REG_SZ /d "\"$TRAY\"" /f
+powershell -NoProfile -Command "Start-Process -FilePath '$TRAY'"
+```
+
+Check: `reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v 'EO Mini tray'` shows the path in quotes, and `tasklist /FI "IMAGENAME eq eom-tray.exe"` lists it. Windows often puts a new icon in the hidden icons under the `^` beside the clock; tell the person they can drag it onto the taskbar. The person can turn it off under Settings, Apps, Startup. It uses WebView2, which Windows 10 and 11 have.
+
 ## 4. Set up the project (only if the person named a repository)
 
 Ask the person for the project's test command (run on every commit EO Mini makes, like `npm test`) and its setup command (which prepares a fresh checkout, like `npm ci`; empty if there's none). Then:
@@ -186,6 +273,7 @@ Tell the person, in plain words:
 
 - what you installed, and where (`eom --version`, the binary's path);
 - which model each worker runs on (`eom models`);
+- whether the tray is running and starts at login (step 3c), and where its icon is; or why it isn't, if Rust, a library or GNOME's extension stopped it;
 - what they still need to do: commit `eom/` (and the Codex files, if you set Codex up in the repository in step 3b), restart Claude Code or start a new Codex chat, decide on the permission rules, anything `eom doctor` left;
 - whether the sandbox works (`eom doctor`), and what `eom init`'s dry run said;
 - how to start: in a new Claude Code session at the repository's top folder, run `/eom:eom-drive` and say "create an item for …". In Codex, start a chat there and run `$eom-drive`.
@@ -201,6 +289,8 @@ claude plugin update eom@eo-mini
 ```
 
 To keep running a source build, use `git pull` and repeat step 2b. Running `eom self-update` on a dev build switches to the latest release without `--force`.
+
+Then update the tray, which `eom self-update` doesn't touch: build it again at the new version and run its block in step 3c, which stops the running tray, replaces it, keeps the start-at-login entry and starts it again. If the tray isn't installed yet, install it now the same way. Its build must match the new `eom`: after `git pull` for a source build, or, after `eom self-update`, `git fetch --tags` and `git checkout` of the tag `eom --version` now names.
 
 `eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
 
@@ -222,8 +312,9 @@ Only the monitor in the item's owning session gets its wake line. If that sessio
 ## Uninstalling
 
 1. `claude plugin uninstall eom@eo-mini`, then `claude plugin marketplace remove eo-mini`. With the Codex plugin: `codex plugin remove eom@eo-mini`, then `codex plugin marketplace remove eo-mini`, and delete `eom_implementer.toml`, `eom_reviewer.toml` and `eom_planner.toml` from `~/.codex/agents/`.
-2. Run `eom timer uninstall` once if you installed the timer. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
-3. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/`, `eom-agents/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
-4. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
+2. Quit the tray and remove its start-at-login entry and binary. Linux: `pkill -x eom-tray`, then delete `~/.config/autostart/eom-tray.desktop` and `~/.local/bin/eom-tray`. macOS: `launchctl bootout "gui/$(id -u)/com.eo-mini.tray"`, then delete `~/Library/LaunchAgents/com.eo-mini.tray.plist` and `~/.local/bin/eom-tray`. Windows, in Git Bash with `MSYS_NO_PATHCONV=1`: `taskkill /IM eom-tray.exe /F`, `reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v 'EO Mini tray' /f`, then delete `~/.local/bin/eom-tray.exe`.
+3. Run `eom timer uninstall` once if you installed the timer. `eom uninstall` shows what it would remove (the binary and the path `eom install` recorded); `eom uninstall --yes` removes them.
+4. In each repository: delete `.eom/` and run `git worktree prune`, remove the `eom` entry from `.codex/config.toml` the EO Mini files in `.codex/agents/` and `.agents/skills/eom-drive/`, `eom-setup/`, `eom-projects/`, `eom-pipelines/`, `eom-scripts/`, `eom-agents/` and `eom-update/`, and the EO Mini tick in the Codex app's Scheduled view, if they're there, remove the `/.eom/` line from `.git/info/exclude`, and remove EO Mini's rules from `.claude/settings.local.json`. `eom/` is committed and stays unless the person removes it.
+5. EO Mini's data folder (the project stores and job logs; `eom uninstall` prints where it is) stays. Delete it only after asking the person. Archived work stays in each repository under `refs/eom/archive/`.
 
 If something goes wrong, see [`docs/troubleshooting.md`](docs/troubleshooting.md).
