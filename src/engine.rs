@@ -1879,24 +1879,44 @@ impl Engine {
         crate::pr_description::reference(item.ticket.as_deref(), &item.key)
     }
 
-    /// The description for the item's new PR: what changed, why and how it
-    /// was tested, from its entries (see `pr_description`).
+    /// The description for the item's new PR: the repository's own template
+    /// as the reviewer filled it in (see `pr_template`), or else what
+    /// changed, why and how it was tested, from its entries (see
+    /// `pr_description`).
     fn pr_description(&self, item: &Item) -> Result<String> {
+        let payloads = self.entry_payloads(item.id)?;
+        if let Some(filled) = crate::pr_template::filled(&payloads) {
+            return Ok(filled);
+        }
+        Ok(self.describe(item, &item.body, &payloads))
+    }
+
+    /// What EO Mini recorded of the item's work, without the item's own
+    /// text, for the reviewer who fills in the repository's template.
+    pub(crate) fn recorded_work(&self, item: &Item) -> Result<String> {
+        Ok(self.describe(item, "", &self.entry_payloads(item.id)?))
+    }
+
+    fn describe(&self, item: &Item, body: &str, payloads: &[Value]) -> String {
+        crate::pr_description::describe(
+            &item.title,
+            body,
+            Self::reference(item),
+            item.last_verified_commit.as_deref(),
+            payloads,
+        )
+    }
+
+    /// The payloads of the item's entries, oldest first.
+    fn entry_payloads(&self, item_id: i64) -> Result<Vec<Value>> {
         let mut stmt = self
             .conn()
             .prepare("SELECT payload FROM entries WHERE item_id = ?1 ORDER BY id")?;
-        let payloads: Vec<Value> = stmt
-            .query_map([item.id], |r| r.get::<_, String>(0))?
+        Ok(stmt
+            .query_map([item_id], |r| r.get::<_, String>(0))?
             .filter_map(|p| p.ok())
             .map(|p| serde_json::from_str(&p).unwrap_or(Value::Null))
-            .collect();
-        Ok(crate::pr_description::describe(
-            &item.title,
-            &item.body,
-            Self::reference(item),
-            item.last_verified_commit.as_deref(),
-            &payloads,
-        ))
+            .collect())
     }
 
     /// The reviewers the person chose at the item's own `reviewers` or
