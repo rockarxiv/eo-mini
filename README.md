@@ -81,6 +81,15 @@ A project can give each worker role more skills and MCP servers, under `agents` 
 
 Give the session a screenshot, a log or a spec with the work and it attaches the files to the item (`item_create`'s `attachments`, or `item_update` for an item already filed). EO Mini keeps a copy, every brief lists them, and the workers read them with `attachment_read`.
 
+`eom stats` says what EO Mini has done, from any folder: how many items it finished, what the reviewer and the tests caught before a pull request opened, and the tries and review rounds it took, in total and for each project and repository. `eom stats --project NAME` and `eom stats --repo NAME` add a line per item, `eom stats APP-1` shows one item, and `--json` gives everything. How it counts:
+
+- **Review changes:** each change a reviewer listed when it sent the work back.
+- **Failed tests:** test runs that failed, not single tests; EO Mini doesn't record how many tests failed in a run. **Other checks** are check runs that failed on something else, like a secret or a hook.
+- **Tries:** an implementer's turns that ended with its work or with no answer, and the one at work now, over the item's whole life. A turn that ended with a question to you isn't one.
+- **Review rounds:** the times a reviewer gave its verdict.
+
+What was caught after an item's first pull request opened is counted apart. An item that never had one counts as before. Failures of the pull request's own CI aren't counted.
+
 Break `eom/pipelines/delivery.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
 The rest of the design:

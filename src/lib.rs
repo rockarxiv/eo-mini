@@ -53,6 +53,7 @@ pub mod shell;
 pub mod shipped;
 pub mod snapshot;
 pub mod ssh_agent;
+pub mod stats;
 pub mod store;
 pub mod templates;
 pub mod timer;
