@@ -558,7 +558,9 @@ pub fn render(s: &Stats, scoped: bool) -> String {
         },
         many => count(many.len(), "project", "projects"),
     };
-    if t.items == 0 {
+    if s.projects.is_empty() && !s.problems.is_empty() {
+        // Only the sentences below that say why nothing could be read.
+    } else if t.items == 0 {
         out.push_str(&format!("No items yet in {whose}.\n"));
     } else {
         out.push_str(&format!(
