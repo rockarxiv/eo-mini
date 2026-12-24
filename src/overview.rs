@@ -81,6 +81,42 @@ pub struct Card {
     /// How far along the pipeline's main line it is; none for an item that
     /// needs the person.
     pub progress: Option<Progress>,
+    /// Its PR's page, when it has a PR (see [`pr_page`]).
+    pub pr: Option<PrPage>,
+}
+
+/// A PR's number and the address of its page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrPage {
+    pub number: i64,
+    pub url: String,
+}
+
+/// The page of an item's PR, from the number and address the forge gave
+/// when EO Mini opened it. The tray hands the address to the browser, so it
+/// has to be exactly that: https, a plain host and path, and this PR's own
+/// page on GitHub (`/pull/93`) or GitLab (`/-/merge_requests/93`).
+pub fn pr_page(number: Option<i64>, url: Option<&str>) -> Option<PrPage> {
+    let (number, url) = (number.filter(|n| *n > 0)?, url?);
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    let plain = |s: &str, more: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    if !plain(name, ".-") || port.parse::<u16>().is_err() {
+        return None;
+    }
+    let repo = path
+        .strip_suffix(&format!("/pull/{number}"))
+        .or_else(|| path.strip_suffix(&format!("/-/merge_requests/{number}")))?;
+    let parts: Vec<&str> = repo.split('/').collect();
+    let named = |p: &&str| plain(p, "._-") && *p != "." && *p != "..";
+    (parts.len() >= 2 && parts.iter().all(named)).then(|| PrPage {
+        number,
+        url: url.to_string(),
+    })
 }
 
 /// A bar of `of` segments: `done` of them finished, the next one current.
@@ -135,6 +171,7 @@ struct Extra {
     id: i64,
     attempts: u32,
     pr_number: Option<i64>,
+    pr_url: Option<String>,
     snapshot_id: Option<i64>,
     pipeline: String,
 }
@@ -146,7 +183,7 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
     let decisions = store.pending_decisions()?;
     let conn = store.conn();
     let mut stmt = conn.prepare(
-        "SELECT key, id, step_attempts, pr_number, snapshot_id, pipeline
+        "SELECT key, id, step_attempts, pr_number, snapshot_id, pipeline, pr_url
          FROM items WHERE state IN ('open', 'blocked')",
     )?;
     let extras: HashMap<String, Extra> = stmt
@@ -159,6 +196,7 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
                     pr_number: r.get(3)?,
                     snapshot_id: r.get(4)?,
                     pipeline: r.get(5)?,
+                    pr_url: r.get(6)?,
                 },
             ))
         })?
@@ -168,6 +206,7 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
     let mut running = Vec::new();
     for item in items {
         let extra = extras.get(&item.key);
+        let pr = extra.and_then(|e| pr_page(e.pr_number, e.pr_url.as_deref()));
         if item.waiting_on.starts_with("you") {
             let decision = decisions.iter().find(|d| d.item == item.key);
             let label = match decision {
@@ -182,6 +221,7 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
                 step: item.step,
                 label,
                 progress: None,
+                pr,
             });
             continue;
         }
@@ -235,6 +275,7 @@ pub fn cards(store: &Store) -> Result<(Vec<Card>, Vec<Card>)> {
             step: item.step,
             label,
             progress,
+            pr,
         });
     }
     Ok((needs_you, running))
@@ -454,6 +495,50 @@ steps:
     }
 
     #[test]
+    fn a_pr_page_is_the_items_own_pr_on_its_forge() {
+        let page = |url: &str| pr_page(Some(93), Some(url)).map(|p| p.url);
+        for url in [
+            "https://github.com/rockarxiv/eo-mini/pull/93",
+            "https://gitlab.com/group/sub.group/my_app/-/merge_requests/93",
+            "https://git.example.com:8443/gitlab/team/app/-/merge_requests/93",
+        ] {
+            assert_eq!(page(url).as_deref(), Some(url));
+        }
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "http://github.com/a/b/pull/93",
+            "javascript:alert(1)//a/b/pull/93",
+            "https:///a/b/pull/93",
+            "https://github.com",
+            "https://github.com/pull/93",
+            // Another PR, or more than the PR's page.
+            "https://github.com/a/b/pull/9",
+            "https://github.com/a/b/pull/93/files",
+            "https://github.com/a/b/pull/93?x=1",
+            "https://evil.example/?next=/a/b/pull/93",
+            "https://evil.example/#/a/b/pull/93",
+            // Another host behind a name, an odd port, a way out of the path.
+            "https://github.com@evil.example/a/b/pull/93",
+            "https://github.com:x/a/b/pull/93",
+            "https://github.com/a/../pull/93",
+            "https://github.com/a//pull/93",
+            "https://github.com/a/%2e%2e/pull/93",
+            "https://github.com/a/b c/pull/93",
+            "https://github.com\\evil/a/b/pull/93",
+            "https://github.com/a/b/pull/93\n",
+        ] {
+            assert_eq!(page(url), None, "{url}");
+        }
+        assert_eq!(pr_page(None, Some("https://github.com/a/b/pull/93")), None);
+        assert_eq!(pr_page(Some(93), None), None);
+        assert_eq!(
+            pr_page(Some(0), Some("https://github.com/a/b/pull/0")),
+            None
+        );
+    }
+
+    #[test]
     fn summary_names_the_project() {
         let card = |k: &str| Card {
             key: k.into(),
@@ -461,6 +546,7 @@ steps:
             step: None,
             label: "l".into(),
             progress: None,
+            pr: None,
         };
         let mut o = Overview::default();
         assert_eq!(o.summary(), "No projects yet");

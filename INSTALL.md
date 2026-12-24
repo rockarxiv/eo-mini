@@ -148,7 +148,7 @@ In the Codex app, a scheduled task can check the repository every 10 minutes and
 
 ## 3c. Install the tray app
 
-`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. It only reads EO Mini's stores and offers nothing to press, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
+`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. Clicking an item that has a pull request opens it in the browser. It only reads EO Mini's stores and changes nothing, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
 
 ### Build it
 
