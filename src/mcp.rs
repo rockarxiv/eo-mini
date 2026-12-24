@@ -38,6 +38,10 @@ use crate::registry::Via;
 /// How often a running `eom mcp` starts jobs that came due.
 pub const TICK_EVERY: Duration = Duration::from_secs(5);
 
+/// Seconds to use in place of [`TICK_EVERY`], for a test that has to see
+/// what the calls alone do, however slow the machine is.
+pub const TICK_EVERY_ENV: &str = "EOM_MCP_TICK_SECS";
+
 const INSTRUCTIONS: &str = "EO Mini runs work items through the project's pipeline (eom/pipelines/). \
 Create an item with item_create, then call next and do what its answer says, following its rule, until it says idle or tells you to stop. \
 next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
@@ -2413,9 +2417,13 @@ pub fn serve(cwd: PathBuf, eom_bin: PathBuf, project: Option<String>) -> Result<
     rt.block_on(async move {
         let server = Server::new(cwd, eom_bin, project.as_deref());
         let ticker = server.clone();
+        let every = std::env::var(TICK_EVERY_ENV)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(TICK_EVERY, Duration::from_secs);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(TICK_EVERY).await;
+                tokio::time::sleep(every).await;
                 if !ticker.set_up() {
                     continue;
                 }
