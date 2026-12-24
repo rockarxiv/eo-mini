@@ -120,9 +120,12 @@ impl Engine {
 
     fn subjects(&self, now: i64) -> Result<Vec<Subject>> {
         let mut out = Vec::new();
+        // A group step's orders open together and one `next` hands them all
+        // out, so an item gets one line for however many are open.
         let mut stmt = self.conn().prepare(
             "SELECT o.id, o.generation, i.id, i.key, i.owner_driver_id FROM orders o JOIN items i ON i.id = o.item_id
              WHERE o.state = 'open' AND i.state IN ('open', 'blocked') AND i.paused_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM orders f WHERE f.item_id = o.item_id AND f.state = 'open' AND f.id < o.id)
              ORDER BY o.created_at, o.id",
         )?;
         let rows = stmt.query_map([], |r| {

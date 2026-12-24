@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::branches::{Wanted, branch_commit, check_name, clash};
 use crate::engine::{Engine, Item};
+use crate::pipeline::Kind;
 
 /// How many of an item's edits a brief shows.
 const EDITS_IN_BRIEF: i64 = 10;
@@ -514,9 +515,11 @@ impl Engine {
         )?;
         let reviewing = match (&item.step, item.state.as_str()) {
             (Some(s), "open") => self.item_rules(item).ok().is_some_and(|ir| {
-                ir.pipeline
-                    .step(s)
-                    .is_some_and(|s| s.action.as_deref() == Some("review") || ir.reviews(s))
+                ir.pipeline.step(s).is_some_and(|s| {
+                    s.kind() == Some(Kind::Group)
+                        || s.action.as_deref() == Some("review")
+                        || ir.reviews(s)
+                })
             }),
             _ => false,
         };

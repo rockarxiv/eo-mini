@@ -22,6 +22,7 @@ pub mod engine;
 pub mod gc;
 pub mod git;
 pub mod github;
+pub mod groups;
 pub mod hosts;
 pub mod ids;
 pub mod init;

@@ -291,6 +291,7 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
 
         let results = match kind {
             Kind::Agent => agent_results(s, ctx, out),
+            Kind::Group => group_results(s, ctx, out),
             Kind::Script | Kind::Watch => script_results(s, kind, ctx, out),
             Kind::Person => person_results(s, out),
             Kind::Done => {
@@ -414,11 +415,15 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
                 }
                 // A role of the project's own gets it only without a shell
                 // or editing tools, like the planner.
-                let role = index
-                    .get(t.as_str())
-                    .and_then(|&i| p.steps[i].role.as_deref())
-                    .and_then(|r| ctx.roles.get(r));
-                if let Some(role) = role.filter(|r| r.access != Access::Read) {
+                let to = index.get(t.as_str()).map(|&i| &p.steps[i]);
+                let named = to.into_iter().flat_map(|s| {
+                    let members = s.members().iter().map(|m| m.role.as_deref());
+                    members.chain([s.role.as_deref()]).flatten()
+                });
+                for role in named
+                    .filter_map(|r| ctx.roles.get(r))
+                    .filter(|r| r.access != Access::Read)
+                {
                     out.error(
                         step,
                         "outside-text-role",
@@ -575,6 +580,183 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
         r.require(pipeline::FAILED, "a sealed run can end without submitting");
     }
     // A step that may become sealed can route `failed` ahead of time.
+    r.allow(pipeline::FAILED);
+    r.allow(pipeline::CYCLES_EXHAUSTED);
+    r
+}
+
+/// A group step: its members, each an agent with a role and an action of its
+/// own, and how their results become the step's one result.
+fn group_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
+    let step = Some(s.id.as_str());
+    let mut r = Results::new();
+    let members = s.members();
+    if s.members.is_none() {
+        out.error(
+            step,
+            "missing-field",
+            "a group step needs `members:`, the agents that run at the same time".into(),
+        );
+    } else if !pipeline::GROUP_SIZE.contains(&members.len()) {
+        out.error(
+            step,
+            "group-size",
+            format!(
+                "a group has {} to {} members, and this one has {}; for one agent, use an agent step",
+                pipeline::GROUP_SIZE.start(),
+                pipeline::GROUP_SIZE.end(),
+                members.len()
+            ),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut given: BTreeSet<&str> = BTreeSet::new();
+    for m in members {
+        let id = &m.id;
+        if !pipeline::valid_name(id) {
+            out.error(
+                step,
+                "bad-member-id",
+                format!("the member id `{id}` uses more than lower-case letters, digits, `-` and `_`, starting with a letter or digit"),
+            );
+        }
+        if !seen.insert(id.as_str()) {
+            out.error(
+                step,
+                "duplicate-member",
+                format!("two members are called `{id}`"),
+            );
+        }
+        match m.role.as_deref() {
+            None => out.error(
+                step,
+                "missing-field",
+                format!("the member `{id}` needs a `role`"),
+            ),
+            Some(role) if pipeline::GROUP_ROLES.contains(&role) => {}
+            Some(role) if ctx.roles.get(role).is_some_and(|r| r.access != Access::Edit) => {}
+            Some(role) if pipeline::ROLES.contains(&role) || ctx.roles.contains_key(role) => out
+                .error(
+                    step,
+                    "group-role",
+                    format!(
+                        "the member `{id}` can't be the {role}: a group's agents run at the same time on one worktree, so they only read; use one of {}, or a role in eom/roles/ with `access: read` or `run`",
+                        list(pipeline::GROUP_ROLES)
+                    ),
+                ),
+            Some(role) => out.error(
+                step,
+                "unknown-role",
+                format!(
+                    "`{role}`, the role of the member `{id}`, isn't one EO Mini has a worker for; use one of {}, or define it in eom/roles/{role}.yaml (if that file is there, it has a problem of its own)",
+                    list(
+                        pipeline::GROUP_ROLES
+                            .iter()
+                            .copied()
+                            .chain(ctx.roles.keys().map(String::as_str))
+                    )
+                ),
+            ),
+        }
+        let Some(name) = m.action.as_deref() else {
+            out.error(
+                step,
+                "missing-field",
+                format!("the member `{id}` needs an `action`"),
+            );
+            continue;
+        };
+        let Some(a) = ctx.actions.get(name) else {
+            out.error(
+                step,
+                "unknown-action",
+                format!(
+                    "there's no action `{name}`, which the member `{id}` asks for; add eom/actions/{name}.yaml or use a shipped one"
+                ),
+            );
+            continue;
+        };
+        if let Some(plan) = a
+            .results
+            .iter()
+            .find(|x| pipeline::PLAN_RESULTS.contains(&x.as_str()))
+        {
+            out.error(
+                step,
+                "group-plan",
+                format!(
+                    "the member `{id}` can answer `{plan}`, a plan for the person to approve; they approve one plan at a time, so plan in an agent step of its own"
+                ),
+            );
+        }
+        for res in &a.results {
+            given.insert(res);
+            r.require(res, format!("the member `{id}` can answer it"));
+        }
+    }
+
+    // How different results become one.
+    let mut listed = BTreeSet::new();
+    for p in s.precedence.iter().flatten() {
+        if !listed.insert(p.as_str()) {
+            out.error(
+                step,
+                "group-precedence",
+                format!("`precedence` lists `{p}` twice"),
+            );
+        } else if !given.contains(p.as_str()) {
+            out.error(
+                step,
+                "group-precedence",
+                format!(
+                    "`precedence` lists `{p}`, which no member can answer; they can answer {}",
+                    list(&given)
+                ),
+            );
+        }
+    }
+    let review = [pipeline::APPROVED, pipeline::CHANGES_REQUESTED];
+    match &s.precedence {
+        Some(p) => {
+            let missing: Vec<&str> = given.difference(&listed).copied().collect();
+            if !missing.is_empty() {
+                out.error(
+                    step,
+                    "group-precedence",
+                    format!("`precedence` leaves out {}", list(missing)),
+                );
+            }
+            // An approval lets the change go out, so one member's can't
+            // stand for the rest.
+            if p.iter().any(|x| x == pipeline::APPROVED)
+                && p.last().is_some_and(|x| x != pipeline::APPROVED)
+            {
+                out.error(
+                    step,
+                    "group-precedence",
+                    "`approved` comes last in `precedence`, so the group approves only when every member does".into(),
+                );
+            }
+        }
+        None if given.len() > 1 && !given.iter().all(|g| review.contains(g)) => out.error(
+            step,
+            "group-precedence",
+            format!(
+                "the members can answer {}, so say which wins when they differ: `precedence:` with each of them, the one that wins first",
+                list(&given)
+            ),
+        ),
+        None => {}
+    }
+    r.require(pipeline::NEEDS_INPUT, "any worker can ask");
+    r.require(
+        pipeline::ATTEMPTS_EXHAUSTED,
+        format!(
+            "each member has `max_attempts`, {} unless set",
+            s.max_attempts.unwrap_or(pipeline::DEFAULT_MAX_ATTEMPTS)
+        ),
+    );
+    // As on an agent step, so turning one into a group keeps its routes.
     r.allow(pipeline::FAILED);
     r.allow(pipeline::CYCLES_EXHAUSTED);
     r

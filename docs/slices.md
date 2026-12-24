@@ -205,6 +205,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **Item attachments (December 21, 2026).** `item_create` takes `attachments` and `item_update` `add_attachments`: files given by path, as text or as base64, copied into the store (schema 19). Briefs and `item_detail` list them, and workers read them with `attachment_read` (plan §6, §9). `src/attachments.rs`; tests in `tests/attachments.rs`.
 
+**Group steps (December 24, 2026).** `kind: group`: several read-only agents on one step at once, with one combined result (schema 20; plan §6). `src/groups.rs`; tests in `tests/groups.rs`. Not yet tried with real agents on either host.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.

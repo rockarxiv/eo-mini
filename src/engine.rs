@@ -1195,6 +1195,10 @@ impl Engine {
             )?;
             return Ok(());
         }
+        // A group's member counts its own attempts; the others carry on.
+        if self.order_member(order_id)?.is_some() {
+            return self.count_member_attempt(&item, &step, order_id, why);
+        }
         let ir = self.item_rules(&item)?;
         let attempts = item.step_attempts + 1;
         let max = ir.pipeline.step(&step).and_then(max_attempts);
@@ -1707,6 +1711,7 @@ impl Engine {
                 )?;
                 self.event(Some(item_id), "order_opened", json!({ "step": step.id }))?;
             }
+            Some(Kind::Group) => self.open_group(&item, &step, from_kind, now)?,
             Some(Kind::Watch) => {
                 // Going back to waiting keeps what the watch has reported;
                 // give_up_after counts from the last activity or decision.
@@ -4799,7 +4804,7 @@ fn untrusted_tag(text: &str) -> String {
 /// or the default for agent steps.
 pub(crate) fn max_attempts(step: &Step) -> Option<u32> {
     step.max_attempts.or(match step.kind() {
-        Some(Kind::Agent) => Some(pipeline::DEFAULT_MAX_ATTEMPTS),
+        Some(Kind::Agent | Kind::Group) => Some(pipeline::DEFAULT_MAX_ATTEMPTS),
         _ => None,
     })
 }

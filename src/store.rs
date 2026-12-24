@@ -120,6 +120,13 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V19,
     },
+    // Which member of a group step an order is for. An older binary can't
+    // read a pipeline with a group, so it stops on such an item; for every
+    // other order the columns are empty.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V20,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -353,6 +360,13 @@ CREATE TABLE attachments (
     added_with TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
+"#;
+
+const SCHEMA_V20: &str = r#"
+-- The member of a group step this order is for; NULL for any other step.
+ALTER TABLE orders ADD COLUMN member TEXT;
+-- The item's last verified commit when the member answered.
+ALTER TABLE orders ADD COLUMN reviewed_commit TEXT;
 "#;
 
 /// What the person was shown at each decision: the question EO Mini gave the
@@ -934,7 +948,8 @@ impl Store {
                     i.watcher_parked_at IS NOT NULL,
                     i.paused_at IS NOT NULL,
                     (SELECT group_concat(bi.key, ', ') FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
-                     WHERE b.item_id = i.id AND {BLOCKER_FAILED})
+                     WHERE b.item_id = i.id AND {BLOCKER_FAILED}),
+                    (SELECT count(*) FROM orders o WHERE o.item_id = i.id AND o.state = 'leased')
              FROM items i
              WHERE i.state IN ('open', 'blocked')
              ORDER BY i.id"
@@ -948,6 +963,7 @@ impl Store {
             let parked: bool = r.get(9)?;
             let paused: bool = r.get(10)?;
             let failed: Option<String> = r.get(11)?;
+            let workers: i64 = r.get(12)?;
             let waiting_on = if paused {
                 "you: it's paused; resume it to carry on".to_string()
             } else if let (true, None, Some(f)) = (state == "blocked", &blockers, &failed) {
@@ -964,6 +980,8 @@ impl Store {
                 format!("EO Mini ({j})")
             } else {
                 match order.as_deref() {
+                    // Only a group step has several workers at once.
+                    _ if workers > 1 => format!("{workers} workers"),
                     Some("leased") => "a worker".to_string(),
                     Some("release_pending") => "a worker to go quiet".to_string(),
                     Some("open") if parked => "the scheduled tick (parked)".to_string(),

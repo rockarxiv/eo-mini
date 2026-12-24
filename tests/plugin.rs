@@ -211,6 +211,7 @@ fn the_drive_skill_covers_every_kind_next_can_answer() {
     assert_eq!(fm["name"].as_str(), Some("eom-drive"));
     for kind in [
         "spawn_subagent",
+        "spawn_subagents",
         "driver_step",
         "worker_running",
         "release_pending",

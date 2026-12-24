@@ -41,6 +41,7 @@ pub const TICK_EVERY: Duration = Duration::from_secs(5);
 const INSTRUCTIONS: &str = "EO Mini runs work items through the project's pipeline (eom/pipelines/). \
 Create an item with item_create, then call next and do what its answer says, following its rule, until it says idle or tells you to stop. \
 next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
+When it gives several workers at once (spawn_subagents), start them all before you wait for any. \
 Workers use brief, attachment_read, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
@@ -1252,7 +1253,7 @@ impl Server {
 
     #[tool(
         name = "next",
-        description = "What to do next for the items this session drives: a worker to spawn, a question for the person, or what each item waits on. Follow the rule in the answer. Never waits.",
+        description = "What to do next for the items this session drives: a worker to spawn (or several at once), a question for the person, or what each item waits on. Follow the rule in the answer. Never waits.",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
