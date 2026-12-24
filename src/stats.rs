@@ -7,14 +7,14 @@
 //! what happened before the item's first pull request; tries and review
 //! rounds come from the orders. It only reads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::pipeline::{self, Pipeline, Step};
+use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::project::{Found, Project};
 use crate::registry::{ProjectRow, Registry, RepoRow};
 use crate::store::Store;
@@ -95,7 +95,8 @@ pub struct ItemStats {
     /// that ended with a question to the person, or with its agent session,
     /// isn't one. None when the item's rules can't be read.
     pub tries: Option<usize>,
-    /// How often a reviewer gave its verdict. None as for `tries`.
+    /// How often it was reviewed: each time it reached a review step and got
+    /// a verdict there. None as for `tries`.
     pub review_rounds: Option<usize>,
 }
 
@@ -319,11 +320,14 @@ enum Work {
 }
 
 fn work_of(step: &Step) -> Work {
-    match step.role.as_deref().unwrap_or("implementer") {
-        "implementer" => Work::Implements,
-        "reviewer" => Work::Reviews,
-        "planner" | pipeline::DRIVER_ROLE => Work::Other,
-        // A role this eom doesn't know by name: by what its step does.
+    match step.role.as_deref() {
+        Some("implementer") => Work::Implements,
+        Some("reviewer") => Work::Reviews,
+        Some("planner" | pipeline::DRIVER_ROLE) => Work::Other,
+        // An agent step that names no role is the implementer's.
+        None if step.kind() == Some(Kind::Agent) => Work::Implements,
+        // A role or a kind of step this code doesn't know by name: by what
+        // the step does.
         _ if step.verify.as_ref().is_some_and(|v| !v.is_empty()) => Work::Implements,
         _ if step.routes.contains_key("approved") => Work::Reviews,
         _ => Work::Other,
@@ -373,12 +377,15 @@ fn read_items(store: &Store, first_repo: Option<&str>) -> Result<Vec<ItemStats>>
     }
 
     // Tries and review rounds, and how many changes each review asked for.
+    // Several verdicts on one entry into a step are one round.
+    let mut reviewed: HashSet<i64> = HashSet::new();
     let mut asked_for: HashMap<String, usize> = HashMap::new();
     let mut pipelines: HashMap<(i64, String), Option<Pipeline>> = HashMap::new();
     {
         let mut stmt = tx.prepare(
             "SELECT o.token_id, o.item_id, o.step, o.state, o.result, o.answer,
-                    (SELECT COUNT(*) FROM leases l WHERE l.order_id = o.id AND l.counts_as_attempt = 1)
+                    (SELECT COUNT(*) FROM leases l WHERE l.order_id = o.id AND l.counts_as_attempt = 1),
+                    COALESCE(o.entry_id, -o.id)
              FROM orders o ORDER BY o.id",
         )?;
         let mut rows = stmt.query([])?;
@@ -418,7 +425,8 @@ fn read_items(store: &Store, first_repo: Option<&str>) -> Result<Vec<ItemStats>>
                     let silent: i64 = r.get(6)?;
                     (answered + usize::from(running) + silent.max(0) as usize, 0)
                 }
-                Work::Reviews => (0, answered),
+                Work::Reviews if answered > 0 => (0, usize::from(reviewed.insert(r.get(7)?))),
+                Work::Reviews => (0, 0),
                 Work::Other => (0, 0),
             };
             let item = &mut items[i];
@@ -756,6 +764,10 @@ mod tests {
         assert_eq!(own("implement"), Work::Implements);
         assert_eq!(own("review"), Work::Reviews);
         assert_eq!(own("plan-replies"), Work::Other);
+        // So does a kind of step this eom doesn't know, with no role.
+        let mut s = p.step("review").unwrap().clone();
+        (s.kind, s.role) = ("panel".into(), None);
+        assert_eq!(work_of(&s), Work::Reviews);
     }
 
     #[test]

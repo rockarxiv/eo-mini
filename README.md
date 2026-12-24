@@ -86,7 +86,7 @@ Give the session a screenshot, a log or a spec with the work and it attaches the
 - **Review changes:** each change a reviewer listed when it sent the work back.
 - **Failed tests:** test runs that failed, not single tests; EO Mini doesn't record how many tests failed in a run. **Other checks** are check runs that failed on something else, like a secret or a hook.
 - **Tries:** an implementer's turns that ended with its work or with no answer, and the one at work now, over the item's whole life. A turn that ended with a question to you isn't one.
-- **Review rounds:** the times a reviewer gave its verdict.
+- **Review rounds:** the times it reached a review and got a verdict.
 
 What was caught after an item's first pull request opened is counted apart. An item that never had one counts as before. Failures of the pull request's own CI aren't counted.
 

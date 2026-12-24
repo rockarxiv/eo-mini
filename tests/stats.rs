@@ -78,6 +78,18 @@ fn it_counts_reviews_and_tries_per_item_and_adds_them_up() {
     assert_eq!(i.caught_before_pr, caught(2, 0, 0));
     assert_eq!(i.caught_after_pr, Caught::default());
     assert_eq!(i.repo, "app");
+    // A second verdict on the same entry into the step isn't another round.
+    engine
+        .store
+        .conn()
+        .execute(
+            "INSERT INTO orders (token_id, item_id, step, entry_id, state, generation, result, created_at)
+             SELECT 't_twin', item_id, step, entry_id, 'submitted', 1, result, created_at
+             FROM orders WHERE step = 'review' ORDER BY id DESC LIMIT 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(one(&engine, &finished).review_rounds, Some(2));
 
     // A turn that ended with a question isn't a try; the one at work is.
     let asking = create_loop(&engine, &driver, "Attachments");
