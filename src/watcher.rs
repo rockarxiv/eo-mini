@@ -279,7 +279,8 @@ impl Engine {
             return Ok(out);
         }
         let mut items = Vec::new();
-        let paused = self.paused_items()?;
+        let mut paused = self.paused_items()?;
+        paused.extend(self.restoring_items()?);
         for id in self.watcher_scope()? {
             let key: String =
                 self.conn()
@@ -383,8 +384,9 @@ impl Engine {
             "SELECT d.id, i.key, d.question, d.results, d.worker_question,
                     d.watcher_reported_at, d.watcher_offers
              FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state IN ('pending', 'relayed') AND {cond}
-             ORDER BY d.created_at"
+             WHERE d.state IN ('pending', 'relayed') AND {cond} AND NOT {}
+             ORDER BY d.created_at",
+            crate::transfer::EXPORTED
         ))?;
         let rows = stmt.query_map([arg], |r| {
             Ok((

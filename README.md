@@ -81,6 +81,8 @@ A project can give each worker role more skills and MCP servers, under `agents` 
 
 Give the session a screenshot, a log or a spec with the work and it attaches the files to the item (`item_create`'s `attachments`, or `item_update` for an item already filed). EO Mini keeps a copy, every brief lists them, and the workers read them with `attachment_read`.
 
+Move an item to your other computer, or hand it to a colleague, with `eom item export APP-12` and, in their clone, `eom item import <file>` (or ask the session to). Its history, files, branch and unfinished edits go along, and the copy left behind is paused, so it's worked in one place at a time. [`docs/hand-over.md`](docs/hand-over.md) says what moves and what doesn't.
+
 Break `eom/pipelines/delivery.yaml` and run `eom validate` again: drop a route (say `needs_input` under `implement`), or remove `review`'s `cycles_exhausted` route so its move back to `implement` has no way out. `eom validate` names the step and the rule. [`docs/pipelines.md`](docs/pipelines.md) lists every rule.
 
 The rest of the design:
@@ -90,6 +92,7 @@ The rest of the design:
 - [`docs/slices.md`](docs/slices.md): the build order cut into small slices, each with something to try and the test that proves it.
 - [`docs/scripts.md`](docs/scripts.md): project scripts: the manifest, what a script reads and answers, and how an item keeps its copy.
 - [`docs/watches.md`](docs/watches.md): the Codex experiment: what EO Mini records about its host, what the Codex documentation says, and the results so far.
+- [`docs/hand-over.md`](docs/hand-over.md): moving an item to another computer: what goes in the file, what stays, and importing one from someone else.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md): restoring an item's work from its archive, and what to do when a job or a setup fails.
 - [`docs/eo-today.md`](docs/eo-today.md): how EO runs agents and scripts today, with file references, for the parts EO Mini borrows.
 

@@ -53,6 +53,22 @@ impl Github {
         gh
     }
 
+    /// The same GitHub as another clone sees it: its pull requests as they
+    /// are now, in the clone at `dir`.
+    pub fn seen_from(&self, dir: &Path) -> Github {
+        let common = git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let gh = Github {
+            _tmp: tempfile::tempdir().unwrap(),
+            remote: self.remote.clone(),
+            state: Path::new(&common).join("fake-github.json"),
+        };
+        gh.save(&self.load());
+        gh
+    }
+
     pub fn load(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(&self.state).unwrap()).unwrap()
     }

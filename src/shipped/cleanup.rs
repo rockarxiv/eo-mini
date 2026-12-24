@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
@@ -25,11 +26,53 @@ pub fn run(input: &Input) -> Output {
     }
 }
 
-fn identity(s: Safe) -> Safe {
+/// EO Mini's own name on the commits it makes to keep work.
+pub fn identity(s: Safe) -> Safe {
     s.with_env("GIT_AUTHOR_NAME", "EO Mini")
         .with_env("GIT_AUTHOR_EMAIL", "eom@localhost")
         .with_env("GIT_COMMITTER_NAME", "EO Mini")
         .with_env("GIT_COMMITTER_EMAIL", "eom@localhost")
+}
+
+/// A worktree's files as they are: ignored ones left out, untracked ones in.
+pub struct WorktreeSnapshot {
+    /// The worktree's last commit.
+    pub head: String,
+    /// The tree its files make.
+    pub tree: String,
+    /// Whether that differs from its last commit's.
+    pub uncommitted: bool,
+}
+
+/// Records a worktree's files as a tree, leaving its own index alone and
+/// leaving out the files named in `without`. `None` when it has no commit.
+pub fn worktree_snapshot(
+    admin: &Path,
+    path: &Path,
+    without: &[String],
+) -> Result<Option<WorktreeSnapshot>> {
+    let wt = identity(Safe::worktree(admin, path));
+    let Some(head) = wt.try_run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) else {
+        return Ok(None);
+    };
+    let index = admin.join("eom-archive-index");
+    let _ = fs::remove_file(&index);
+    let wt = wt.with_env("GIT_INDEX_FILE", index.to_string_lossy().to_string());
+    let mut add: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
+    add.extend(without.iter().map(|w| format!(":(exclude,literal){w}")));
+    let add: Vec<&str> = add.iter().map(String::as_str).collect();
+    let tree = wt
+        .run(&["read-tree", "HEAD"])
+        .and_then(|_| wt.run(&add))
+        .and_then(|_| wt.run(&["write-tree"]));
+    let _ = fs::remove_file(&index);
+    let tree = tree.context("can't record the worktree's files")?;
+    let head_tree = wt.run(&["rev-parse", "HEAD^{tree}"])?;
+    Ok(Some(WorktreeSnapshot {
+        uncommitted: tree != head_tree,
+        head,
+        tree,
+    }))
 }
 
 fn clean(input: &Input) -> Result<Output> {
@@ -59,28 +102,29 @@ fn clean(input: &Input) -> Result<Output> {
     // What to archive: the worktree's files on top of its last commit, or the
     // branch tip when there's no worktree left.
     let mut snapshot: Option<(String, String, bool)> = None; // (parent, tree, uncommitted)
-    if let Some(admin) = &admin {
-        let wt = identity(Safe::worktree(admin, path));
-        if let Some(head) = wt.try_run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
-            let index = admin.join("eom-archive-index");
-            let _ = fs::remove_file(&index);
-            let wt = wt.with_env("GIT_INDEX_FILE", index.to_string_lossy().to_string());
-            let tree = wt
-                .run(&["read-tree", "HEAD"])
-                .and_then(|_| wt.run(&["add", "-A", "--", "."]))
-                .and_then(|_| wt.run(&["write-tree"]));
-            let _ = fs::remove_file(&index);
-            let tree = tree.context("can't record the worktree's files for the archive")?;
-            let head_tree = wt.run(&["rev-parse", "HEAD^{tree}"])?;
-            let uncommitted = tree != head_tree;
-            snapshot = Some((head, tree, uncommitted));
-        }
+    if let Some(admin) = &admin
+        && let Some(s) = worktree_snapshot(admin, path, &[])?
+    {
+        snapshot = Some((s.head, s.tree, s.uncommitted));
     }
     if snapshot.is_none()
         && let Some(tip) = &branch_tip
     {
         let tree = repo.run(&["rev-parse", &format!("{tip}^{{tree}}")])?;
         snapshot = Some((tip.clone(), tree, false));
+    }
+
+    // An imported item cancelled before its worktree was made: the files it
+    // was exported with are only in the commit the import kept.
+    if admin.is_none()
+        && let Some(r) = &input.restore
+        && let Some((tip, tree, uncommitted)) = &mut snapshot
+        && let Some(c) = &r.uncommitted
+        && repo.try_run(&["rev-parse", &format!("{c}^1")]).as_ref() == Some(tip)
+        && let Some(t) = repo.try_run(&["rev-parse", &format!("{c}^{{tree}}")])
+    {
+        *tree = t;
+        *uncommitted = true;
     }
 
     let mut archive = serde_json::Value::Null;
@@ -130,6 +174,10 @@ fn clean(input: &Input) -> Result<Output> {
             "uncommitted": uncommitted,
             "created": created,
         });
+    }
+
+    for name in input.restore.iter().flat_map(|r| &r.refs) {
+        let _ = repo.try_run(&["update-ref", "-d", name]);
     }
 
     // A `done` step: the branch must end at the last reviewed, verified
