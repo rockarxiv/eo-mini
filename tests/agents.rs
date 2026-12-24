@@ -303,7 +303,7 @@ fn doctor_says_when_the_agents_fall_behind_eom() {
     install(&repo.dir);
     let t = doctor();
     assert!(
-        t.contains("The project's own Claude Code worker agents match eom/'s `agents` (eom-implementer, eom-reviewer)"),
+        t.contains("The project's own Claude Code worker agents match the skills and MCP servers eom/ gives the roles (eom-implementer, eom-reviewer)"),
         "{t}"
     );
     assert!(!t.contains("Codex has no MCP server"), "no Codex here: {t}");

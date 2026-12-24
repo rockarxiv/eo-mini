@@ -340,8 +340,27 @@ fn driver_step_rule(tok: &str) -> String {
     )
 }
 
-fn worker_prompt(role: &str, tok: &str) -> String {
+fn worker_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str) -> String {
+    use crate::roles::Access;
+    // A role of the project's own: its standing rules are in the brief, and
+    // its limits are those of its access.
+    let own = own.map(|r| {
+        let limits = match r.access {
+            Access::Read => "Only read: edit no file and run no command.",
+            Access::Run => {
+                "Read, and run only commands that change nothing; edit, create and delete no file."
+            }
+            Access::Edit => {
+                "Edit files only in the directory the brief names, by absolute path. Don't commit; EO Mini commits for you."
+            }
+        };
+        format!(
+            "You work as this project's own role {}: the brief's role_rules say what your job is, in place of any other description of it you were given. {limits}",
+            r.name
+        )
+    });
     let work = match role {
+        _ if own.is_some() => own.as_deref().unwrap_or_default(),
         "implementer" => {
             "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Before you submit, run only the tests that cover the code you changed, none if the brief says the item's tests are none: EO Mini's checks run the item's tests after you submit, and CI runs everything. Say in your notes which tests you ran and which you couldn't run."
         }
@@ -356,7 +375,8 @@ fn worker_prompt(role: &str, tok: &str) -> String {
 /// The roles whose worker carries on across an item's laps when the host can
 /// continue it: the implementer keeps what it learned about the change (EO
 /// keeps one implementer thread per item). A reviewer starts fresh each time,
-/// for a fresh read.
+/// for a fresh read. A project's own role follows its access: one that edits
+/// carries on, any other starts fresh.
 pub const CONTINUED_ROLES: &[&str] = &["implementer"];
 
 /// The longest `worker_id` EO Mini keeps.
@@ -394,10 +414,10 @@ pub struct WorkerReport {
     pub continued: Option<bool>,
 }
 
-fn continue_prompt(role: &str, tok: &str, from: &str) -> String {
+fn continue_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str, from: &str) -> String {
     format!(
         "There's a new EO Mini order for the item you worked on as order {from}: {tok}. That earlier token has ended; use only {tok} from now on. Call the eom MCP server's brief tool with order_token \"{tok}\" first: it says why the item came back to you. {}",
-        worker_prompt(role, tok)
+        worker_prompt(role, own, tok)
             .split_once(" first. ")
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_default()
@@ -1500,21 +1520,40 @@ impl Engine {
             }
             return Ok(v);
         }
+        // A role of the project's own runs on the shipped agent with the
+        // same access, under the limits that agent has.
+        let own_role = ir.own_role(&role);
+        let shipped = own_role
+            .as_ref()
+            .map_or(role.as_str(), |r| r.access.shipped_role());
         // A role the project gives skills or MCP servers runs on the
         // project's own Claude Code agent (`eom install --agent claude`),
         // with the usual agent as its fallback.
+        let has_extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r).is_some(),
+            None => {
+                crate::agents::ROLES.contains(&role.as_str())
+                    && crate::agents::for_role(&self.project.config, &role).is_some()
+            }
+        };
+        // An agent file written when the role had more access than the item's
+        // rules give it would hand the worker tools it may not have.
+        let too_wide = own_role.as_ref().is_some_and(|r| {
+            crate::agents::claude_file_access(&crate::agents::claude_file(
+                &self.project.repo.toplevel,
+                &role,
+            ))
+            .is_some_and(|a| a > r.access)
+        });
         let own = match host {
-            Host::ClaudeCode | Host::ClaudePlugin
-                if crate::agents::ROLES.contains(&role.as_str())
-                    && crate::agents::for_role(&self.project.config, &role).is_some() =>
-            {
+            Host::ClaudeCode | Host::ClaudePlugin if has_extras && !too_wide => {
                 Some(crate::agents::claude_name(&role))
             }
             _ => None,
         };
         let (agent, fallback, mut rule) = match &own {
             Some(name) => {
-                let fallback = host.agent(&role).to_string();
+                let fallback = host.agent(shipped).to_string();
                 let rule = format!(
                     "{} If the host says there is no {name} agent, spawn {fallback} with the same prompt instead, and tell the person this project's {name} agent wasn't found, so the worker went without the skills and MCP servers eom/ gives the {role} (`eom install --agent claude` in the folder this session started in writes it; then start a new session).",
                     host.spawn_rule_for(name)
@@ -1522,12 +1561,15 @@ impl Engine {
                 (name.clone(), fallback, rule)
             }
             None => {
-                let agent = host.agent(&role);
-                (
-                    agent.to_string(),
-                    host.fallback_agent().to_string(),
-                    host.spawn_rule(agent),
-                )
+                let agent = host.agent(shipped);
+                let mut rule = host.spawn_rule(agent);
+                if has_extras && too_wide && matches!(host, Host::ClaudeCode | Host::ClaudePlugin) {
+                    rule = format!(
+                        "{rule} Tell the person {} lets the {role} do more than its role file allows, so the worker runs without the skills and MCP servers eom/ gives it until `eom install --agent claude` writes that file again and a new session starts.",
+                        crate::agents::claude_name(&role)
+                    );
+                }
+                (agent.to_string(), host.fallback_agent().to_string(), rule)
             }
         };
         let model = host
@@ -1540,7 +1582,10 @@ impl Engine {
             "UPDATE leases SET agent = ?1, model = ?2 WHERE order_id = ?3 AND generation = ?4",
             params![agent, model, order.id, generation],
         )?;
-        let carry_on = CONTINUED_ROLES.contains(&role.as_str());
+        let carry_on = match &own_role {
+            Some(r) => r.access == crate::roles::Access::Edit,
+            None => CONTINUED_ROLES.contains(&role.as_str()),
+        };
         let earlier = if carry_on && !watcher && !self.is_watcher(driver)? {
             self.earlier_worker(
                 &item,
@@ -1572,7 +1617,7 @@ impl Engine {
             json!({
                 "worker_id": worker,
                 "from_order": from,
-                "prompt": continue_prompt(&role, &tok, from),
+                "prompt": continue_prompt(&role, own_role.as_ref(), &tok, from),
             })
         });
         if let Some((worker, from)) = &earlier {
@@ -1595,7 +1640,7 @@ impl Engine {
             "agent": agent,
             "fallback_agent": fallback,
             "order": tok,
-            "prompt": worker_prompt(&role, &tok),
+            "prompt": worker_prompt(&role, own_role.as_ref(), &tok),
             "rule": rule,
         });
         if let Some(m) = model {
@@ -1939,8 +1984,16 @@ impl Engine {
         }
         // The role's extras, as `next` reads them (no role is the implementer).
         let role = step.role.as_deref().unwrap_or("implementer");
-        if let Some(e) = crate::agents::for_role(&self.project.config, role) {
+        let own_role = self.item_rules(&item)?.own_role(role);
+        let extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r),
+            None => crate::agents::for_role(&self.project.config, role).cloned(),
+        };
+        if let Some(e) = &extras {
             brief["agent_extras"] = crate::agents::brief_part(e);
+        }
+        if let Some(r) = &own_role {
+            brief["role_rules"] = r.brief_part();
         }
         if let Some(files) = self.brief_attachments(item.id)? {
             brief["attachments"] = files;
@@ -2244,6 +2297,9 @@ impl Engine {
             self.drop_empty_leftovers(&item)?;
         }
         let verify_now = verifies && result != "no_change";
+        let ir = self.item_rules(&item)?;
+        let reviews = ir.reviews(&step);
+        let own_role = step.role.as_deref().and_then(|r| ir.own_role(r));
         let mut verify_job: Option<String> = None;
         self.tx(|| {
             let current = self.order_by_id(order.id)?;
@@ -2273,7 +2329,7 @@ impl Engine {
                 "submitted",
                 json!({ "order": tok, "result": result }),
             )?;
-            if step.role.as_deref() == Some("reviewer") {
+            if reviews {
                 self.conn().execute(
                     "UPDATE items SET last_reviewed_commit = last_verified_commit WHERE id = ?1",
                     [order.item_id],
@@ -2302,6 +2358,11 @@ impl Engine {
             };
             let mut payload = answer.clone();
             payload["order"] = json!(tok);
+            if let Some(r) = &own_role
+                && payload.get("role").is_none()
+            {
+                payload["role"] = json!(r.name);
+            }
             self.route(order.item_id, &order.step, &result, kind, payload)
         })?;
         let _ = self.tick_at(self.now());

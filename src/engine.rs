@@ -411,6 +411,30 @@ pub(crate) struct ItemRules {
     pub(crate) pipeline: Pipeline,
 }
 
+impl ItemRules {
+    /// The project's own role behind `name`, in the item's rules; `None`
+    /// for a role EO Mini ships.
+    pub(crate) fn own_role(&self, name: &str) -> Option<crate::roles::Role> {
+        self.rules.roles().remove(name)
+    }
+
+    /// Whether `step` judges the change, so its `approved` binds what may
+    /// go out: the reviewer's steps, and those of a project's own role that
+    /// edits nothing and may answer `approved`.
+    pub(crate) fn reviews(&self, step: &pipeline::Step) -> bool {
+        let role = step.role.as_deref().unwrap_or_default();
+        role == "reviewer"
+            || (self
+                .own_role(role)
+                .is_some_and(|r| r.access != crate::roles::Access::Edit)
+                && step
+                    .action
+                    .as_deref()
+                    .and_then(|a| self.rules.actions().remove(a))
+                    .is_some_and(|a| a.results.iter().any(|r| r == "approved")))
+    }
+}
+
 impl Engine {
     /// Opens the project's store. Runs no migrations.
     pub fn open(project: Project, eom_bin: PathBuf) -> Result<Engine> {
@@ -4518,10 +4542,12 @@ fn check_pipeline(
 ) -> Result<(Result<Pipeline>, Vec<validate::Finding>, Result<()>)> {
     let actions = rules.actions();
     let custom = rules.custom_manifests();
+    let roles = rules.roles();
     let vctx = validate::Context {
         actions: &actions,
         project: Some(config),
         scripts: &custom,
+        roles: &roles,
     };
     let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
     let findings = validate::validate_pipeline(&file, src, &vctx);

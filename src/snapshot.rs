@@ -45,6 +45,10 @@ pub struct Rules {
     /// File stem → text.
     pub pipelines: BTreeMap<String, String>,
     pub actions: BTreeMap<String, String>,
+    /// The project's own worker roles (`eom/roles/`). Left out when there
+    /// are none, so a snapshot without them reads as it always did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, String>,
     /// `name@version` → SHA-256 of the manifest built into this binary.
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
@@ -79,6 +83,11 @@ impl Rules {
             }
         }
         out
+    }
+
+    /// The project's own roles that read and have no problems.
+    pub fn roles(&self) -> crate::roles::Roles {
+        crate::roles::usable(&self.roles)
     }
 
     /// The fingerprints `eom/allowed-findings.yaml` allows for every item.
@@ -151,6 +160,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
             project_yaml,
             pipelines: BTreeMap::new(),
             actions: BTreeMap::new(),
+            roles: BTreeMap::new(),
             scripts: BTreeMap::new(),
             custom_scripts: crate::custom::at_commit(&top, &rel, c),
             allowed_findings: crate::git::try_run(
@@ -164,6 +174,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         for (sub, map) in [
             ("pipelines", &mut rules.pipelines),
             ("actions", &mut rules.actions),
+            (crate::roles::DIR, &mut rules.roles),
         ] {
             let listing = crate::git::try_run(
                 &top,
@@ -197,6 +208,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
         project_yaml,
         pipelines: BTreeMap::new(),
         actions: BTreeMap::new(),
+        roles: BTreeMap::new(),
         scripts: BTreeMap::new(),
         custom_scripts: crate::custom::in_tree(eom_dir),
         allowed_findings: fs::read_to_string(eom_dir.join(crate::scan::ALLOWED_FINDINGS_FILE)).ok(),
@@ -204,6 +216,7 @@ pub fn take(repo: &Repo, eom_dir: &Path, commit: Option<&str>) -> Result<Rules> 
     for (sub, map) in [
         ("pipelines", &mut rules.pipelines),
         ("actions", &mut rules.actions),
+        (crate::roles::DIR, &mut rules.roles),
     ] {
         let Ok(rd) = fs::read_dir(eom_dir.join(sub)) else {
             continue;
@@ -259,6 +272,7 @@ pub fn take_for(ctx: &crate::repos::RepoCtx, commit: Option<&str>) -> Result<Rul
             .context("can't write the repository's settings")?,
         pipelines,
         actions,
+        roles: BTreeMap::new(),
         scripts: BTreeMap::new(),
         custom_scripts: BTreeMap::new(),
         allowed_findings: None,

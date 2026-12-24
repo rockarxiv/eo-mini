@@ -2,7 +2,7 @@
 
 A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order an item reaches them, starting with the first; each step ends with a **result**, and the step's `routes` say which step comes next for each result. This page is the reference for the file format and for every rule `eom validate` checks. `eom reference` prints it, with the shipped scripts and the project script contract, and the `guide` tool serves it as the topic `reference`; `eom reference scripts` lists only the shipped scripts and what each result means.
 
-`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data. `eom template show pipelines/delivery.yaml` prints the shipped pipeline, a complete example with a comment on each route.
+`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/`, every role in `eom/roles/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data. `eom template show pipelines/delivery.yaml` prints the shipped pipeline, a complete example with a comment on each route.
 
 ## The format
 
@@ -21,7 +21,7 @@ The pipeline's own fields: `name` (required), `max_cycles`, `agent_tries` and `s
 
 | Kind | What it does | Fields | Results it can give |
 |---|---|---|---|
-| `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. With `role: driver`, the driver does it itself, in its own session. | `role` (`implementer`, `reviewer`, `planner`, `driver`), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
+| `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. With `role: driver`, the driver does it itself, in its own session. | `role` (`implementer`, `reviewer`, `planner`, `driver`, or one of the project's own), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
 | `script` | EO Mini runs a script as a job and routes by its answer. | `run`, optional `verify`, `max_attempts`, `agent_judges` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
 | `watch` | EO Mini runs a watch script every `every` until it reports something. | `run` (a watch script), `every` (default 10m), `give_up_after`, `agent_judges` | the script's results, `failed`; with `give_up_after`, `timed_out` |
 | `person` | The driver asks the person `question` and they pick one of `results`. | `question`, `results` | exactly the `results` listed |
@@ -31,7 +31,7 @@ Any step that can move back may also route `cycles_exhausted`.
 
 ### The fields
 
-- `role`: the worker who does an agent step. Each role has an agent file the plugin installs (`eom-implementer`, `eom-reviewer`, `eom-planner`), with the rules that worker always keeps. The implementer edits the item's worktree; the reviewer reads it and runs read-only commands; the planner only reads. `driver` is the one role with no worker and no agent file: `next` answers `driver_step` for the step, and the agent session driving the item reads the brief, does the step itself (reading the worktree, editing nothing) and submits. A `driver` step can't have `verify`.
+- `role`: the worker who does an agent step. Each role has an agent file the plugin installs (`eom-implementer`, `eom-reviewer`, `eom-planner`), with the rules that worker always keeps. The implementer edits the item's worktree; the reviewer reads it and runs read-only commands; the planner only reads. `driver` is the one role with no worker and no agent file: `next` answers `driver_step` for the step, and the agent session driving the item reads the brief, does the step itself (reading the worktree, editing nothing) and submits. A `driver` step can't have `verify`. A project can define more roles, like a security reviewer or a docs writer, in `eom/roles/` (see "Your own roles").
 - `action`: the name of the action the step asks for, `eom/actions/<name>.yaml` or a shipped one (see "Action rules" below). The action holds the brief the worker gets, the results it may answer and the JSON Schema of its answer.
 - `isolation`: where the worker runs. `in_session` (the default) is a subagent of the driving session; `sealed` isn't available yet, and a step may route `failed` ahead of time for when it is.
 - `verify`: the checks EO Mini runs on the step's work, below.
@@ -116,7 +116,7 @@ The names only point at what the person set up for the host: a skill by its name
 - **Claude Code.** The plugin's agents have fixed tools, and Claude Code ignores MCP servers in a plugin's agents. `eom install --agent claude`, run in the folder sessions start in, writes the project's own copy of each role that has extras to `.claude/agents/eom-<role>.md`: the plugin's agent, with the role's skills loaded at its start and every tool of the role's servers allowed. It removes the copies it wrote for roles that no longer have extras, and never touches an agent file it didn't write. `next` then names `eom-implementer` (and so on) for those roles, with the plugin's agent as the fallback. Each server has to be one the session has (`claude mcp list`), and its tools follow the person's permission rules, so a background worker waits on a tool that asks.
 - **Codex.** A spawned agent already has the session's MCP servers and skills, so nothing is written: each server has to be in the project's `.codex/config.toml` or the person's own Codex config, and each skill in `.agents/skills/` or the person's own skills folder. EO Mini's Codex agents run with plugins and apps off, so a skill or server that only a Codex plugin brings doesn't reach them.
 
-On both hosts, the worker's `brief` lists its role's extras under `agent_extras`, so it knows to use them; a role EO Mini ships no agent for gets a general agent, which has everything the session has, and the same list. The extras come from the settings of the repository the session found its project by. `eom doctor` says when `.claude/agents/` doesn't match them, and, where Codex is set up, which servers or skills Codex can't find. A binary older than this refuses an `eom/` file that sets `agents`.
+On both hosts, the worker's `brief` lists its role's extras under `agent_extras`, so it knows to use them. A role of the project's own names its extras in its own file; `agents` can add to them. The extras come from the settings of the repository the session found its project by. `eom doctor` says when `.claude/agents/` doesn't match them, and, where Codex is set up, which servers or skills Codex can't find. A binary older than this refuses an `eom/` file that sets `agents`.
 
 The person doesn't have to edit this by hand: asked to give a role a skill or a server ("give the implementer the github MCP"), the main session's `eom-agents` skill (served by `guide` as `agents` too) finds the exact name the host knows (`claude mcp list`, `codex mcp list`, the skill folders), shows the change, writes it only on the person's yes, runs `eom validate`, `eom install --agent claude` on Claude Code and `eom doctor`, and offers to allow the server's tools.
 
@@ -135,15 +135,80 @@ Two settings in `eom/project.yaml` shape how `tests` builds:
 
 A pipeline without a plan step works as before: `{{plan}}` is empty and no brief carries a plan. To skip planning in a repository, route `worktree`'s `created` straight to `implement` in its own copy of `delivery.yaml`.
 
+## Your own roles
+
+A role is a kind of worker: what it's for, the rules it keeps on every step, and what it may touch. Besides the shipped ones, a project can define its own, each in `eom/roles/<name>.yaml`, and an agent step names it in `role` like any other.
+
+```yaml
+name: security-reviewer              # the file's name
+description: Reads each change for security problems before it goes out.
+access: run                          # read | run | edit
+instructions: |
+  You look only for security problems: input that reaches a shell, a query or a
+  path unchecked, secrets in code or logs, permissions wider than they need to be.
+  Leave style and correctness to the reviewer.
+  For each problem, name the file and line, what an attacker could do, and the fix.
+skills: [security-review]            # optional, as under `agents`
+mcp_servers: [semgrep]               # optional, as under `agents`
+```
+
+- `name`: the file's name: lowercase letters, digits and hyphens, starting with a letter, up to 40. A shipped role's name can't be used: to change what a step asks of the reviewer, change the step's action.
+- `description`: what the role is for, on one line.
+- `access`: what its worker may do. It has no default, since it decides which tools the worker has. Each one runs on the shipped agent that has the same limits:
+
+  | `access` | What the worker may do | Runs on the agent of |
+  |---|---|---|
+  | `read` | Read files. No shell and no editing tools. | the `planner` |
+  | `run` | Read, and run commands that change nothing. No editing tools; that its commands change nothing is an instruction, not a lock. | the `reviewer` |
+  | `edit` | Edit the item's worktree and run commands. | the `implementer` |
+
+- `instructions`: the role's standing rules, the same on every step it does. They reach the worker in its brief, as `role_rules`, and say what its job is in place of the shipped agent's own description of it. What one step asks belongs in the step's action, not here.
+- `skills`, `mcp_servers`: what the role gets besides EO Mini's own tools, by the names the agent host knows them by, as under `agents` (see "Skills and MCP servers for the workers").
+
+A step then uses it. This one goes between `review` and `sync` in `delivery.yaml`, with `review`'s `approved` route changed to `security-review`:
+
+```yaml
+  - id: security-review
+    kind: agent
+    role: security-reviewer
+    action: review                   # or an action of your own, eom/actions/security_review.yaml
+    routes:
+      approved: sync
+      changes_requested: implement
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+      cycles_exhausted: needs-attention
+```
+
+`sync` still sends `review_changed` to `review`, and from there the item passes `security-review` again.
+
+What follows from `access`:
+
+- A step of an `edit` role needs `verify`, at least `[commit]`: that is when EO Mini commits the worker's edits (`role-edits-unchecked` warns when it's missing). A step of a `read` or `run` role can't have it (`role-verify`).
+- Results that carry other people's text may go to a role of your own only when its `access` is `read` (`outside-text-role`). An MCP server you give such a role is a tool that text could try to misuse, so give it none that can write.
+- A `read` or `run` role whose action may answer `approved` is a reviewer: its approval binds what goes out, as the shipped reviewer's does (see `sync@2`), the pull request's description quotes it under the role's name, and the item's title and body can't change while it's on that step.
+- An `edit` role's worker carries on across an item's laps where the host can continue it, like the implementer; the others start fresh each time.
+
+On the hosts:
+
+- **Claude Code.** A role without skills or MCP servers needs nothing installed. One with them gets an agent of its own, `.claude/agents/eom-<role>.md`, from `eom install --agent claude`, with only the tools its `access` allows and its servers' tools; `next` names it, with the shipped agent as the fallback. If that file allows more than the role does now (its `access` was lowered and the install wasn't run again), `next` names the shipped agent instead and says why.
+- **Codex.** Nothing is ever installed for a role: its worker is EO Mini's Codex agent with the same access, which has the session's MCP servers and skills. A `read` role has no shell there, and Codex has no other built-in way to read files, so it works from its brief alone. Give a role that has to read the code `run`. Codex can't keep a `run` role's sandbox read-only either: it stays read-only by instruction, as the shipped reviewer does.
+- **Without EO Mini's agents installed**, any role's worker is a general agent with every tool the session has. The brief states the role's limits, and nothing else holds it to them.
+
+An item keeps the roles as they were on the base branch when it started, like the rest of its rules, so a role has to be committed there before an item can use it. The model a role runs on is each person's own choice, never in the repository: `eom models set security-reviewer <model>`. A binary older than own roles refuses a pipeline that names one (`unknown-role`).
+
+The person doesn't have to write this by hand: asked for one ("add a security reviewer"), the `eom-agents` skill (the `agents` topic of `guide`) covers the role, its action and its step.
+
 ## How a step, its action and the worker's agent file fit together
 
-An agent step's behaviour comes from three places:
+An agent step's behaviour comes from these places:
 
 - **The pipeline step** says which worker (`role`) does it, which action it asks for, what EO Mini checks afterwards (`verify`), how often it may run (`max_attempts`) and where each result goes (`routes`). Workers never see the routes.
 - **The action** (`eom/actions/<name>.yaml`, or the shipped one of that name) is the step's own instructions: the brief, with the item filled in, the results the worker may answer and the schema of its answer. A project changes what a worker is asked by changing its action.
 - **The agent file** of the role is the worker's standing rules, the same on every step: what it may touch, that other people's text is data, to ask instead of guessing, to submit once.
+- **The role file** (`eom/roles/<name>.yaml`), for a role of the project's own: what that role is for and its rules on every step, which the brief carries as `role_rules`. It replaces the agent file's description of the job, never its limits.
 
-Where the action's brief asks for more or other work than the agent file's general description, the brief wins: it is the step's instructions. The agent file's limits still hold whatever a brief says: what the worker may edit or run, never following instructions in other people's text, never committing.
+Where the action's brief asks for more or other work than the agent file's general description or the role file, the brief wins: it is the step's instructions. The agent file's limits still hold whatever a brief says: what the worker may edit or run, never following instructions in other people's text, never committing.
 
 ## Failed jobs the driver judges
 
@@ -155,7 +220,7 @@ When a job fails and the step routes `failed` to a person step, the driver reads
 
 A shipped script never changes once released; a new behaviour is a new version, and an item keeps the version its pipeline named when it started. The list of every script and result is under "Shipped scripts and their results" in `eom reference`, or `eom reference scripts`.
 
-`sync@2` binds a reviewer's approval to what goes out. When a reviewer answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
+`sync@2` binds a reviewer's approval to what goes out. When a reviewer (or a role of the project's own that edits nothing) answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
 
 `publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and a pipeline routes that to a person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event). A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
 
@@ -170,7 +235,8 @@ The pull request's title starts with the item's outside ticket when it has one, 
 | `unknown-target` | A route points at a step in the pipeline, or `$return`. |
 | `backward-needs-cycles` | A step with a route to an earlier step also routes `cycles_exhausted`, so a loop always ends with a person. Not counted as backward: a step routing to itself (counted by `max_attempts`), routes out of a person step, and routes into a watch step. `$return` from a step that isn't a person step counts as possibly backward. |
 | `return-required` | When two or more steps lead into a person step, its `retry` and `allow_finding` routes must be `$return`, so the item goes back where it came from. |
-| `outside-text-to-person` | The results that carry other people's text (for `watch-pr`: `changes_requested`, `author_commented`, `others_commented`; for a project script, its `outside_text_results`) go to a planner step, never straight to a person step or `$return`. |
+| `outside-text-to-person` | The results that carry other people's text (for `watch-pr`: `changes_requested`, `author_commented`, `others_commented`; for a project script, its `outside_text_results`) go to an agent step that plans the response, never straight to a person step or `$return`. |
+| `outside-text-role` | Those results go to a role of the project's own only when its `access` is `read`: other people's text never comes first to a worker of yours that has a shell or can edit. |
 | `first-step-done` | The first step isn't a done step. |
 | `no-done-step` | The pipeline has a done step. |
 | `done-has-routes` | A done step has no routes. |
@@ -186,7 +252,9 @@ The pull request's title starts with the item's outside ticket when it has one, 
 | `empty-pipeline` | The pipeline has steps. |
 | `bad-step-id`, `duplicate-step` | Step ids are lower-case names, each used once. |
 | `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
-| `unknown-role`, `unknown-action` | Agent steps name a shipped role and an action in `eom/actions/` or shipped with eom. |
+| `unknown-role`, `unknown-action` | Agent steps name a shipped role or one in `eom/roles/` that has no problems, and an action in `eom/actions/` or shipped with eom. |
+| `role-verify` | A step of a project's own role with `access: read` or `run` has no `verify`: it leaves nothing to commit or check. |
+| `role-edits-unchecked` | (warning) A step of a project's own role with `access: edit` has `verify`; without it nothing commits or checks the worker's edits. |
 | `driver-step-verify` | A `driver` step has no `verify`: the driver never edits the worktree, so there's nothing to commit or check. |
 | `bad-isolation`, `not-yet-available` | `isolation` is `in_session`; `sealed` isn't available yet. |
 | `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/`, and the script fits the step (a watch script on a watch step). |
@@ -231,6 +299,18 @@ A brief can use these placeholders: `{{item.key}}`, `{{item.title}}`, `{{item.bo
 | `schema-invalid` | `schema` is a valid JSON Schema. |
 | `schema-results` | The schema requires the result field, and its `enum` (or `const`) is exactly the action's results. |
 
+## Role rules
+
+A role file (`eom/roles/<name>.yaml`) is described under "Your own roles".
+
+| Code | Rule |
+|---|---|
+| `role-parse` | The file is YAML in the role format, with `name`, `description`, `access` (`read`, `run` or `edit`) and `instructions`, and no unknown fields. |
+| `role-name` | `name` matches the file name, is lowercase letters, digits and hyphens starting with a letter (at most 40), and isn't a shipped role. |
+| `role-description`, `role-instructions` | `description` is one line of at most 300 characters, and `instructions` isn't empty. |
+
+Its `skills` and `mcp_servers` follow `agent-extras`, below.
+
 ## Script rules
 
 A project script (`eom/scripts/<name>.yaml` and its program) is described under "Project scripts".
@@ -253,8 +333,8 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
-| `agent-extras` | Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
-| `agent-extras-role` | (warning) A role under `agents` that EO Mini ships no agent for: its workers are general agents that already have everything the session has, and only their briefs list the extras. |
+| `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
+| `agent-extras-role` | (warning) A role under `agents` is one EO Mini ships or one `eom/roles/` defines; no step can name any other, so its extras reach no worker. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |
 | `unknown-cache`, `unknown-hook`, `bad-env` | `verify.caches` names caches EO Mini knows (npm, cargo, go, pip, gradle, maven), `verify.hooks` names only `pre-commit` and `commit-msg`, and `verify.env` holds environment variable names. |
 | `bad-size-limit` | `verify.size_limit_mb` is at least 1. |

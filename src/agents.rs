@@ -29,6 +29,11 @@
 //!
 //! On both hosts, the worker's brief lists its role's extras
 //! (`agent_extras`), so it knows to use them.
+//!
+//! A role of the project's own (`eom/roles/`, `src/roles.rs`) names its
+//! extras in its own file, and what `agents` gives it is added. On Claude
+//! Code such a role gets an agent file the same way, made from the shipped
+//! agent with the role's access.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,6 +46,7 @@ use serde_json::{Value, json};
 use crate::git::Repo;
 use crate::paths;
 use crate::project::ProjectConfig;
+use crate::roles::{Access, Role, Roles};
 
 /// One role's extras.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +86,25 @@ pub const MARKER: &str = "# Written by `eom install --agent claude` from the age
 /// The extras `config` gives `role`, if it gives any.
 pub fn for_role<'a>(config: &'a ProjectConfig, role: &str) -> Option<&'a Extras> {
     config.agents.get(role).filter(|e| !e.is_empty())
+}
+
+/// The extras of the project's own role `role`: its file's, then what
+/// `agents` adds, each name once.
+pub fn for_custom(config: &ProjectConfig, role: &Role) -> Option<Extras> {
+    let mut all = role.extras();
+    if let Some(more) = config.agents.get(&role.name) {
+        for (to, from) in [
+            (&mut all.skills, &more.skills),
+            (&mut all.mcp_servers, &more.mcp_servers),
+        ] {
+            for s in from {
+                if !to.contains(s) {
+                    to.push(s.clone());
+                }
+            }
+        }
+    }
+    (!all.is_empty()).then_some(all)
 }
 
 /// Why a role name in `agents` can't be used, if it can't.
@@ -137,36 +162,45 @@ pub fn problems(agents: &Agents) -> Vec<String> {
             out.push(format!("in `agents`, {p}"));
             continue;
         }
-        for s in &e.skills {
-            if let Some(p) = skill_problem(s) {
-                out.push(format!("in `agents.{role}.skills`, {p}"));
-            }
+        out.extend(extras_problems(e, &format!("agents.{role}.")));
+    }
+    out
+}
+
+/// Every problem with one role's extras, as sentences; `at` is what its
+/// `skills` and `mcp_servers` are under, like `agents.reviewer.`.
+pub fn extras_problems(e: &Extras, at: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &e.skills {
+        if let Some(p) = skill_problem(s) {
+            out.push(format!("in `{at}skills`, {p}"));
         }
-        for s in &e.mcp_servers {
-            if let Some(p) = server_problem(s) {
-                out.push(format!("in `agents.{role}.mcp_servers`, {p}"));
-            }
+    }
+    for s in &e.mcp_servers {
+        if let Some(p) = server_problem(s) {
+            out.push(format!("in `{at}mcp_servers`, {p}"));
         }
-        for (what, list) in [("skills", &e.skills), ("mcp_servers", &e.mcp_servers)] {
-            let mut seen: Vec<&String> = Vec::new();
-            for s in list {
-                if seen.contains(&s) {
-                    out.push(format!("`{s}` is named twice in `agents.{role}.{what}`"));
-                }
-                seen.push(s);
+    }
+    for (what, list) in [("skills", &e.skills), ("mcp_servers", &e.mcp_servers)] {
+        let mut seen: Vec<&String> = Vec::new();
+        for s in list {
+            if seen.contains(&s) {
+                out.push(format!("`{s}` is named twice in `{at}{what}`"));
             }
+            seen.push(s);
         }
     }
     out
 }
 
-/// Roles in `agents` that EO Mini ships no agent for. A worker for such a
-/// role is a general agent that already has every skill and server the
-/// session has; its brief still lists the extras.
-pub fn custom_roles(agents: &Agents) -> Vec<String> {
+/// Roles in `agents` that EO Mini doesn't ship and the project doesn't
+/// define (`roles`), so no step can name them.
+pub fn unknown_roles(agents: &Agents, roles: &Roles) -> Vec<String> {
     agents
         .iter()
-        .filter(|(r, e)| !e.is_empty() && !ROLES.contains(&r.as_str()))
+        .filter(|(r, e)| {
+            !e.is_empty() && !ROLES.contains(&r.as_str()) && !roles.contains_key(r.as_str())
+        })
         .map(|(r, _)| r.clone())
         .collect()
 }
@@ -210,13 +244,42 @@ pub fn claude_file(top: &Path, role: &str) -> PathBuf {
 /// Mini's server came from the plugin (`mcp__plugin_eom_eom__…`) or was
 /// added by hand as `eom` (`mcp__eom__…`).
 pub fn claude_agent(role: &str, extras: &Extras) -> Option<String> {
-    let src = plugin_agent(role)?;
+    agent_from(role, &claude_name(role), None, extras)
+}
+
+/// The project's own Claude Code agent for a role of its own, with
+/// `extras`: the shipped agent with the role's access, under the role's name.
+pub fn claude_role_agent(role: &Role, extras: &Extras) -> Option<String> {
+    agent_from(
+        role.access.shipped_role(),
+        &claude_name(&role.name),
+        Some(&format!(
+            "This project's {} (an EO Mini worker): {} Spawned by the eom-drive loop with an order token. Not for general use.",
+            role.name,
+            role.description.trim()
+        )),
+        extras,
+    )
+}
+
+fn agent_from(
+    shipped: &str,
+    name: &str,
+    description: Option<&str>,
+    extras: &Extras,
+) -> Option<String> {
+    let src = plugin_agent(shipped)?;
     let rest = src.strip_prefix("---\n")?;
     let (front, body) = rest.split_once("\n---\n")?;
     let mut lines = vec!["---".to_string(), MARKER.to_string()];
     for line in front.lines() {
         if line.starts_with("name:") {
-            lines.push(format!("name: {}", claude_name(role)));
+            lines.push(format!("name: {name}"));
+        } else if let Some(d) = description
+            && line.starts_with("description:")
+        {
+            // A JSON string is a YAML string, whatever the person wrote in it.
+            lines.push(format!("description: {}", json!(d)));
         } else if let Some(tools) = line.strip_prefix("tools:") {
             let mut all: Vec<String> = Vec::new();
             for t in tools.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -248,15 +311,81 @@ pub fn written_by_eom(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().take(3).any(|l| l == MARKER))
 }
 
-/// The agent files the extras in `config` call for, by role.
-pub fn claude_files(config: &ProjectConfig) -> Vec<(String, String)> {
-    ROLES
-        .iter()
-        .filter_map(|r| {
-            let e = for_role(config, r)?;
-            Some(((*r).to_string(), claude_agent(r, e)?))
+/// The agent files the extras in `config` and the project's own `roles`
+/// call for, by role.
+pub fn claude_files(config: &ProjectConfig, roles: &Roles) -> Vec<(String, String)> {
+    let shipped = ROLES.iter().filter_map(|r| {
+        let e = for_role(config, r)?;
+        Some(((*r).to_string(), claude_agent(r, e)?))
+    });
+    let own = roles.values().filter_map(|r| {
+        let e = for_custom(config, r)?;
+        Some((r.name.clone(), claude_role_agent(r, &e)?))
+    });
+    shipped.chain(own).collect()
+}
+
+/// The roles whose agent file at `top` EO Mini writes or once wrote: the
+/// shipped ones, the ones in `wanted`, and any other `eom-<role>.md` there
+/// that carries its marker (a role the project no longer has).
+fn claude_roles(top: &Path, wanted: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = ROLES.iter().map(|r| r.to_string()).collect();
+    out.extend(wanted.iter().map(|(r, _)| r.clone()));
+    let mut there: Vec<String> = fs::read_dir(top.join(CLAUDE_DIR))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| written_by_eom(p))
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?;
+                    Some(name.strip_prefix("eom-")?.strip_suffix(".md")?.to_string())
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+    there.sort();
+    out.extend(there);
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|r| seen.insert(r.clone()));
+    out
+}
+
+/// What the agent file at `path` lets its worker do, by its `tools`; a file
+/// that lists none has every tool. `None` when there is no such file.
+pub fn claude_file_access(path: &Path) -> Option<Access> {
+    let text = fs::read_to_string(path).ok()?;
+    let front = text
+        .strip_prefix("---")
+        .and_then(|r| r.split_once("\n---"))
+        .map(|(f, _)| f)
+        .unwrap_or_default();
+    let tools =
+        serde_yaml_ng::from_str::<Value>(front)
+            .ok()
+            .and_then(|v| match v.get("tools")? {
+                Value::String(s) => Some(s.split(',').map(|t| t.trim().to_string()).collect()),
+                Value::Array(a) => Some(
+                    a.iter()
+                        .filter_map(|t| t.as_str().map(str::to_string))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            });
+    let Some(tools) = tools else {
+        return Some(Access::Edit);
+    };
+    let has = |names: &[&str]| {
+        tools
+            .iter()
+            .any(|t| names.contains(&t.split('(').next().unwrap_or_default()))
+    };
+    Some(if has(&["Edit", "Write", "NotebookEdit", "*"]) {
+        Access::Edit
+    } else if has(&["Bash", "PowerShell"]) {
+        Access::Run
+    } else {
+        Access::Read
+    })
 }
 
 /// One file `eom install --agent claude` looked at.
@@ -283,8 +412,8 @@ pub struct ClaudeInstallReport {
 pub fn install_claude(dir: &Path) -> Result<ClaudeInstallReport> {
     let repo = Repo::discover(dir)?;
     let top = repo.toplevel.clone();
-    let config = match crate::project::Project::find(&top) {
-        crate::project::Found::Project(p) => p.config.clone(),
+    let (config, eom_dir) = match crate::project::Project::find(&top) {
+        crate::project::Found::Project(p) => (p.config.clone(), p.eom_dir.clone()),
         crate::project::Found::Broken(_, file, e) => {
             anyhow::bail!("can't read {}: {e}", file.display())
         }
@@ -293,17 +422,27 @@ pub fn install_claude(dir: &Path) -> Result<ClaudeInstallReport> {
             top.display()
         ),
     };
-    let bad = problems(&config.agents);
+    let role_files = crate::roles::files(&eom_dir);
+    let roles = crate::roles::usable(&role_files);
+    let mut bad = problems(&config.agents);
+    bad.extend(
+        role_files
+            .keys()
+            .filter(|n| !roles.contains_key(*n))
+            .map(|n| {
+                format!("eom/roles/{n}.yaml doesn't read as a role (`eom validate` says why)")
+            }),
+    );
     if !bad.is_empty() {
         anyhow::bail!(
-            "the agents in eom/ have problems, so nothing was written: {}",
+            "the agents and roles in eom/ have problems, so nothing was written: {}",
             bad.join("; ")
         );
     }
-    let wanted = claude_files(&config);
+    let wanted = claude_files(&config, &roles);
     let mut files = Vec::new();
     let mut notes = Vec::new();
-    for role in ROLES {
+    for role in &claude_roles(&top, &wanted) {
         let path = claude_file(&top, role);
         match wanted.iter().find(|(r, _)| r == role) {
             Some((_, contents)) => {
@@ -344,15 +483,15 @@ pub fn install_claude(dir: &Path) -> Result<ClaudeInstallReport> {
             None => {}
         }
     }
-    let custom = custom_roles(&config.agents);
-    if !custom.is_empty() {
+    let unknown = unknown_roles(&config.agents, &roles);
+    if !unknown.is_empty() {
         notes.push(format!(
-            "EO Mini ships no agent for {}, so their workers are general agents that already have every skill and MCP server the session has; their briefs list the extras.",
-            custom.join(", ")
+            "eom/'s `agents` names {}, which EO Mini doesn't ship and eom/roles/ doesn't define, so nothing was written for it.",
+            unknown.join(", ")
         ));
     }
     if wanted.is_empty() && files.is_empty() {
-        notes.push("No role in eom/'s `agents` has skills or MCP servers, so the workers use the plugin's own agents.".into());
+        notes.push("No role in eom/ has skills or MCP servers, so the workers use the plugin's own agents.".into());
     } else if !wanted.is_empty() {
         notes.push(
             "Workers use these agents from the next item step a session in this folder hands out. Each named MCP server must be one the session has (`claude mcp list`), and its tools follow your permission rules: allow the ones you trust, like `mcp__<server>` in .claude/settings.local.json, or a background worker waits on the prompt. Commit the files with eom/, or keep them out of git as you do eom/.".into(),
@@ -385,10 +524,9 @@ impl ClaudeState {
     }
 }
 
-pub fn claude_state(top: &Path, config: &ProjectConfig) -> ClaudeState {
-    let wanted = claude_files(config);
+pub fn claude_state(top: &Path, wanted: &[(String, String)]) -> ClaudeState {
     let mut st = ClaudeState::default();
-    for role in ROLES {
+    for role in &claude_roles(top, wanted) {
         let path = claude_file(top, role);
         let name = claude_name(role);
         match (
@@ -443,11 +581,16 @@ pub fn codex_skill_found(top: &Path, name: &str) -> bool {
 
 /// The extras Codex can't find for a session at `top`: MCP servers no
 /// Codex config has, and skills in none of Codex's skill folders.
-pub fn codex_missing(top: &Path, config: &ProjectConfig) -> (Vec<String>, Vec<String>) {
+pub fn codex_missing(
+    top: &Path,
+    config: &ProjectConfig,
+    roles: &Roles,
+) -> (Vec<String>, Vec<String>) {
     let servers = codex_servers(top);
     let mut missing_servers = Vec::new();
     let mut missing_skills = Vec::new();
-    for e in config.agents.values() {
+    let own: Vec<Extras> = roles.values().map(Role::extras).collect();
+    for e in config.agents.values().chain(&own) {
         for s in &e.mcp_servers {
             if !servers.contains(s) && !missing_servers.contains(s) {
                 missing_servers.push(s.clone());

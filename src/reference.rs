@@ -425,6 +425,8 @@ mod tests {
         names.extend(pipeline::SYSTEM_RESULTS);
         names.extend(pipeline::RETRY_STYLE_RESULTS);
         names.extend(crate::actions::ENTRY_KINDS);
+        names.extend(crate::roles::FIELDS);
+        names.extend(crate::roles::Access::ALL);
         names.push(pipeline::RETURN);
         for n in names {
             assert!(
