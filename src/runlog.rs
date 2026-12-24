@@ -102,27 +102,6 @@ fn quote(a: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_log_is_redacted_capped_and_quoted() {
-        // Its own folder, removed even when an assertion fails.
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("j.script.log");
-        append(&path, "token hunter2 here", &["hunter2".to_string()]);
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("hunter2"), "{text}");
-        assert_eq!(quote("a b"), "'a b'");
-        assert_eq!(quote("--title=x"), "--title=x");
-        assert_eq!(cut("abcdef", 3), "abc\n[… 3 more bytes]");
-        fs::write(&path, "x".repeat(FILE_MAX as usize)).unwrap();
-        append(&path, "more", &[]);
-        assert_eq!(fs::metadata(&path).unwrap().len(), FILE_MAX);
-    }
-}
-
 /// One of an item's logs, for `eom logs`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LogFile {
@@ -215,4 +194,25 @@ pub fn item_logs(
     }
     out.sort_by_key(|l| l.at);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_is_redacted_capped_and_quoted() {
+        // Its own folder, removed even when an assertion fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("j.script.log");
+        append(&path, "token hunter2 here", &["hunter2".to_string()]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(quote("a b"), "'a b'");
+        assert_eq!(quote("--title=x"), "--title=x");
+        assert_eq!(cut("abcdef", 3), "abc\n[… 3 more bytes]");
+        fs::write(&path, "x".repeat(FILE_MAX as usize)).unwrap();
+        append(&path, "more", &[]);
+        assert_eq!(fs::metadata(&path).unwrap().len(), FILE_MAX);
+    }
 }
