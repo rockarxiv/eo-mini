@@ -1949,6 +1949,11 @@ impl Engine {
         // fill in with its approval (`pr_template`).
         if let Some(ask) = self.pr_template_ask(&item, &step, &action)? {
             brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["instructions"] = json!(format!(
+                "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
+                instructions.trim_end(),
+                ask.kind.pr_word()
+            ));
             brief["answer_schema"] = ask.answer_schema(&action);
         }
         if !notes.is_empty() {

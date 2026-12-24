@@ -121,6 +121,11 @@ fn the_reviewer_fills_in_the_template_and_the_pr_opens_with_it() {
     let part = &b["pull_request_template"];
     assert_eq!(part["templates"][0]["path"], path, "{part}");
     assert_eq!(part["templates"][0]["text"], TEMPLATE.trim_end(), "{part}");
+    let instructions = b["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("fill in the repository's own pull request template"),
+        "{instructions}"
+    );
     // What EO Mini has on record comes with it, without the item's own text,
     // which the brief already has.
     let recorded = part["recorded"].as_str().unwrap();
