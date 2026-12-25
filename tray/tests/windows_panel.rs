@@ -319,9 +319,15 @@ fn the_panel_stays_open_until_the_person_leaves_it() {
     let ended = wait_for("the tray didn't close for the window", 15, || {
         tray.child.try_wait().unwrap()
     });
+    // And a later start finds the window.
+    let mut later = again(&["--window"]);
+    let found = wait_for("the second window kept running", 15, || {
+        later.try_wait().unwrap()
+    });
     let still = window.try_wait().unwrap();
     let _ = window.kill();
     let _ = window.wait();
     assert!(ended.success(), "{ended}");
+    assert!(found.success(), "{found}");
     assert!(still.is_none(), "the window ended too: {still:?}");
 }

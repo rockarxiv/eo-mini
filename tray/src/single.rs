@@ -328,13 +328,17 @@ mod tests {
             });
             let now = only(dir.path(), second);
             closing.join().unwrap();
-            // And it's the new one that a later start finds.
-            let asks = asked(&now);
-            assert!(matches!(
-                start(dir.path(), second).unwrap(),
-                Start::Already { told: true }
-            ));
-            assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Show));
+            // And it's the new one that a later start finds. Not tried on
+            // Windows: the first one's thread, which ends with its process,
+            // still waits in this one.
+            if cfg!(unix) {
+                let asks = asked(&now);
+                assert!(matches!(
+                    start(dir.path(), second).unwrap(),
+                    Start::Already { told: true }
+                ));
+                assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Show));
+            }
         }
     }
 
