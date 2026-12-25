@@ -80,6 +80,34 @@ pub struct Input {
     /// For the scripts that talk to the remote and GitHub (phase 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteInput>,
+    /// For an imported item's first worktree: what to put in it besides its
+    /// branch (`crate::transfer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreInput>,
+}
+
+/// The state an imported item's worktree was in where it was exported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RestoreInput {
+    /// The export's id, noted in the worktree's admin folder once done, so
+    /// a retry never overwrites what a worker wrote since.
+    pub id: String,
+    /// A commit holding its files as they were, uncommitted ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeInput>,
+    /// The refs that kept these commits, deleted once the worktree has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+}
+
+/// A merge in progress, for the implementer to finish.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MergeInput {
+    pub head: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// The remote, the base branch on it and the item's pull request (plan §5).
@@ -132,6 +160,10 @@ pub struct RemoteInput {
     /// The project's id, for the hidden marker on what EO Mini posts.
     #[serde(default)]
     pub project_id: String,
+    /// The ids of the projects the item was imported from, whose markers are
+    /// on what it posted there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_project_ids: Vec<String>,
     /// The outbox row's nonce for this step's outside effect (plan §7).
     #[serde(default)]
     pub nonce: Option<String>,

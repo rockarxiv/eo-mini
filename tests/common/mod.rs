@@ -319,6 +319,29 @@ impl Repo {
         Repo { _tmp: tmp, dir }
     }
 
+    /// Another computer's clone of the repository at `from`, with EO Mini set
+    /// up in it: its own store, worktrees and settings.
+    pub fn clone_of(from: &Path) -> Repo {
+        shared();
+        let tmp = tempfile::tempdir().unwrap();
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--single-branch",
+                "--branch",
+                "main",
+                from.to_str().unwrap(),
+                "other-app",
+            ],
+        );
+        let dir = tmp.path().join("other-app");
+        let out = eom(&dir, &["init", "--yes", "--no-dry-run"]);
+        assert!(out.status.success(), "{}", text(&out));
+        Repo { _tmp: tmp, dir }
+    }
+
     pub fn engine(&self) -> Engine {
         let Found::Project(p) = Project::find(&self.dir) else {
             panic!("not a project");

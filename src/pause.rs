@@ -69,6 +69,9 @@ impl Engine {
             bail!("item_resume needs the person's own words, quoted");
         }
         let item = self.item(key)?;
+        if item.paused_at.is_some() {
+            self.refuse_exported(&item)?;
+        }
         let now = self.now();
         let resumed = self.tx(|| {
             let n = self.conn().execute(

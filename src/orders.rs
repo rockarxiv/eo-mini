@@ -825,12 +825,13 @@ impl Engine {
     }
 
     fn owned_pending_decisions(&self, driver: &str) -> Result<Vec<Value>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT d.id, i.key, d.step, d.question, d.results, d.state, d.worker_question
              FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1
+             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1 AND NOT {}
              ORDER BY d.created_at",
-        )?;
+            crate::transfer::EXPORTED
+        ))?;
         let rows = stmt.query_map([driver], |r| {
             let results: String = r.get(4)?;
             Ok(json!({
@@ -1066,12 +1067,16 @@ impl Engine {
         // A paused item gets no worker and no driver's judgment until the
         // person resumes it (src/pause.rs); its questions still go to them.
         let paused = self.paused_items()?;
+        // An imported item's worker waits for its worktree.
+        let restoring = self.restoring_items()?;
         let mut active = Vec::new();
         let mut working = Vec::new();
         for id in scope {
-            if opts.watcher || self.parked_at(*id)?.is_none() {
+            // An exported item's questions are asked where it goes on.
+            if self.exported_at(*id)?.is_none() && (opts.watcher || self.parked_at(*id)?.is_none())
+            {
                 active.push(id.to_string());
-                if !paused.contains(id) {
+                if !paused.contains(id) && !restoring.contains(id) {
                     working.push(id.to_string());
                 }
             }
@@ -1217,9 +1222,14 @@ impl Engine {
                 key: key.clone(),
                 state: "paused",
                 fields: json!({ "paused_by": quote }),
-                rule: format!(
-                    "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
-                ),
+                rule: match self.exported_at(item_id)? {
+                    Some(at) => format!(
+                        "{key} was exported at {at} and is paused here, so it isn't worked in two places. Leave it: start no worker for it. Call item_resume with take_back only when the person says the export was never imported, or that copy is cancelled, with their words."
+                    ),
+                    None => format!(
+                        "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
+                    ),
+                },
             });
         }
         let ticking = !opts.watcher && self.watcher_lease(item_id)?.is_some();
@@ -1291,6 +1301,9 @@ impl Engine {
                     format!("running the project script {s}")
                 }
                 Some(s) if kind == "script" => format!("running eom:{s}@{}", spec["version"]),
+                _ if kind == crate::transfer::RESTORE_JOB => {
+                    "putting its worktree back together after the import".to_string()
+                }
                 _ if kind == "verify" => {
                     "committing the worker's change and running its checks".to_string()
                 }

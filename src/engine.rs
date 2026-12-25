@@ -1592,42 +1592,14 @@ impl Engine {
                     self.recheck_allowed(&item, &step, payload["decision"].as_str())?;
                 }
                 let run = step.run.as_deref().unwrap_or_default();
-                let (name, version) = match scripts::parse_run(run) {
-                    Ok(ScriptRef::Shipped { name, version }) => (name, version),
-                    Ok(ScriptRef::Custom(name)) => {
-                        self.queue_custom(
-                            &item,
-                            &ir.rules,
-                            "script",
-                            &name,
-                            &step.id,
-                            Value::Null,
-                            None,
-                        )?;
-                        return Ok(());
-                    }
-                    Err(_) => bail!("{run} isn't a script this eom can run"),
-                };
-                let item = if result == "new_pr" {
+                let item = if result == "new_pr"
+                    && matches!(scripts::parse_run(run), Ok(ScriptRef::Shipped { .. }))
+                {
                     self.start_new_pr(&item)?
                 } else {
                     item
                 };
-                let mut input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
-                let mut remote = self.remote_input(&item, &ir.rules)?;
-                if name == "publish" {
-                    remote.nonce = Some(self.outbox_nonce(item_id, "publish", &step.id)?);
-                }
-                input.remote = Some(remote);
-                self.queue_job(
-                    Some(item_id),
-                    "script",
-                    &name,
-                    version,
-                    &step.id,
-                    &input,
-                    None,
-                )?;
+                self.queue_script(&item, &ir, &step)?;
             }
             Some(Kind::Person) => {
                 // While the person decides, EO Mini keeps an eye on the PR, so
@@ -1741,6 +1713,43 @@ impl Engine {
         Ok(())
     }
 
+    /// Queues a script step's script. Runs inside a transaction.
+    pub(crate) fn queue_script(&self, item: &Item, ir: &ItemRules, step: &Step) -> Result<()> {
+        let run = step.run.as_deref().unwrap_or_default();
+        let (name, version) = match scripts::parse_run(run) {
+            Ok(ScriptRef::Shipped { name, version }) => (name, version),
+            Ok(ScriptRef::Custom(name)) => {
+                self.queue_custom(
+                    item,
+                    &ir.rules,
+                    "script",
+                    &name,
+                    &step.id,
+                    Value::Null,
+                    None,
+                )?;
+                return Ok(());
+            }
+            Err(_) => bail!("{run} isn't a script this eom can run"),
+        };
+        let mut input = self.script_input(item, &ir.rules, Vec::new(), None)?;
+        let mut remote = self.remote_input(item, &ir.rules)?;
+        if name == "publish" {
+            remote.nonce = Some(self.outbox_nonce(item.id, "publish", &step.id)?);
+        }
+        input.remote = Some(remote);
+        self.queue_job(
+            Some(item.id),
+            "script",
+            &name,
+            version,
+            &step.id,
+            &input,
+            None,
+        )?;
+        Ok(())
+    }
+
     /// Ends an item: stale decisions, fenced orders, cancelled jobs, and its
     /// cleanup queued. Runs inside a transaction.
     fn end_item(
@@ -1781,6 +1790,7 @@ impl Engine {
             if outcome == "success" {
                 input.expect_tip = item.last_verified_commit.clone();
             }
+            input.restore = self.unrestored(item.id)?;
             let step = item.step.clone().unwrap_or_default();
             self.queue_job(
                 Some(item.id),
@@ -1795,7 +1805,7 @@ impl Engine {
         Ok(())
     }
 
-    fn script_input(
+    pub(crate) fn script_input(
         &self,
         item: &Item,
         rules: &Rules,
@@ -1826,6 +1836,7 @@ impl Engine {
             verify: None,
             secrets: Default::default(),
             remote: None,
+            restore: None,
         })
     }
 
@@ -1892,6 +1903,7 @@ impl Engine {
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
+            earlier_project_ids: self.earlier_projects(item.id)?,
             nonce: None,
             allowed_findings: allowed,
             size_limit_mb: Some(config.verify.size_limit_mb),
@@ -1952,13 +1964,16 @@ impl Engine {
 
     /// The reviewers the person chose at the item's own `reviewers` or
     /// `no_reviewers` decision, newest first: for a repository the registry
-    /// can't keep them for.
+    /// can't keep them for. One chosen on the computer an item was imported
+    /// from was that computer's choice.
     fn reviewers_decided(&self, item_id: i64) -> Result<Option<Vec<String>>> {
         let row: Option<(String, Option<String>)> = self
             .conn()
             .query_row(
                 "SELECT result, answer FROM decisions
                  WHERE item_id = ?1 AND state = 'decided' AND result IN ('reviewers', 'no_reviewers')
+                   AND decided_at > COALESCE((SELECT MAX(at) FROM events
+                        WHERE item_id = ?1 AND kind = 'item_imported'), 0)
                  ORDER BY decided_at DESC, rowid DESC LIMIT 1",
                 [item_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -2020,7 +2035,13 @@ impl Engine {
     }
 
     /// Runs the watch step's check script at `at`.
-    fn queue_watch(&self, item: &Item, rules: &Rules, step: &Step, at: Option<i64>) -> Result<()> {
+    pub(crate) fn queue_watch(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        step: &Step,
+        at: Option<i64>,
+    ) -> Result<()> {
         let run = step.run.as_deref().unwrap_or_default();
         let watch_state = self
             .conn()
@@ -2146,7 +2167,13 @@ impl Engine {
     }
 
     /// Reads the PR's state at `at` while the item waits at person step `step`.
-    fn queue_pr_check(&self, item: &Item, rules: &Rules, step: &str, at: i64) -> Result<()> {
+    pub(crate) fn queue_pr_check(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        step: &str,
+        at: i64,
+    ) -> Result<()> {
         let mut input = self.script_input(item, rules, Vec::new(), None)?;
         input.remote = Some(self.remote_input(item, rules)?);
         self.cancel_queued(item.id, "check")?;
@@ -2600,7 +2627,7 @@ impl Engine {
     /// and checks the commit the worktree holds (after an allowed finding).
     /// `then` is the result to route by once the checks pass, for a script
     /// step's commit (a `sync` merge), which has no worker's order.
-    fn queue_verify_with(
+    pub(crate) fn queue_verify_with(
         &self,
         item: &Item,
         order_id: Option<i64>,
@@ -2683,7 +2710,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn queue_job(
+    pub(crate) fn queue_job(
         &self,
         item_id: Option<i64>,
         kind: &str,
@@ -3215,6 +3242,12 @@ impl Engine {
         let Some((item_id, step, results, state, worker_question)) = row else {
             bail!("there's no decision {id}; `eom status` lists the ones waiting");
         };
+        if self.exported_at(item_id)?.is_some() {
+            let key = self.item_by_id(item_id)?.key;
+            bail!(
+                "{key} was exported, so its question is answered where it was imported. To answer it here after all, take the item back first (item_resume with take_back)"
+            );
+        }
         let results: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
         match state.as_str() {
             "pending" | "relayed" => {}
@@ -3361,7 +3394,10 @@ impl Engine {
             });
         }
         if item.paused_at.is_some() {
-            return Ok("you: it's paused; resume it to carry on".to_string());
+            return Ok(match self.exported_at(item.id)? {
+                Some(_) => crate::transfer::EXPORTED_WAITS.to_string(),
+                None => "you: it's paused; resume it to carry on".to_string(),
+            });
         }
         if item.parked {
             return Ok("you: it has no route for its last result; see `eom log`".to_string());
@@ -3929,6 +3965,16 @@ impl Engine {
                 && let Some(item_id) = job.item_id
             {
                 self.finish_check(item_id, &step, &result, &entry)?;
+            }
+            if job.kind == crate::transfer::RESTORE_JOB
+                && let Some(item_id) = job.item_id
+            {
+                self.finish_restore(
+                    job,
+                    item_id,
+                    result == pipeline::FAILED,
+                    comment.as_deref(),
+                )?;
             }
             if job.kind == "script"
                 && let Some(item_id) = job.item_id
@@ -4588,9 +4634,15 @@ impl Engine {
         // A paused item's jobs wait for its resume; its cleanup doesn't, so
         // a cancelled item still cleans up.
         let paused = self.paused_items()?;
+        // An imported item's worktree comes before anything that needs it.
+        let restoring = self.restoring_items()?;
         let due: Vec<Job> = due
             .into_iter()
             .filter(|j| !(j.kind == "cleanup" && j.item_id.is_some_and(|i| busy.contains(&i))))
+            .filter(|j| {
+                matches!(j.kind.as_str(), "cleanup" | crate::transfer::RESTORE_JOB)
+                    || j.item_id.is_none_or(|i| !restoring.contains(&i))
+            })
             .filter(|j| j.kind == "cleanup" || j.item_id.is_none_or(|i| !paused.contains(&i)))
             .collect();
         if due.is_empty() {
@@ -4680,7 +4732,7 @@ fn person_step(p: &Pipeline) -> Option<String> {
 /// script it runs is there to run. `item_create`, `item_preview` and a
 /// blocked item's new snapshot all check through this.
 #[allow(clippy::type_complexity)]
-fn check_pipeline(
+pub(crate) fn check_pipeline(
     rules: &Rules,
     config: &ProjectConfig,
     name: &str,

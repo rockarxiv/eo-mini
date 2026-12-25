@@ -173,7 +173,11 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     }
 
     let me = gh.login()?;
-    let marker = format!("<!-- eom:{}:", remote.project_id);
+    let markers: Vec<String> = std::iter::once(&remote.project_id)
+        .chain(&remote.earlier_project_ids)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("<!-- eom:{p}:"))
+        .collect();
     let seen = ids(&state, "seen");
     let mut fresh: Vec<Comment> = Vec::new();
     let mut newly_seen: Vec<String> = Vec::new();
@@ -181,7 +185,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         if seen.contains(&c.id) {
             continue;
         }
-        if c.author == me && !remote.project_id.is_empty() && c.body.contains(&marker) {
+        if c.author == me && markers.iter().any(|m| c.body.contains(m)) {
             newly_seen.push(c.id.clone());
             continue;
         }

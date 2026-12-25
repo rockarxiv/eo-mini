@@ -145,7 +145,7 @@ pub fn size_text(n: usize) -> String {
     }
 }
 
-fn sha256_hex(content: &[u8]) -> String {
+pub(crate) fn sha256_hex(content: &[u8]) -> String {
     Sha256::digest(content)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -153,7 +153,7 @@ fn sha256_hex(content: &[u8]) -> String {
 }
 
 /// Checks a file's name: one line, no folders, at most 200 characters.
-fn check_name(name: &str) -> Result<String> {
+pub(crate) fn check_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
         bail!("an attachment needs a name, like screenshot.png or build.log");

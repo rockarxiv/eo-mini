@@ -142,11 +142,13 @@ impl Engine {
     /// What there is to announce, with the items that ended after `ended_since`.
     fn subjects(&self, ended_since: i64) -> Result<Vec<Subject>> {
         let mut out = Vec::new();
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT o.id, o.generation, i.id, i.key, i.owner_driver_id FROM orders o JOIN items i ON i.id = o.item_id
              WHERE o.state = 'open' AND i.state IN ('open', 'blocked') AND i.paused_at IS NULL
+               AND NOT {}
              ORDER BY o.created_at, o.id",
-        )?;
+            crate::transfer::RESTORING
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -171,10 +173,11 @@ impl Engine {
             });
         }
         drop(stmt);
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT d.id, i.id, i.key, i.owner_driver_id FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state = 'pending' ORDER BY d.created_at",
-        )?;
+             WHERE d.state = 'pending' AND NOT {} ORDER BY d.created_at",
+            crate::transfer::EXPORTED
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
