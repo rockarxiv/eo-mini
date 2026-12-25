@@ -20,7 +20,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::actions::Action;
-use crate::engine::{Engine, Item};
+use crate::engine::{Engine, Item, ItemRules};
 use crate::pipeline::Step;
 use crate::scripts::{self, ScriptRef};
 use crate::shipped::forge::{Kind, Remote};
@@ -455,7 +455,8 @@ fn is_command(line: &str) -> bool {
 }
 
 impl Engine {
-    /// What to ask the worker at `step`: a reviewer who can approve, on an
+    /// What to ask the worker at `step`: one who can approve and who fills
+    /// templates in this pipeline (`ItemRules::fills_template`), on an
     /// item whose pipeline opens a pull request and that has none yet, in a
     /// repository with a template.
     pub(crate) fn pr_template_ask(
@@ -464,14 +465,16 @@ impl Engine {
         step: &Step,
         action: &Action,
     ) -> Result<Option<Ask>> {
-        if step.role.as_deref() != Some("reviewer")
-            || !action.results.iter().any(|r| r == APPROVED)
+        if !action.results.iter().any(|r| r == APPROVED)
             || !action.schema["properties"][FIELD].is_null()
             || item.pr_number.is_some()
         {
             return Ok(None);
         }
         let rules = self.item_rules(item)?;
+        if !rules.fills_template(step) {
+            return Ok(None);
+        }
         let publishes = rules.pipeline.steps.iter().any(|s| {
             matches!(
                 s.run.as_deref().map(scripts::parse_run),
@@ -490,6 +493,28 @@ impl Engine {
             kind: remote.kind,
             templates,
         }))
+    }
+}
+
+impl ItemRules {
+    /// Whether the worker at `step` is the one to fill in the template: EO
+    /// Mini's own reviewer, or, in a pipeline where no `reviewer` step can
+    /// approve, a role of the project's own that does. So a security review
+    /// after the reviewer's isn't asked for the same text again.
+    fn fills_template(&self, step: &Step) -> bool {
+        let actions = self.rules.actions();
+        let by_reviewer = self.pipeline.steps.iter().any(|s| {
+            s.role.as_deref() == Some("reviewer")
+                && s.action
+                    .as_deref()
+                    .and_then(|a| actions.get(a))
+                    .is_some_and(|a| a.results.iter().any(|r| r == APPROVED))
+        });
+        if by_reviewer {
+            step.role.as_deref() == Some("reviewer")
+        } else {
+            self.reviews(step)
+        }
     }
 }
 

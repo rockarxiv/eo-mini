@@ -1178,10 +1178,15 @@ fn run() -> ExitCode {
                     .as_ref()
                     .map(|p| eom::custom::manifests(&eom::custom::find(&p.eom_dir)))
                     .unwrap_or_default();
+                let roles = project
+                    .as_ref()
+                    .map(|p| eom::roles::in_tree(&p.eom_dir))
+                    .unwrap_or_default();
                 let ctx = validate::Context {
                     actions: &available,
                     project: project.as_ref().map(|p| &p.config),
                     scripts: &scripts,
+                    roles: &roles,
                 };
                 validate::validate_files(&files, &ctx)
             };

@@ -16,7 +16,7 @@ There's no approval command. The person's yes in chat is the approval, and it co
 3. In the manifest, list its `results`, any results that carry text from outside the project in `outside_text_results`, the programs it calls in `needs`, the secrets it reads in `secrets`, a `time_limit`, and `safe_to_repeat: true` only if running it twice does no harm.
 4. Show the person the program and the manifest (or the diff, for a change) before you write them, and say plainly what it reaches outside the machine and which secrets it reads. Write them only on their yes in chat.
 5. Run `eom validate`, then `eom script test <name>` when running it once is safe (it really runs, with the secrets). Ask first if it would change anything outside the machine. Fix what they report and show the person any change.
-6. If the person wants a step to run it, change the pipeline as the `eom-pipelines` skill says. A result in `outside_text_results` must go to a planner step first.
+6. If the person wants a step to run it, change the pipeline as the `eom-pipelines` skill says. A result in `outside_text_results` must go first to a `planner` step, or one of the project's own role with `access: read`.
 7. If it declares secrets, tell the person to set each with `eom secret set <NAME>`; never ask for a secret's value in chat. `eom script list` shows whether the script is committed on the base branch. Items run only the copy committed there, so tell the person to commit it; don't commit or push unless they say so.
 
 ## Rules

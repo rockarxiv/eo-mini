@@ -814,7 +814,7 @@ const GUIDES: &[(&str, &str, &str)] = &[
     ),
     (
         "agents",
-        "Giving the workers extra skills and MCP servers.",
+        "Giving the workers extra skills and MCP servers, and adding a worker role of the project's own.",
         include_str!("../plugin/skills/eom-agents/SKILL.md"),
     ),
     (

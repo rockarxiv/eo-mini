@@ -14,6 +14,7 @@ use crate::actions::{self, Action};
 use crate::custom;
 use crate::pipeline::{self, Kind, Pipeline, RETURN, Step};
 use crate::project::{self, ProjectConfig};
+use crate::roles::{self, Access, Roles};
 use crate::scripts::{self, ScriptRef, Use};
 use crate::templates;
 
@@ -87,6 +88,8 @@ pub struct Context<'a> {
     pub project: Option<&'a ProjectConfig>,
     /// The project's own scripts in `eom/scripts/`, by name.
     pub scripts: &'a BTreeMap<String, custom::Manifest>,
+    /// The project's own worker roles in `eom/roles/`, by name.
+    pub roles: &'a Roles,
 }
 
 struct Out {
@@ -409,6 +412,23 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
                             ),
                         );
                 }
+                // A role of the project's own gets it only without a shell
+                // or editing tools, like the planner.
+                let role = index
+                    .get(t.as_str())
+                    .and_then(|&i| p.steps[i].role.as_deref())
+                    .and_then(|r| ctx.roles.get(r));
+                if let Some(role) = role.filter(|r| r.access != Access::Read) {
+                    out.error(
+                        step,
+                        "outside-text-role",
+                        format!(
+                            "`{r}` carries other people's comments, and `{t}` hands them to the role `{}`, which has `access: {}`. Only a role that can't run or edit anything may read them first: the `planner`, or one with `access: read`",
+                            role.name,
+                            role.access.name()
+                        ),
+                    );
+                }
             }
         }
     }
@@ -457,14 +477,37 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
     let mut r = Results::new();
     match s.role.as_deref() {
         None => out.error(step, "missing-field", "an agent step needs a `role`".into()),
-        Some(role) if !pipeline::ROLES.contains(&role) => out.error(
-            step,
-            "unknown-role",
-            format!(
-                "`{role}` isn't a role EO Mini has a worker for; use one of {}",
-                list(pipeline::ROLES)
+        Some(role) if !pipeline::ROLES.contains(&role) => match ctx.roles.get(role) {
+            None => out.error(
+                step,
+                "unknown-role",
+                format!(
+                    "`{role}` isn't a role EO Mini has a worker for; use one of {}, or define it in eom/roles/{role}.yaml (if that file is there, it has a problem of its own)",
+                    list(
+                        pipeline::ROLES
+                            .iter()
+                            .copied()
+                            .chain(ctx.roles.keys().map(String::as_str))
+                    )
+                ),
             ),
-        ),
+            Some(r) if r.access != Access::Edit && s.verify.is_some() => out.error(
+                step,
+                "role-verify",
+                format!(
+                    "the role `{role}` has `access: {}`, so it leaves nothing to commit or check, and its step can't have `verify:`",
+                    r.access.name()
+                ),
+            ),
+            Some(r) if r.access == Access::Edit && s.verify.is_none() => out.warn(
+                step,
+                "role-edits-unchecked",
+                format!(
+                    "the role `{role}` edits files, but the step has no `verify:`, so EO Mini neither commits its work nor checks it; add at least `verify: [commit]`"
+                ),
+            ),
+            Some(_) => {}
+        },
         Some(pipeline::DRIVER_ROLE) if s.verify.is_some() => out.error(
             step,
             "driver-step-verify",
@@ -970,8 +1013,43 @@ pub fn validate_allowed_findings(file: &str, src: &str) -> Vec<Finding> {
     out.findings
 }
 
-/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text.
+/// Validates one role file's text. Returns the role when it could be read.
+pub fn validate_role(file: &str, src: &str, name: &str) -> (Option<roles::Role>, Vec<Finding>) {
+    let mut out = Out::new(file);
+    match roles::Role::parse(src) {
+        Err(e) => {
+            out.error(
+                None,
+                "role-parse",
+                format!(
+                    "can't read this role: {e}. `access` is one of {}",
+                    list(Access::ALL)
+                ),
+            );
+            (None, out.findings)
+        }
+        Ok(r) => {
+            for (code, message) in roles::problems(name, &r) {
+                out.error(None, code, message);
+            }
+            (Some(r), out.findings)
+        }
+    }
+}
+
+/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text, for a project
+/// with no roles of its own.
 pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>, Vec<Finding>) {
+    validate_settings(file, src, &Roles::new())
+}
+
+/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text, for a project
+/// with these roles of its own.
+pub fn validate_settings(
+    file: &str,
+    src: &str,
+    roles: &Roles,
+) -> (Option<ProjectConfig>, Vec<Finding>) {
     let mut out = Out::new(file);
     let c = match ProjectConfig::parse(src) {
         Ok(c) => c,
@@ -1025,11 +1103,11 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }
-    for role in crate::agents::custom_roles(&c.agents) {
+    for role in crate::agents::unknown_roles(&c.agents, roles) {
         out.warn(
             None,
             "agent-extras-role",
-            format!("EO Mini ships no agent for the role `{role}` in `agents`: its workers are general agents that already have every skill and MCP server the session has, and only their briefs list these"),
+            format!("there's no role `{role}`, so what `agents` gives it reaches no worker: EO Mini doesn't ship it, and no usable eom/roles/{role}.yaml defines it"),
         );
     }
     for (name, paths) in [
@@ -1197,9 +1275,32 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         .map(|n| eom_dir.join(n))
         .find(|f| f.is_file())
         .unwrap_or_else(|| eom_dir.join("project.yaml"));
+    let mut own_roles = Roles::new();
+    for file in yaml_files(&eom_dir.join(roles::DIR)) {
+        let name = stem(&file);
+        let shown = show(&file);
+        let findings = match fs::read_to_string(&file) {
+            Ok(src) => {
+                let (r, f) = validate_role(&shown, &src, &name);
+                if let Some(r) = r
+                    && f.is_empty()
+                {
+                    own_roles.insert(name, r);
+                }
+                f
+            }
+            Err(e) => {
+                let mut out = Out::new(&shown);
+                out.error(None, "unreadable", format!("can't read the file: {e}"));
+                out.findings
+            }
+        };
+        report.extend(shown, findings);
+    }
+
     let config = match fs::read_to_string(&project_file) {
         Ok(src) => {
-            let (c, f) = validate_project_config(&show(&project_file), &src);
+            let (c, f) = validate_settings(&show(&project_file), &src, &own_roles);
             report.extend(show(&project_file), f);
             c
         }
@@ -1270,6 +1371,7 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         actions: &available,
         project: config.as_ref(),
         scripts: &scripts,
+        roles: &own_roles,
     };
     for file in &pipelines {
         match fs::read_to_string(file) {
@@ -1348,6 +1450,7 @@ pub fn validate_builtin() -> Report {
         actions: &available,
         project: None,
         scripts: &no_scripts,
+        roles: &Roles::new(),
     };
     for (file, src) in templates::PIPELINES {
         let shown = format!("templates/pipelines/{file}");
@@ -1392,7 +1495,14 @@ pub fn validate_files(files: &[PathBuf], ctx: &Context) -> Report {
             .file_name()
             .is_some_and(|n| n == "project.yaml" || n == "repo.yaml")
         {
-            let (_, f) = validate_project_config(&shown, &src);
+            let (_, f) = validate_settings(&shown, &src, ctx.roles);
+            report.extend(shown, f);
+        } else if path
+            .parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|d| d == roles::DIR)
+        {
+            let (_, f) = validate_role(&shown, &src, &stem(path));
             report.extend(shown, f);
         } else if path
             .parent()

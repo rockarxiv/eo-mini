@@ -262,8 +262,9 @@ fn sandbox_checks(checks: &mut Vec<Check>) {
 /// servers and skills Codex would have to give its workers.
 fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
     let top = &p.repo.toplevel;
-    let st = crate::agents::claude_state(top, &p.config);
-    let wanted = crate::agents::claude_files(&p.config);
+    let roles = crate::roles::in_tree(&p.eom_dir);
+    let wanted = crate::agents::claude_files(&p.config, &roles);
+    let st = crate::agents::claude_state(top, &wanted);
     if !st.ok() {
         let mut what = Vec::new();
         if !st.missing.is_empty() {
@@ -281,7 +282,7 @@ fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
         if !what.is_empty() {
             checks.push(warn(
                 format!(
-                    "The project's own Claude Code worker agents in {} don't match eom/'s `agents` ({})",
+                    "The project's own Claude Code worker agents in {} don't match the skills and MCP servers eom/ gives the roles ({})",
                     crate::agents::CLAUDE_DIR,
                     what.join("; ")
                 ),
@@ -300,7 +301,7 @@ fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
         }
     } else if !wanted.is_empty() {
         checks.push(ok(format!(
-            "The project's own Claude Code worker agents match eom/'s `agents` ({})",
+            "The project's own Claude Code worker agents match the skills and MCP servers eom/ gives the roles ({})",
             wanted
                 .iter()
                 .map(|(r, _)| crate::agents::claude_name(r))
@@ -309,8 +310,8 @@ fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
         )));
     }
     let codex = crate::codex::setup(top).any() || crate::codex::plugin_install().is_some();
-    if codex && p.config.agents.values().any(|e| !e.is_empty()) {
-        let (servers, skills) = crate::agents::codex_missing(top, &p.config);
+    if codex {
+        let (servers, skills) = crate::agents::codex_missing(top, &p.config, &roles);
         if !servers.is_empty() {
             checks.push(warn(
                 format!(
@@ -319,7 +320,7 @@ fn agent_extras_checks(p: &Project, checks: &mut Vec<Check>) {
                     crate::codex::CONFIG,
                     crate::codex::user_config().display()
                 ),
-                "Add each under [mcp_servers.<name>] in one of those files, or take it out of eom/'s `agents`. Nothing to do if you don't use Codex here.",
+                "Add each under [mcp_servers.<name>] in one of those files, or take it out of eom/. Nothing to do if you don't use Codex here.",
             ));
         }
         if !skills.is_empty() {
