@@ -20,8 +20,16 @@ pub const LISTENER_STALE_MS: i64 = 90_000;
 pub const REANNOUNCE_FIRST_MS: i64 = 30 * 60_000;
 pub const REANNOUNCE_SECOND_MS: i64 = 60 * 60_000;
 pub const REANNOUNCE_EVERY_MS: i64 = 4 * 60 * 60_000;
-/// Ended items are announced once, and only if they ended this recently.
+/// Ended items are announced once, and only if they ended this recently. For
+/// `eom poll` that counts from its round before this one, so an item that
+/// ended just after a round is still announced when the timer's next round
+/// comes late, or only once the computer wakes.
 const ENDED_WINDOW_MS: i64 = 10 * 60_000;
+/// The furthest back `eom poll` looks for ended items, however long ago its
+/// last round was.
+const ENDED_MAX_WINDOW_MS: i64 = 7 * 24 * 60 * 60_000;
+/// When `eom poll` last looked, in the store's `meta`.
+const POLLED_AT: &str = "polled_at";
 /// How the lines point back to the driver skill after a `/clear`.
 const SKILL: &str = "/eom:eom-drive";
 
@@ -71,6 +79,19 @@ pub struct PollLine {
     /// `agent`, `person` or `ended`.
     pub needs: &'static str,
     pub text: String,
+    #[serde(skip)]
+    item_id: i64,
+}
+
+/// How an item ended, in words. Only an item that ended well with its PR
+/// merged says so.
+fn ended_how(outcome: Option<&str>, pr: Option<i64>, pr_state: Option<&str>) -> String {
+    match (outcome, pr, pr_state) {
+        (Some("success"), Some(n), Some("merged")) => format!("is done: PR #{n} merged"),
+        (Some("success"), ..) => "is done".into(),
+        (Some("abandoned"), ..) => "was abandoned".into(),
+        _ => "has ended".into(),
+    }
 }
 
 impl Engine {
@@ -118,7 +139,8 @@ impl Engine {
         Ok(self.store.driver_listener(driver, &live)?.is_some())
     }
 
-    fn subjects(&self, now: i64) -> Result<Vec<Subject>> {
+    /// What there is to announce, with the items that ended after `ended_since`.
+    fn subjects(&self, ended_since: i64) -> Result<Vec<Subject>> {
         let mut out = Vec::new();
         let mut stmt = self.conn().prepare(
             "SELECT o.id, o.generation, i.id, i.key, i.owner_driver_id FROM orders o JOIN items i ON i.id = o.item_id
@@ -177,24 +199,22 @@ impl Engine {
         }
         drop(stmt);
         let mut stmt = self.conn().prepare(
-            "SELECT id, key, owner_driver_id, outcome FROM items
+            "SELECT id, key, owner_driver_id, outcome, pr_number, pr_state FROM items
              WHERE state = 'done' AND ended_at > ?1 ORDER BY ended_at",
         )?;
-        let rows = stmt.query_map([now - ENDED_WINDOW_MS], |r| {
+        let rows = stmt.query_map([ended_since], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (item_id, key, owner, outcome) = row?;
-            let how = match outcome.as_deref() {
-                Some("success") => "is done",
-                Some("abandoned") => "was abandoned",
-                _ => "has ended",
-            };
+            let (item_id, key, owner, outcome, pr, pr_state) = row?;
+            let how = ended_how(outcome.as_deref(), pr, pr_state.as_deref());
             out.push(Subject {
                 key: format!("ended:{item_id}"),
                 item_id,
@@ -221,7 +241,7 @@ impl Engine {
             }
             let mut lines = Vec::new();
             let mut items_seen = HashSet::new();
-            for s in self.subjects(now)? {
+            for s in self.subjects(now - ENDED_WINDOW_MS)? {
                 let target = match &s.owner {
                     Some(d) => self.store.driver_listener(d, &live)?,
                     None => None,
@@ -300,10 +320,14 @@ impl Engine {
             let live = self.store.live_listeners(now)?;
             let mut lines = Vec::new();
             let mut items_seen = HashSet::new();
-            for s in self.subjects(now)? {
+            for s in self.subjects(self.poll_ended_since(now)?)? {
                 if let Some(owner) = &s.owner
                     && self.store.driver_listener(owner, &live)?.is_some()
                 {
+                    continue;
+                }
+                // Its session's `eom wait` said so before the session closed.
+                if s.once && self.announced(&s.key)? {
                     continue;
                 }
                 if !self.announce(&format!("poll:{}", s.key), s.item_id, s.once, None, now)? {
@@ -337,9 +361,57 @@ impl Engine {
                     item: s.item_key.clone(),
                     needs: s.needs,
                     text,
+                    item_id: s.item_id,
                 });
             }
+            self.store.set_meta(POLLED_AT, &now.to_string())?;
             Ok((lines, live.len()))
+        })
+    }
+
+    /// How far back this round of `eom poll` looks for ended items: a window
+    /// before its last round, or before now when it never ran.
+    fn poll_ended_since(&self, now: i64) -> Result<i64> {
+        let last = self
+            .store
+            .meta(POLLED_AT)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(now);
+        Ok((last.min(now) - ENDED_WINDOW_MS).max(now - ENDED_MAX_WINDOW_MS))
+    }
+
+    fn announced(&self, subject: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM announcements WHERE subject = ?1)",
+            [subject],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Takes back the ended items among lines whose notification couldn't be
+    /// sent. They're announced only once, so the next round tries them again;
+    /// the other lines come back on the re-announce schedule anyway.
+    pub(crate) fn retry_ended(&self, unsent: &[PollLine]) -> Result<()> {
+        self.tx(|| {
+            for l in unsent.iter().filter(|l| l.needs == "ended") {
+                self.conn().execute(
+                    "DELETE FROM announcements WHERE subject = ?1",
+                    [format!("poll:ended:{}", l.item_id)],
+                )?;
+                let ended: i64 = self.conn().query_row(
+                    "SELECT ended_at FROM items WHERE id = ?1",
+                    [l.item_id],
+                    |r| r.get(0),
+                )?;
+                let polled = self
+                    .store
+                    .meta(POLLED_AT)?
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(ended);
+                self.store
+                    .set_meta(POLLED_AT, &polled.min(ended).to_string())?;
+            }
+            Ok(())
         })
     }
 }
@@ -585,6 +657,20 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_merged_pr_is_called_merged() {
+        let how = |o, pr, state| ended_how(Some(o), pr, state);
+        assert_eq!(
+            how("success", Some(93), Some("merged")),
+            "is done: PR #93 merged"
+        );
+        assert_eq!(how("success", None, None), "is done");
+        assert_eq!(how("success", Some(93), Some("open")), "is done");
+        assert_eq!(how("success", Some(93), Some("closed")), "is done");
+        assert_eq!(how("abandoned", Some(93), Some("closed")), "was abandoned");
+        assert_eq!(how("abandoned", Some(93), Some("merged")), "was abandoned");
+    }
 
     #[test]
     fn the_reannounce_schedule() {
