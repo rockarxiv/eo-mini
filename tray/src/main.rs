@@ -10,10 +10,11 @@ use eom::overview::{Overview, overview};
 use eom_tray::icon::{self, Layout};
 use eom_tray::panel::{self, MARGIN, Message, Theme};
 use eom_tray::place::{self, Anchor, Rect};
-use eom_tray::visibility::{Leaving, Press, Visibility};
+use eom_tray::single::{self, Ask, Kind, Only, Start};
+use eom_tray::visibility::{Leaving, Lost, Press, SETTLE, Visibility};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -30,6 +31,8 @@ Usage: eom-tray [--window]
 
   --window   Show the panel in an ordinary window instead of the tray, for a
              desktop with no tray (GNOME without the AppIndicator extension).
+
+Only one runs at a time. Starting it again opens the panel of the one that runs. Starting the other kind, the window or the tray, closes the one that runs and takes its place.
 ";
 
 enum UserEvent {
@@ -42,6 +45,10 @@ enum UserEvent {
     /// Every [`TICK`], from a thread of its own: the event loop's own timer
     /// (`ControlFlow::WaitUntil`) stops waking it on Linux's GTK loop.
     Tick,
+    /// The desktop had [`SETTLE`] to settle after the panel opened.
+    Settled,
+    /// Another start of the tray asked this one.
+    Asked(Ask),
 }
 
 struct State {
@@ -76,6 +83,10 @@ fn main() {
             }
         }
     }
+    let only = match claim(if windowed { Kind::Window } else { Kind::Tray }) {
+        Ok(only) => only,
+        Err(code) => std::process::exit(code),
+    };
     let made_x11 = prefer_x11();
 
     #[allow(unused_mut)]
@@ -87,6 +98,15 @@ fn main() {
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
     let proxy = event_loop.create_proxy();
+    if let Some(only) = &only {
+        let p = proxy.clone();
+        let listening = only.listen(move |ask| {
+            let _ = p.send_event(UserEvent::Asked(ask));
+        });
+        if let Err(e) = listening {
+            eprintln!("Starting eom-tray again won't open this one's panel ({e}).");
+        }
+    }
     {
         let p = proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |e| {
@@ -149,6 +169,8 @@ fn main() {
     let mut tray: Option<TrayIcon> = None;
 
     event_loop.run(move |event, _, control_flow| {
+        // Nobody else runs until this one ends.
+        let _ = &only;
         if *control_flow != ControlFlow::Exit {
             *control_flow = ControlFlow::Wait;
         }
@@ -208,12 +230,12 @@ fn main() {
                         }),
                         point: (position.x.round() as i32, position.y.round() as i32),
                     };
-                    show(&mut state, &window, &webview, tray.as_ref());
+                    show(&mut state, &window, &webview, tray.as_ref(), &proxy);
                 }
             },
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Inactive) => {
-                lost(&mut state, &window, Leaving::Activation);
+                lost(&mut state, &window, Lost::Activation);
             }
             Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == quit_item.id() {
@@ -223,7 +245,31 @@ fn main() {
                         icon: None,
                         point: (0, 0),
                     };
-                    show(&mut state, &window, &webview, tray.as_ref());
+                    show(&mut state, &window, &webview, tray.as_ref(), &proxy);
+                }
+            }
+            Event::UserEvent(UserEvent::Asked(Ask::Close)) => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::Asked(Ask::Show)) => {
+                if state.visibility.visible() {
+                    if state.windowed {
+                        window.set_minimized(false);
+                    }
+                    window.set_focus();
+                } else {
+                    if let Some(icon) = tray.as_ref().and_then(icon_place) {
+                        state.anchor = icon;
+                    }
+                    show(&mut state, &window, &webview, tray.as_ref(), &proxy);
+                }
+            }
+            Event::UserEvent(UserEvent::Settled) => {
+                if state
+                    .visibility
+                    .settled(window.is_focused(), Instant::now())
+                {
+                    window.set_focus();
                 }
             }
             Event::UserEvent(UserEvent::Page(Message::Open(item))) => {
@@ -242,7 +288,7 @@ fn main() {
                 }
             }
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::Focused(false) => lost(&mut state, &window, Leaving::Focus),
+                WindowEvent::Focused(false) => lost(&mut state, &window, Lost::Focus),
                 WindowEvent::CloseRequested => {
                     if state.windowed {
                         *control_flow = ControlFlow::Exit;
@@ -255,6 +301,55 @@ fn main() {
             _ => {}
         }
     });
+}
+
+/// Claims the right to run as the only one, or tells the one that runs and
+/// gives the code to exit with. `None` where that can't be told: a tray that
+/// runs twice is better than none.
+fn claim(kind: Kind) -> Result<Option<Only>, i32> {
+    let start = eom::paths::data_dir()
+        .and_then(|dir| eom::paths::ensure_private_dir(&dir).map(|()| dir))
+        .map_err(std::io::Error::other)
+        .and_then(|dir| single::start(&dir, kind));
+    match start {
+        Ok(Start::Only(only)) => Ok(Some(only)),
+        Ok(Start::Already { told: true }) => {
+            println!("eom-tray is already running. Its panel is open now.");
+            Err(0)
+        }
+        Ok(Start::Already { told: false }) => {
+            println!("eom-tray is already running.");
+            Err(0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!(
+                "Another eom-tray is running and didn't close. Quit it from its menu, then start this one again."
+            );
+            Err(1)
+        }
+        Err(e) => {
+            eprintln!("eom-tray can't tell whether another one is running ({e:#}).");
+            Ok(None)
+        }
+    }
+}
+
+/// Where the tray's icon is, on the systems that say (not Linux).
+fn icon_place(tray: &TrayIcon) -> Option<Anchor> {
+    let r = tray.rect()?;
+    let icon = Rect {
+        x: r.position.x.round() as i32,
+        y: r.position.y.round() as i32,
+        width: r.size.width,
+        height: r.size.height,
+    };
+    Some(Anchor {
+        icon: Some(icon),
+        point: (
+            icon.x + icon.width as i32 / 2,
+            icon.y + icon.height as i32 / 2,
+        ),
+    })
 }
 
 /// On a Wayland desktop, runs under XWayland where it can: Wayland lets no
@@ -422,7 +517,13 @@ fn to_icon(img: icon::Image) -> tray_icon::Icon {
     tray_icon::Icon::from_rgba(img.rgba, img.width, img.height).expect("a well-formed icon")
 }
 
-fn show(state: &mut State, window: &Window, webview: &WebView, tray: Option<&TrayIcon>) {
+fn show(
+    state: &mut State,
+    window: &Window,
+    webview: &WebView,
+    tray: Option<&TrayIcon>,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
     if state
         .read_at
         .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
@@ -433,14 +534,43 @@ fn show(state: &mut State, window: &Window, webview: &WebView, tray: Option<&Tra
     }
     resize(state, window);
     position(state, window);
+    #[cfg(target_os = "linux")]
+    if !state.windowed {
+        asked_for_now(window);
+    }
     window.set_visible(true);
     window.set_focus();
-    state.visibility.opened();
+    state.visibility.opened(Instant::now());
+    if Leaving::native().settles() {
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            // Just after, so that it's up whatever the clocks round to.
+            std::thread::sleep(SETTLE + Duration::from_millis(10));
+            let _ = p.send_event(UserEvent::Settled);
+        });
+    }
+}
+
+/// Tells an X11 window manager that the person asked for the panel just now.
+/// The press went to the desktop's bar and not to a window of ours, so
+/// without this it may take the panel for one that pushes itself forward and
+/// keep the focus from it.
+#[cfg(target_os = "linux")]
+fn asked_for_now(window: &Window) {
+    use gtk::prelude::{Cast, WidgetExt};
+    use tao::platform::unix::WindowExtUnix;
+    let window = window.gtk_window();
+    window.realize();
+    if let Some(w) = window.window()
+        && let Ok(w) = w.downcast::<gdkx11::X11Window>()
+    {
+        w.set_user_time(gdkx11::x11_get_server_time(&w));
+    }
 }
 
 /// The panel lost the focus or stopped being active: closes it if that
 /// means the person went elsewhere.
-fn lost(state: &mut State, window: &Window, what: Leaving) {
+fn lost(state: &mut State, window: &Window, what: Lost) {
     if state.visibility.lost(what, Instant::now()) {
         hide(state, window);
     }
@@ -453,10 +583,18 @@ fn hide(state: &mut State, window: &Window) {
 
 fn resize(state: &State, window: &Window) {
     let margin = if state.windowed { 0 } else { 2 * MARGIN };
-    window.set_inner_size(LogicalSize::new(
-        state.theme.width() + margin,
-        state.height + margin,
-    ));
+    let (width, height) = (state.theme.width() + margin, state.height + margin);
+    #[cfg(target_os = "linux")]
+    {
+        // GTK never makes a window that can't be resized smaller than its
+        // default size, which is the one it was made with.
+        use gtk::prelude::GtkWindowExt;
+        use tao::platform::unix::WindowExtUnix;
+        window
+            .gtk_window()
+            .set_default_size(width as i32, height as i32);
+    }
+    window.set_inner_size(LogicalSize::new(width, height));
 }
 
 /// Puts the panel by its icon, on the screen the click was on.

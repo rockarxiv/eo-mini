@@ -1,7 +1,8 @@
 //! The real tray on a real Windows desktop: the panel opens on a press of
 //! the icon and stays open, also once an item in it opened the browser,
-//! until the person goes elsewhere or presses the icon again. It moves the
-//! mouse and opens the browser, so it runs only when asked, as CI does:
+//! until the person goes elsewhere or presses the icon again; and only one
+//! tray runs. It moves the mouse and opens the browser, so it runs only when
+//! asked, as CI does:
 //!
 //! ```sh
 //! cargo test -p eom-tray --test windows_panel -- --ignored
@@ -274,7 +275,7 @@ fn the_panel_stays_open_until_the_person_leaves_it() {
     // SAFETY: the only test in this file, and nothing else runs yet.
     unsafe { std::env::set_var("EOM_DATA_DIR", dir.path()) };
     item_with_a_pr(dir.path());
-    let tray = Tray::start(dir.path());
+    let mut tray = Tray::start(dir.path());
     assert!(!tray.open(), "the panel starts closed");
 
     tray.opens_and_stays("the first time");
@@ -293,4 +294,34 @@ fn the_panel_stays_open_until_the_person_leaves_it() {
     tray.closes("after a second press of the icon");
     pause(1000);
     assert!(!tray.open(), "the second press opened the panel again");
+
+    // Another start opens this one's panel and ends.
+    let again = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_eom-tray"))
+            .args(args)
+            .env("EOM_DATA_DIR", dir.path())
+            .spawn()
+            .unwrap()
+    };
+    let mut second = again(&[]);
+    let ended = wait_for("the second tray kept running", 15, || {
+        second.try_wait().unwrap()
+    });
+    assert!(ended.success(), "{ended}");
+    wait_for("the second start didn't open the panel", 5, || {
+        tray.open().then_some(())
+    });
+    tray.stays_open("on a second start");
+    assert!(tray.child.try_wait().unwrap().is_none());
+
+    // The window takes the tray's place.
+    let mut window = again(&["--window"]);
+    let ended = wait_for("the tray didn't close for the window", 15, || {
+        tray.child.try_wait().unwrap()
+    });
+    let still = window.try_wait().unwrap();
+    let _ = window.kill();
+    let _ = window.wait();
+    assert!(ended.success(), "{ended}");
+    assert!(still.is_none(), "the window ended too: {still:?}");
 }

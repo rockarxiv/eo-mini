@@ -86,6 +86,9 @@ jobs:
       - name: GTK and WebKitGTK, for the tray's window
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: A window manager, for the panel's test
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends xvfb xauth xfwm4 xdotool x11-utils dbus-bin dbus-daemon
       - name: Clippy
         run: cargo clippy --locked -p eom-tray --all-targets -- -D warnings
       - name: Tests
@@ -93,6 +96,9 @@ jobs:
       - name: The panel on a real desktop
         if: runner.os == 'Windows'
         run: cargo test --locked -p eom-tray --test windows_panel -- --ignored
+      - name: The panel on an X11 desktop
+        if: runner.os == 'Linux'
+        run: xvfb-run -s "-screen 0 1280x800x24" dbus-run-session -- cargo test --locked -p eom-tray --test linux_panel -- --ignored
       - name: Tests without the window libraries
         run: cargo test --locked -p eom-tray --no-default-features
       - name: Build
