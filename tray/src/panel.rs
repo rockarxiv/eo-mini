@@ -1,8 +1,12 @@
 //! The panel the tray opens: the page with its look for each platform, and
-//! the part that changes, drawn from an [`Overview`]. It shows; it offers
-//! nothing to press, so the person answers in their agent session.
+//! the part that changes, drawn from an [`Overview`]. It shows; the one
+//! thing to press is an item with a PR, which opens the PR in the browser.
+//! The person answers in their agent session.
+//!
+//! The page never holds an address: a press sends the item's name to the
+//! app, which looks its PR up in the overview it read ([`pr_to_open`]).
 
-use eom::overview::{Card, Overview, Progress};
+use eom::overview::{Card, Overview, Progress, ProjectView};
 
 /// The look of the panel, one per platform, as in the mocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +111,12 @@ window.eomRender = function (html) {{
   var height = Math.ceil(panel.getBoundingClientRect().height);
   if (window.ipc) {{ window.ipc.postMessage('height:' + height); }}
 }};
+function openPr(e) {{
+  var card = e.target.closest ? e.target.closest('[data-item]') : null;
+  if (card && window.ipc) {{ window.ipc.postMessage('open:' + card.getAttribute('data-item')); }}
+}}
+document.addEventListener('click', openPr);
+document.addEventListener('keydown', function (e) {{ if (e.key === 'Enter') {{ openPr(e); }} }});
 </script>
 </body>
 </html>
@@ -122,6 +132,44 @@ pub fn render_script(overview: &Overview, theme: Theme, now_ms: i64) -> String {
     format!("window.eomRender({});", serde_json::Value::String(html))
 }
 
+/// What the page tells the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// The height the panel needs, in logical pixels.
+    Height(u32),
+    /// The person pressed this item (its [`item_ref`]).
+    Open(String),
+}
+
+impl Message {
+    pub fn parse(body: &str) -> Option<Message> {
+        let (kind, rest) = body.split_once(':')?;
+        match kind {
+            "height" => rest.trim().parse().ok().map(Message::Height),
+            "open" => Some(Message::Open(rest.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// An item's name in the page: keys are only unique in their project.
+fn item_ref(project: &ProjectView, card: &Card) -> String {
+    format!("{}/{}", project.id, card.key)
+}
+
+/// The address to open for a pressed item: its PR's page as EO Mini's store
+/// has it, or nothing for an item without a PR or one no longer listed.
+pub fn pr_to_open<'a>(overview: &'a Overview, item: &str) -> Option<&'a str> {
+    overview.projects.iter().find_map(|p| {
+        let card = p
+            .needs_you
+            .iter()
+            .chain(&p.running)
+            .find(|c| item_ref(p, c) == item)?;
+        card.pr.as_ref().map(|pr| pr.url.as_str())
+    })
+}
+
 /// The panel's inner HTML.
 pub fn body(overview: &Overview, theme: Theme, now_ms: i64) -> String {
     let mut out = String::new();
@@ -130,19 +178,22 @@ pub fn body(overview: &Overview, theme: Theme, now_ms: i64) -> String {
         escape(&overview.summary())
     ));
     out.push_str(r#"<div class="list">"#);
-    let needs_you: Vec<&Card> = overview
-        .projects
+    let projects = &overview.projects;
+    let needs_you: Vec<_> = projects
         .iter()
-        .flat_map(|p| &p.needs_you)
+        .flat_map(|p| p.needs_you.iter().map(move |c| (p, c)))
         .collect();
-    let running: Vec<&Card> = overview.projects.iter().flat_map(|p| &p.running).collect();
+    let running: Vec<_> = projects
+        .iter()
+        .flat_map(|p| p.running.iter().map(move |c| (p, c)))
+        .collect();
     if !needs_you.is_empty() {
         out.push_str(&format!(
             r#"<div class="section needs">{}</div>"#,
             theme.section("Needs you")
         ));
-        for c in needs_you {
-            out.push_str(&card(c, "card needs-card", "label needs-label"));
+        for (p, c) in needs_you {
+            out.push_str(&card(p, c, "card needs-card", "label needs-label"));
         }
     }
     out.push_str(&format!(
@@ -157,8 +208,8 @@ pub fn body(overview: &Overview, theme: Theme, now_ms: i64) -> String {
         };
         out.push_str(&format!(r#"<div class="empty">{none}</div>"#));
     }
-    for c in running {
-        out.push_str(&card(c, "card run-card", "label"));
+    for (p, c) in running {
+        out.push_str(&card(p, c, "card run-card", "label"));
     }
     for p in &overview.problems {
         out.push_str(&format!(r#"<div class="problem">{}</div>"#, escape(p)));
@@ -171,9 +222,17 @@ pub fn body(overview: &Overview, theme: Theme, now_ms: i64) -> String {
     out
 }
 
-fn card(c: &Card, class: &str, label_class: &str) -> String {
+fn card(project: &ProjectView, c: &Card, class: &str, label_class: &str) -> String {
+    let press = match &c.pr {
+        Some(pr) => format!(
+            r#" data-item="{}" role="link" tabindex="0" title="Open PR #{}""#,
+            escape(&item_ref(project, c)),
+            pr.number
+        ),
+        None => String::new(),
+    };
     let mut out = format!(
-        r#"<div class="{class}"><div class="row"><span class="key">{}</span><span class="{label_class}">{}</span></div><span class="item-title">{}</span>"#,
+        r#"<div class="{class}"{press}><div class="row"><span class="key">{}</span><span class="{label_class}">{}</span></div><span class="item-title">{}</span>"#,
         escape(&c.key),
         escape(&c.label),
         escape(&c.title)
@@ -221,6 +280,7 @@ header .sub { font-size: 12px; }
 .section.running { padding-top: 10px; }
 .card { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 6px; }
 .needs-card { gap: 4px; }
+.card[data-item] { cursor: pointer; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .key { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Cascadia Mono", "DejaVu Sans Mono", monospace; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .label { font-size: 12px; text-align: right; }
@@ -244,6 +304,8 @@ footer { display: flex; justify-content: space-between; padding: 10px 16px; font
 .mac .card { padding: 10px 8px; border-radius: 8px; }
 .mac .needs-card { background: #fff6e8; }
 .mac .needs-card + .needs-card { margin-top: 4px; }
+.mac .card[data-item]:hover { background: rgba(0,0,0,0.05); }
+.mac .needs-card[data-item]:hover { background: #fdeccf; }
 .mac .label { font-size: 11px; }
 .mac footer { border-top: 1px solid #eceef2; }
 .mac .seg { background: #e3e6ec; }
@@ -257,6 +319,7 @@ footer { display: flex; justify-content: space-between; padding: 10px 16px; font
 .win header .sub, .win .label, .win footer, .win .section.running, .win .empty, .win .problem { color: #5c5c5c; }
 .win .section.needs, .win .needs-label { color: #8a4b00; }
 .win .card { background: #ffffff; }
+.win .card[data-item]:hover { background: #f9f9f9; }
 .win .needs-card { border-left: 3px solid #e8940c; }
 .win footer { border-top: 1px solid #e0e0e0; }
 .win .seg { background: #e3e6ec; }
@@ -270,6 +333,7 @@ footer { display: flex; justify-content: space-between; padding: 10px 16px; font
 .gnome header .sub, .gnome .label, .gnome footer, .gnome .section.running, .gnome .empty, .gnome .problem { color: #b8b8bd; }
 .gnome .section.needs, .gnome .needs-label { color: #f5b45a; }
 .gnome .card { background: #38383d; }
+.gnome .card[data-item]:hover { background: #404046; }
 .gnome .needs-card { border-left: 3px solid #e8940c; }
 .gnome footer { border-top: 1px solid #45454b; }
 .gnome .seg { background: #505057; }
@@ -296,7 +360,15 @@ mod tests {
             step: None,
             label: label.into(),
             progress,
+            pr: None,
         }
+    }
+
+    fn with_pr(mut c: Card, number: i64) -> Card {
+        let url = format!("https://github.com/rockarxiv/eo-mini/pull/{number}");
+        c.pr = eom::overview::pr_page(Some(number), Some(&url));
+        assert!(c.pr.is_some());
+        c
     }
 
     /// The mocks' content: one item that needs the person, three running.
@@ -324,11 +396,14 @@ mod tests {
                         "review",
                         Some(Progress { done: 2, of: 7 }),
                     ),
-                    card(
-                        "EOM-11",
-                        "GitLab merge request labels",
-                        "watching PR #93",
-                        Some(Progress { done: 5, of: 7 }),
+                    with_pr(
+                        card(
+                            "EOM-11",
+                            "GitLab merge request labels",
+                            "watching PR #93",
+                            Some(Progress { done: 5, of: 7 }),
+                        ),
+                        93,
                     ),
                 ],
             }],
@@ -355,11 +430,17 @@ mod tests {
         ] {
             assert!(html.contains(want), "{want} missing from {html}");
         }
-        // Needs you comes before running, and nothing can be pressed.
+        // Needs you comes before running, and there's no control: the only
+        // thing to press is the card of the item with a PR.
         assert!(html.find("EOM-14").unwrap() < html.find("EOM-15").unwrap());
         for none in ["<button", "<a ", "<input", "onclick", "<form"] {
             assert!(!html.contains(none), "{none} in {html}");
         }
+        assert_eq!(html.matches("data-item=").count(), 1);
+        assert!(html.contains(
+            r#"<div class="card run-card" data-item="p/EOM-11" role="link" tabindex="0" title="Open PR #93">"#
+        ));
+        assert!(!html.contains("https://"), "{html}");
         // Each running card has its bar of seven segments.
         assert_eq!(html.matches(r#"class="bar""#).count(), 3);
         assert_eq!(html.matches("<span class=\"seg").count(), 21);
@@ -379,6 +460,70 @@ mod tests {
         assert_eq!(b.matches(r#""seg now""#).count(), 1);
         assert_eq!(b.matches(r#""seg""#).count(), 1);
         assert!(b.contains("step 3 of 4"));
+    }
+
+    #[test]
+    fn a_pressed_item_opens_its_own_pr_and_nothing_else() {
+        let mut o = mock();
+        let url = |n: i64| format!("https://github.com/rockarxiv/eo-mini/pull/{n}");
+        // Another project has an item with the same key, and one that needs
+        // the person has a PR too.
+        let mut other = o.projects[0].clone();
+        other.id = "q".into();
+        other.running[2] = with_pr(other.running[2].clone(), 7);
+        other.needs_you[0] = with_pr(other.needs_you[0].clone(), 8);
+        o.projects.push(other);
+        assert_eq!(pr_to_open(&o, "p/EOM-11"), Some(url(93).as_str()));
+        assert_eq!(pr_to_open(&o, "q/EOM-11"), Some(url(7).as_str()));
+        assert_eq!(pr_to_open(&o, "q/EOM-14"), Some(url(8).as_str()));
+        // No PR, no such item, or an address instead of an item.
+        for none in [
+            "p/EOM-14",
+            "p/EOM-15",
+            "p/EOM-99",
+            "EOM-11",
+            "",
+            "https://evil.example/a/b/pull/93",
+        ] {
+            assert_eq!(pr_to_open(&o, none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn item_text_cannot_make_itself_pressable() {
+        let mut o = mock();
+        let trick = r#"x" data-item="p/EOM-11" title="https://evil.example"><a href="https://evil.example">"#;
+        let c = &mut o.projects[0].running[0];
+        (c.key, c.title, c.label) = (trick.into(), trick.into(), trick.into());
+        let html = body(&o, Theme::Gnome, 0);
+        assert_eq!(html.matches(r#" data-item=""#).count(), 1, "{html}");
+        assert!(!html.contains("<a "), "{html}");
+        // Even with a PR of its own, its name stays inside the attribute.
+        let c = o.projects[0].running[0].clone();
+        o.projects[0].running[0] = with_pr(c, 5);
+        let html = body(&o, Theme::Gnome, 0);
+        assert_eq!(html.matches(r#" data-item=""#).count(), 2, "{html}");
+        assert!(
+            html.contains(r#"data-item="p/x&quot; data-item=&quot;p/EOM-11&quot;"#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_page_sends_only_heights_and_pressed_items() {
+        let parse = Message::parse;
+        assert_eq!(parse("height:412"), Some(Message::Height(412)));
+        assert_eq!(
+            parse("open:p/EOM-11"),
+            Some(Message::Open("p/EOM-11".into()))
+        );
+        for none in ["height:-1", "height:x", "run:rm", "EOM-11", ""] {
+            assert_eq!(parse(none), None, "{none}");
+        }
+        for t in [Theme::Mac, Theme::Windows, Theme::Gnome] {
+            let p = page(t, false);
+            assert!(p.contains("postMessage('height:'") && p.contains("postMessage('open:'"));
+        }
     }
 
     #[test]
