@@ -211,6 +211,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **`eom stats` (December 24, 2026).** What EO Mini has done, in total and per project, repository and item: items finished, what the reviewer and the checks caught before the first pull request, tries and review rounds. Read from the registry and every project's store, with no new schema and nothing estimated. `src/stats.rs`; tests in `tests/stats.rs`.
 
+**Files workers add (December 25, 2026).** `eom attach` (bytes piped in, or a path) and `attachment_add` let a worker add a file to its item to show its result, kept apart from the person's (schema 21; plan §9). `eom item files` lists and saves an item's files. `src/worker_files.rs`; tests in `tests/worker_files.rs`. The sandbox path was tried with Codex's and Claude Code's own sandboxes on Linux, not yet with real agents, nor on macOS or Windows.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.

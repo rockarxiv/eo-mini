@@ -32,7 +32,7 @@ An item can't be exported while a worker or a job is running for it: pause it, l
 
 | Moves | Stays |
 |---|---|
-| Title, description, attached files | Secrets (`eom secret`) |
+| Title, description, attached files, files its workers added | Secrets (`eom secret`) |
 | History: every step, answer, check result, decision with your words, approved plan, notes and event log | Files git ignores (`.env`), and the ones `verify.copy` brings in |
 | Its branch, and the edits in its worktree that no commit holds yet, new files included | What setup installed; it runs again there |
 | A merge in progress, for the implementer to finish | Workers' chats, the call log (`eom calls`), job logs (`eom logs`) |
@@ -55,6 +55,6 @@ EO Mini treats the file as untrusted:
 
 ## When the two eoms differ
 
-The file says its format and the eom that wrote it. An eom that's too old to read it says so and imports nothing; update it (`eom self-update`, or build the newer source) and import again. Older files stay readable.
+The file says its format and the eom that wrote it. An eom that's too old to read it says so and imports nothing; update it (`eom self-update`, or build the newer source) and import again. Older files stay readable. An eom older than the files workers add (`eom attach`) imports the item without them.
 
 If the worktree can't be set up there, for instance because the setup command fails, the item pauses again and says why. Fix it and resume; what's in the worktree stays.

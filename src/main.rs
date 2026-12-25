@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -236,8 +237,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Hand an item to another computer, or carry on one that was handed to
-    /// this one.
+    /// Add a file to the item a worker is on, to show its result: a
+    /// screenshot, a log. Pipe the bytes in, or give the path of a file the
+    /// worker saved in the temp folder, which is deleted once it's copied.
+    Attach {
+        /// The worker's order token, from its prompt.
+        #[arg(long)]
+        token: String,
+        /// What the file shows, in a sentence.
+        #[arg(long)]
+        note: String,
+        /// The name it's kept under, like after.png (default: the file's own;
+        /// needed for piped bytes). Its type comes from the name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The file, when it isn't piped in.
+        path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand an item to another computer, carry on one that was handed to
+    /// this one, or open the files an item carries.
     Item {
         #[command(subcommand)]
         command: ItemCommand,
@@ -423,6 +443,20 @@ enum ItemCommand {
         /// (default: the one of the same name).
         #[arg(long, value_name = "NAME", conflicts_with = "check")]
         repo: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the files on an item, the ones you attached and the ones its
+    /// workers added, or save one to open it.
+    Files {
+        /// The item, like EOM-12.
+        item: String,
+        /// The file to save, by its name or id (default: list them).
+        file: Option<String>,
+        /// Where to save it, a folder or a new file (default: your Downloads
+        /// folder). Never replaces a file.
+        #[arg(long, value_name = "PATH", requires = "file")]
+        to: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -886,6 +920,104 @@ fn print_models(v: &serde_json::Value) {
 }
 
 /// What `eom item` did, for a person.
+/// `eom attach`: adds the file, or, where the host's sandbox keeps this
+/// process from the store, says which call finishes it.
+fn attach(
+    cwd: &Path,
+    token: &str,
+    note: &str,
+    name: Option<String>,
+    path: Option<PathBuf>,
+) -> anyhow::Result<serde_json::Value> {
+    use eom::worker_files::{self, Given};
+    let given = match path.filter(|p| p.as_os_str() != "-") {
+        Some(p) => Given::Path {
+            path: cwd.join(p),
+            name,
+        },
+        None => {
+            let name = name
+                .filter(|n| !n.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("piped bytes need --name, like --name after.png"))?;
+            if std::io::stdin().is_terminal() {
+                anyhow::bail!("pipe the file's bytes in, or give its path");
+            }
+            Given::Bytes(eom::attachments::NewAttachment {
+                name,
+                content: worker_files::read_pipe(std::io::stdin().lock())?,
+            })
+        }
+    };
+    let project = worker_files::project_of(token, cwd)?;
+    if !worker_files::can_write_store(&project)? {
+        return worker_files::hold_for_mcp(token, given, note);
+    }
+    Engine::open(project, current_exe()?)?.attachment_add(token, given, note)
+}
+
+fn print_attached(v: &serde_json::Value) {
+    let s = |k: &str| v[k].as_str().unwrap_or_default();
+    if s("status") == "not_attached_yet" {
+        println!("{}", s("rule"));
+        println!("{}: {}", s("call"), v["arguments"]);
+        return;
+    }
+    println!(
+        "{} {} to {} ({}, {})",
+        if s("status") == "attached" {
+            "Added"
+        } else {
+            "Already added"
+        },
+        s("name"),
+        s("item"),
+        s("id"),
+        eom::attachments::size_text(v["size"].as_u64().unwrap_or_default() as usize),
+    );
+    match s("original") {
+        "deleted" => println!("The file you gave is deleted."),
+        "kept" => println!("The file you gave was kept: {}.", s("kept_because")),
+        _ => {}
+    }
+    println!("{}", s("rule"));
+}
+
+fn print_item_files(v: &serde_json::Value) {
+    let s = |k: &str| v[k].as_str().unwrap_or_default();
+    if s("status") == "saved" {
+        println!("Saved {} to {}", s("name"), s("file"));
+        return;
+    }
+    let mut any = false;
+    for (head, k) in [
+        ("Attached by you:", "attachments"),
+        ("Added by its workers:", "worker_files"),
+    ] {
+        let files = v[k].as_array().map(Vec::as_slice).unwrap_or_default();
+        if files.is_empty() {
+            continue;
+        }
+        if any {
+            println!();
+        }
+        any = true;
+        println!("{head}");
+        for f in files {
+            let t = |k: &str| f[k].as_str().unwrap_or_default();
+            let size = eom::attachments::size_text(f["size"].as_u64().unwrap_or_default() as usize);
+            println!("  {}  {} ({size})", t("id"), t("name"));
+            if f["note"].is_string() {
+                println!("      {}, at {}: {}", t("role"), t("step"), t("note"));
+            }
+        }
+    }
+    if any {
+        println!("\nSave one to open it: eom item files {} <name>", s("item"));
+    } else {
+        println!("{} carries no files.", s("item"));
+    }
+}
+
 fn print_export(v: &serde_json::Value) {
     let s = |k: &str| v[k].as_str().unwrap_or_default();
     let list = |head: &str, k: &str| {
@@ -2002,6 +2134,58 @@ fn run() -> ExitCode {
             }
         },
 
+        Command::Item {
+            command:
+                ItemCommand::Files {
+                    item,
+                    file,
+                    to,
+                    json,
+                },
+        } => {
+            // Only reads the store, so the agent session's shell can run it.
+            let out = current_exe()
+                .and_then(|bin| Engine::open_read_only(commands::require_project(&cwd)?, bin));
+            let engine = match out {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            match engine.item_files(&item, file.as_deref(), to.as_deref()) {
+                Ok(v) if json => print_json(&v),
+                Ok(v) => print_item_files(&v),
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    return ExitCode::from(exit::PROBLEMS as u8);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+
+        Command::Attach {
+            token,
+            note,
+            name,
+            path,
+            json,
+        } => match attach(&cwd, &token, &note, name, path) {
+            Ok(v) => {
+                if json {
+                    print_json(&v);
+                } else {
+                    print_attached(&v);
+                }
+                match v["status"].as_str() {
+                    // Not on the item yet, so not a success either.
+                    Some("not_attached_yet") => ExitCode::from(exit::UNUSABLE as u8),
+                    _ => ExitCode::SUCCESS,
+                }
+            }
+            Err(e) => {
+                eprintln!("eom: {e:#}");
+                ExitCode::from(exit::PROBLEMS as u8)
+            }
+        },
+
         Command::Item { command } => {
             let engine = match current_exe()
                 .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
@@ -2033,6 +2217,7 @@ fn run() -> ExitCode {
                     },
                     json,
                 ),
+                ItemCommand::Files { .. } => unreachable!("handled above"),
             };
             match out {
                 Ok(v) if json => print_json(&v),

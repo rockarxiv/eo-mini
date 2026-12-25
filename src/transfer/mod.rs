@@ -90,6 +90,9 @@ struct Manifest {
     work: Work,
     #[serde(default)]
     attachments: Vec<FileData>,
+    /// Files its workers added. An older eom passes them over.
+    #[serde(default)]
+    worker_files: Vec<WorkerFileData>,
     #[serde(default)]
     entries: Vec<EntryData>,
     #[serde(default)]
@@ -221,6 +224,20 @@ struct FileData {
     blob: usize,
 }
 
+/// A file a worker added (`crate::worker_files`). The order it came from
+/// stays behind; the step and role say who added it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkerFileData {
+    id: String,
+    name: String,
+    note: String,
+    step: String,
+    role: String,
+    size: u64,
+    added_at: i64,
+    blob: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EntryData {
     id: i64,
@@ -338,19 +355,23 @@ fn contents(m: &Manifest) -> Vec<String> {
         m.entries.len(),
         m.decisions.len()
     )];
-    if !m.attachments.is_empty() {
-        out.push(format!(
-            "its attached files: {}",
-            m.attachments
+    let mine = m.attachments.iter().map(|f| (&f.name, f.size)).collect();
+    let workers = m.worker_files.iter().map(|f| (&f.name, f.size)).collect();
+    for (what, files) in [
+        ("its attached files", mine),
+        ("the files its workers added", workers),
+    ] {
+        let files: Vec<(&String, u64)> = files;
+        if !files.is_empty() {
+            let list: Vec<String> = files
                 .iter()
-                .map(|f| format!(
-                    "{} ({})",
-                    f.name,
-                    crate::attachments::size_text(f.size as usize)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+                .map(|(name, size)| {
+                    let size = crate::attachments::size_text(*size as usize);
+                    format!("{name} ({size})")
+                })
+                .collect();
+            out.push(format!("{what}: {}", list.join(", ")));
+        }
     }
     match &m.git {
         Some(g) => {

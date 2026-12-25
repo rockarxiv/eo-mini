@@ -24,6 +24,7 @@ fn tools_and_their_annotations() {
             "agent_model_set",
             "agent_models",
             "ask",
+            "attachment_add",
             "attachment_read",
             "branch_prefix_set",
             "brief",

@@ -127,6 +127,12 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V20,
     },
+    // Files workers add to items. An older binary ignores them: its workers
+    // and the person aren't shown them.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V21,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -360,6 +366,30 @@ CREATE TABLE attachments (
     added_with TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
+"#;
+
+/// Files an item's workers added (`crate::worker_files`): results and
+/// evidence, apart from the person's files in `attachments`.
+const SCHEMA_V21: &str = r#"
+-- One row per file. `asked_name` is the name the worker gave; `name` differs
+-- from it when the item had that one already. `order_id` is empty on an
+-- imported item, whose orders were another store's.
+CREATE TABLE worker_files (
+    id         TEXT PRIMARY KEY,
+    item_id    INTEGER NOT NULL,
+    order_id   INTEGER,
+    step       TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    asked_name TEXT NOT NULL,
+    note       TEXT NOT NULL,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    content    BLOB NOT NULL,
+    added_at   INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX worker_files_item_name ON worker_files(item_id, name);
 "#;
 
 const SCHEMA_V20: &str = r#"
@@ -720,6 +750,59 @@ pub(crate) fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+/// Opens an existing database only to read. A WAL database needs its `-shm`
+/// file, which SQLite makes when it's gone (the last connection to close
+/// removes it), and inside a host's command sandbox it can't: every read
+/// then fails, unless another eom has the database open just then. So where
+/// that fails and no `-wal` file is left, which means the file itself holds
+/// everything, this opens it as a file nobody changes. A command that lives
+/// for a moment may do that; anything longer can write, and gets the first way.
+pub(crate) fn open_to_read(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let read = |c: &Connection| {
+        c.busy_timeout(Duration::from_secs(5))?;
+        c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    match read(&conn) {
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::CannotOpen => {
+            let mut wal = path.as_os_str().to_owned();
+            wal.push("-wal");
+            if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+                return Ok(conn);
+            }
+            let conn = Connection::open_with_flags(
+                format!("{}?immutable=1", file_uri(path)),
+                flags | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            read(&conn)?;
+            Ok(conn)
+        }
+        // Any other trouble shows on the first real read, as it always did.
+        _ => Ok(conn),
+    }
+}
+
+/// A path as the `file:` address SQLite reads.
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = if cfg!(windows) {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.into_owned()
+    };
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 impl Store {
     /// Creates a new store (`0600`, in a `0700` folder) and runs every migration.
     pub fn create(path: &Path) -> Result<Store> {
@@ -770,12 +853,8 @@ impl Store {
         if !path.exists() {
             bail!("there's no store at {}", path.display());
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("can't open the store at {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_to_read(path)
+            .with_context(|| format!("can't open the store at {}", path.display()))?;
         Ok(Store {
             conn,
             path: path.to_path_buf(),

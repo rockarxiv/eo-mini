@@ -48,9 +48,13 @@ fn every_call_is_logged_with_what_went_back() {
     );
     assert!(!err, "{s}");
 
-    eventually("the calls to be logged", || logged(&engine, "submit") == 2);
-    assert_eq!(logged(&engine, "brief"), 1);
-    assert!(logged(&engine, "next") >= 1);
+    // Each call is logged on a thread of its own once it's answered, so a
+    // later one can be there before an earlier one.
+    eventually("the calls to be logged", || {
+        logged(&engine, "submit") == 2
+            && logged(&engine, "brief") == 1
+            && logged(&engine, "next") >= 1
+    });
 
     // The brief is kept as EO Mini sent it, tied to its item and order.
     let (page, err) = c.call(

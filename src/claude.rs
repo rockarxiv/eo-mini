@@ -151,7 +151,8 @@ impl Worktrees {
 /// The rules that let the driver and its workers run without a prompt
 /// (plan §9): EO Mini's tools, the worktree folder as an extra folder with
 /// edits under it but never a worktree's `.git` file, the test commands,
-/// read-only git, and the read-only `eom` commands the driver runs.
+/// read-only git, the read-only `eom` commands the driver runs, and
+/// `eom attach`, with which workers add files to their item.
 pub fn proposed_rules(wt: &Worktrees, tests: &[String]) -> Rules {
     let folder = rule_path(&wt.folder);
     let mut allow = vec![
@@ -166,6 +167,9 @@ pub fn proposed_rules(wt: &Worktrees, tests: &[String]) -> Rules {
         allow.extend(both(git));
     }
     allow.push("Bash(eom job wait *)".to_string());
+    // A worker adding a file to its item; the command before a pipe is
+    // asked about on its own.
+    allow.push("Bash(eom attach *)".to_string());
     for eom in ["eom status", "eom log"] {
         allow.extend(both(eom));
     }

@@ -46,7 +46,7 @@ const INSTRUCTIONS: &str = "EO Mini runs work items through the project's pipeli
 Create an item with item_create, then call next and do what its answer says, following its rule, until it says idle or tells you to stop. \
 next hands out orders: spawn a subagent with the prompt it gives, word for word, and don't do the work yourself. \
 When it gives several workers at once (spawn_subagents), start them all before you wait for any. \
-Workers use brief, attachment_read, submit, ask and heartbeat with the order token in their prompt. \
+Workers use brief, attachment_read, attachment_add, submit, ask and heartbeat with the order token in their prompt. \
 When next says needs_person, ask the person and call decide only with their own words, quoted; never answer for them. \
 The one exception is a failed job that next offers with agent_may_decide: judge it first and answer with agent_decide (retry, rework, or ask_person with your reason). \
 Follow items with item_detail or project_status, find older ones with item_list and read a long history with item_timeline. \
@@ -134,43 +134,46 @@ fn read_attachments(
         );
     }
     list.into_iter()
-        .map(|a| {
-            let named = |what: &str| -> Result<String> {
-                a.name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "an attachment given as {what} needs a name, like build.log"
-                        )
-                    })
-            };
-            match (&a.path, &a.text, &a.base64) {
-                (Some(path), None, None) => {
-                    let path = Path::new(path.trim());
-                    let path = if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        start.join(path)
-                    };
-                    NewAttachment::from_path(&path, a.name.as_deref())
-                }
-                (None, Some(text), None) => Ok(NewAttachment {
-                    name: named("text")?,
-                    content: text.clone().into_bytes(),
-                }),
-                (None, None, Some(b64)) => {
-                    let name = named("base64")?;
-                    let content = crate::attachments::unbase64(b64)
-                        .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-                    Ok(NewAttachment { name, content })
-                }
-                _ => anyhow::bail!("give each attachment exactly one of path, text or base64"),
+        .map(|a| match a.path.as_deref() {
+            Some(path) if a.text.is_none() && a.base64.is_none() => {
+                let path = Path::new(path.trim());
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    start.join(path)
+                };
+                NewAttachment::from_path(&path, a.name.as_deref())
             }
+            _ => from_call(a),
         })
         .collect()
+}
+
+/// A file given in the call itself, as text or base64.
+fn from_call(a: AttachmentParam) -> Result<crate::attachments::NewAttachment> {
+    let named = |what: &str| -> Result<String> {
+        a.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow::anyhow!("an attachment given as {what} needs a name, like build.log")
+            })
+    };
+    match (&a.path, &a.text, &a.base64) {
+        (None, Some(text), None) => Ok(crate::attachments::NewAttachment {
+            name: named("text")?,
+            content: text.clone().into_bytes(),
+        }),
+        (None, None, Some(b64)) => {
+            let name = named("base64")?;
+            let content =
+                crate::attachments::unbase64(b64).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            Ok(crate::attachments::NewAttachment { name, content })
+        }
+        _ => anyhow::bail!("give each attachment exactly one of path, text or base64"),
+    }
 }
 
 /// One item another waits on.
@@ -464,7 +467,7 @@ pub struct TokenParams {
 pub struct AttachmentReadParams {
     /// The order token from your prompt, like t_ab12cd34ef56.1.
     pub order_token: String,
-    /// The file's id from the brief's attachments, like a_ab12cd34ef56, or its name.
+    /// The file's id from the brief's attachments or worker_files, like a_ab12cd34ef56, or its name.
     pub attachment: String,
     /// For text and other files, the byte to start from: the next_offset of the page before. Default 0.
     #[serde(default)]
@@ -472,6 +475,26 @@ pub struct AttachmentReadParams {
     /// For text and other files, how many bytes to give back, up to 262144. Default 65536.
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AttachmentAddParams {
+    /// The order token from your prompt, like t_ab12cd34ef56.1.
+    pub order_token: String,
+    /// What the file shows, in a sentence, like "the page after the fix, at 375 px".
+    pub note: String,
+    /// The file's absolute path, in the temp folder. EO Mini copies it, then deletes it.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The file's content as text, such as a short log. Needs name.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The file's bytes, base64-encoded; only for something small you hold in memory. Needs name.
+    #[serde(default)]
+    pub base64: Option<String>,
+    /// The name it's kept under, like after.png; its type comes from the name. Defaults to the file's own name for path.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1806,7 +1829,7 @@ impl Server {
 
     #[tool(
         name = "attachment_read",
-        description = "For a worker: read one of your item's attached files (a screenshot, log or spec), by the id the brief lists. A picture comes back as an image; text, and any other file as base64, a page at a time, with next_offset while more is left.",
+        description = "For a worker: read one of your item's files, the person's or one an earlier worker added (a screenshot, log or spec), by the id the brief lists. A picture comes back as an image; text, and any other file as base64, a page at a time, with next_offset while more is left.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn attachment_read(
@@ -1831,6 +1854,38 @@ impl Server {
             }
             Err(e) => result(Err(e)),
         }
+    }
+
+    #[tool(
+        name = "attachment_add",
+        description = "For a worker whose brief has adding_files: add a file to your item to show your result or finding (a screenshot, a log), with a note saying what it shows. It's kept with the item for its reviewers and the person, apart from the person's files, and stays out of the commit. Prefer piping into `eom attach`; use this when that command tells you to, with a path in the temp folder. EO Mini copies the file at path and then deletes it, unless it can't tell that you made it for this.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn attachment_add(
+        &self,
+        Parameters(p): Parameters<AttachmentAddParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.with_engine("attachment_add", None, move |_, engine| {
+            use crate::worker_files::Given;
+            let given = match p.path {
+                Some(path) if p.text.is_none() && p.base64.is_none() => Given::Path {
+                    path: PathBuf::from(path.trim()),
+                    name: p.name,
+                },
+                path => Given::Bytes(from_call(AttachmentParam {
+                    path,
+                    text: p.text,
+                    base64: p.base64,
+                    name: p.name,
+                })?),
+            };
+            engine.attachment_add(&p.order_token, given, &p.note)
+        })
+        .await
     }
 
     #[tool(

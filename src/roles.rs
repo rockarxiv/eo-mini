@@ -77,7 +77,7 @@ impl Access {
                 "This role only reads. Edit, create and delete nothing, and run no command, even if you have tools that could; only where reading a file takes a shell command here, run that and nothing else."
             }
             Access::Run => {
-                "This role reads, and runs only commands that change nothing in the worktree or outside it (`git diff`, `git log`, a search, a scanner that only reports). Edit, create and delete no file."
+                "This role reads, and runs only commands that change nothing in the worktree or outside it (`git diff`, `git log`, a search, a scanner that only reports). Edit, create and delete no file; adding a file to the item as the brief's `adding_files` says is allowed."
             }
             Access::Edit => {
                 "This role may edit files, only in the worktree this brief names and by absolute path. Don't commit, and run no command that changes git's state: EO Mini commits the work when the step is checked."

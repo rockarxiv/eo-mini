@@ -270,6 +270,14 @@ impl Engine {
                 |r| r.get(0),
             )?));
         }
+        for f in &mut manifest.worker_files {
+            f.blob = blobs.len();
+            blobs.push(Blob::Bytes(self.conn().query_row(
+                "SELECT content FROM worker_files WHERE id = ?1",
+                [&f.id],
+                |r| r.get(0),
+            )?));
+        }
         let scratch = Scratch(self.data_dir.join(format!("{export}.bundle")));
         manifest.git = self.git_data(item, &export, &scratch.0)?;
         if let Some(g) = &mut manifest.git
@@ -569,6 +577,19 @@ impl Engine {
                 blob: 0,
             })
         );
+        let worker_files: Vec<WorkerFileData> = rows!(
+            "SELECT id, name, note, step, role, size, added_at FROM worker_files WHERE item_id = ?1 ORDER BY added_at, rowid",
+            |r| Ok(WorkerFileData {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                note: hide(Some(r.get(2)?)).unwrap_or_default(),
+                step: r.get(3)?,
+                role: r.get(4)?,
+                size: r.get::<_, i64>(5)? as u64,
+                added_at: r.get(6)?,
+                blob: 0,
+            })
+        );
         let (fields, created_at): (Option<String>, i64) = conn.query_row(
             "SELECT fields, created_at FROM items WHERE id = ?1",
             [id],
@@ -629,6 +650,7 @@ impl Engine {
             git: None,
             work: self.queued_work(id, &paths)?,
             attachments,
+            worker_files,
             entries,
             orders,
             decisions,

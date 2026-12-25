@@ -155,6 +155,28 @@ fn check(m: &Manifest, reader: &Reader) -> Result<()> {
             bail!("its file {} isn't the size it says", f.name);
         }
     }
+    use crate::worker_files;
+    if m.worker_files.len() > worker_files::MAX_PER_ITEM {
+        bail!(
+            "its workers added {} files, and they may add at most {}",
+            m.worker_files.len(),
+            worker_files::MAX_PER_ITEM
+        );
+    }
+    names.clear();
+    for f in &m.worker_files {
+        crate::attachments::check_name(&f.name)?;
+        if names.contains(&f.name.as_str()) {
+            bail!("two of its workers' files are named {}", f.name);
+        }
+        names.push(&f.name);
+        let size = reader.blobs().get(f.blob).map(|b| b.size);
+        if size != Some(f.size) || f.size == 0 || f.size > crate::attachments::MAX_FILE_BYTES as u64
+        {
+            bail!("its file {} isn't the size it says", f.name);
+        }
+        worker_files::check_imported(&f.note, &f.step, &f.role)?;
+    }
     Ok(())
 }
 
@@ -256,7 +278,9 @@ impl Engine {
         let files = m
             .attachments
             .iter()
-            .map(|f| reader.blob(f.blob, crate::attachments::MAX_FILE_BYTES as u64))
+            .map(|f| f.blob)
+            .chain(m.worker_files.iter().map(|f| f.blob))
+            .map(|b| reader.blob(b, crate::attachments::MAX_FILE_BYTES as u64))
             .collect::<Result<Vec<_>>>()?;
         let file_name = path
             .file_name()
@@ -946,6 +970,9 @@ impl Engine {
         for f in &m.attachments {
             new.names.insert(f.id.clone(), ids::random_id("a_", 12));
         }
+        for f in &m.worker_files {
+            new.names.insert(f.id.clone(), ids::random_id("w_", 12));
+        }
         let name = |old: &str| new.names.get(old).cloned();
 
         for (f, bytes) in m.attachments.iter().zip(files) {
@@ -962,6 +989,26 @@ impl Engine {
                     bytes,
                     at(f.added_at),
                     if f.added_with == "item_create" { "item_create" } else { "item_update" },
+                ],
+            )?;
+        }
+        // The workers' files come after the person's in `files`.
+        for (f, bytes) in m.worker_files.iter().zip(&files[m.attachments.len()..]) {
+            conn.execute(
+                "INSERT INTO worker_files (id, item_id, step, role, name, asked_name, note, mime, size, sha256, content, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    name(&f.id),
+                    id,
+                    f.step,
+                    f.role,
+                    f.name.trim(),
+                    printable(&new.text(f.note.trim())),
+                    crate::attachments::mime_of(&f.name, bytes),
+                    bytes.len() as i64,
+                    crate::attachments::sha256_hex(bytes),
+                    bytes,
+                    at(f.added_at),
                 ],
             )?;
         }
