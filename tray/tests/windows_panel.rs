@@ -1,7 +1,7 @@
 //! The real tray on a real Windows desktop: the panel opens on a press of
-//! the icon and stays open, also once the person has pressed something in
-//! it, until they go elsewhere or press the icon again. It moves the mouse
-//! and takes the foreground, so it runs only when asked, as CI does:
+//! the icon and stays open, also once an item in it opened the browser,
+//! until the person goes elsewhere or presses the icon again. It moves the
+//! mouse and opens the browser, so it runs only when asked, as CI does:
 //!
 //! ```sh
 //! cargo test -p eom-tray --test windows_panel -- --ignored
@@ -9,10 +9,13 @@
 #![cfg(all(windows, feature = "gui"))]
 
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
+use eom::registry::{NewProject, Registry};
+use eom::store::Store;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput,
@@ -82,10 +85,9 @@ fn window_of(pid: u32, class: Option<&str>, title: Option<&str>) -> Option<HWND>
 }
 
 impl Tray {
-    fn start(data: &std::path::Path) -> Tray {
+    fn start(data: &Path) -> Tray {
         let child = Command::new(env!("CARGO_BIN_EXE_eom-tray"))
-            .env("EOM_DATA_DIR", data.join("data"))
-            .env("EOM_CONFIG_DIR", data.join("config"))
+            .env("EOM_DATA_DIR", data)
             .spawn()
             .unwrap();
         let pid = child.id();
@@ -172,21 +174,35 @@ impl Tray {
         });
     }
 
+    /// Presses the item in the panel, which closes the panel and opens the
+    /// browser: down the list until the press lands on it.
+    fn press_item(&self) {
+        let r = self.rect();
+        let (x, height) = ((r.left + r.right) / 2, r.bottom - r.top);
+        for percent in (30..80).step_by(5) {
+            click(x, r.top + height * percent / 100);
+            pause(500);
+            if !self.open() {
+                // Long enough for the browser to come to the front.
+                pause(4000);
+                return;
+            }
+        }
+        panic!("no press in the panel opened the item");
+    }
+
     /// Clicks another window, which closes the panel. Returns once a press
     /// of the icon counts as a new one and not as part of that click.
     fn click_elsewhere(&self, when: &str) {
         // SAFETY: calls that only ask.
         let (x, y) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let (x, y) = (x / 5, y / 4);
-        assert!(!self.is_at(x, y), "the panel covers {x},{y}");
+        // SAFETY: calls that only ask.
+        let there = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        assert!(there != self.panel, "the panel covers {x},{y}");
         click(x, y);
         self.closes(&format!("after a click elsewhere {when}"));
         pause(600);
-    }
-
-    fn is_at(&self, x: i32, y: i32) -> bool {
-        // SAFETY: calls that only ask.
-        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == self.panel }
     }
 }
 
@@ -218,24 +234,56 @@ fn click(x: i32, y: i32) {
     }
 }
 
+/// A project with one item, whose PR's page is at an address that leads
+/// nowhere (`.invalid`), in the data folder the environment names.
+fn item_with_a_pr(data: &Path) {
+    let store_dir = data.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let project = NewProject {
+        name: "demo".into(),
+        description: String::new(),
+        key_prefix: "EOM".into(),
+        worktree_folder: None,
+        home_folders: vec![],
+    };
+    Registry::open()
+        .unwrap()
+        .create_project("p_demo", &project, &store_dir)
+        .unwrap();
+    let store = Store::create(&store_dir.join("store.db")).unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO items (key, title, pipeline, state, step, pr_number, pr_url, created_at, updated_at)
+             VALUES ('EOM-1', 'An item', 'delivery', 'open', 'watch-pr', 1,
+                     'https://eo-mini.invalid/demo/demo/pull/1', 0, 0)",
+            [],
+        )
+        .unwrap();
+    let read = eom::overview::overview(0).unwrap();
+    let item = read.projects.first().and_then(|p| p.running.first());
+    assert!(item.is_some_and(|c| c.pr.is_some()), "{read:?}");
+}
+
 #[test]
-#[ignore = "opens the tray on this desktop and moves the mouse"]
+#[ignore = "opens the tray and the browser on this desktop and moves the mouse"]
 fn the_panel_stays_open_until_the_person_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
+    // SAFETY: the only test in this file, and nothing else runs yet.
+    unsafe { std::env::set_var("EOM_DATA_DIR", dir.path()) };
+    item_with_a_pr(dir.path());
     let tray = Tray::start(dir.path());
     assert!(!tray.open(), "the panel starts closed");
 
     tray.opens_and_stays("the first time");
     tray.click_elsewhere("the first time");
 
+    tray.opens_and_stays("before an item is pressed");
+    tray.press_item();
     for round in 1..=3 {
-        tray.opens_and_stays(&format!("in round {round}"));
-        let r = tray.rect();
-        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        assert!(tray.is_at(x, y), "something covers the panel");
-        click(x, y);
-        tray.stays_open(&format!("after a press inside it in round {round}"));
-        tray.click_elsewhere(&format!("in round {round}"));
+        let when = format!("after an item was opened, round {round}");
+        tray.opens_and_stays(&when);
+        tray.click_elsewhere(&when);
     }
 
     tray.opens_and_stays("before the second press");
