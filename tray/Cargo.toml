@@ -1,6 +1,6 @@
 [package]
 name = "eom-tray"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "EO Mini's read-only tray: the items in flight and the ones that need you"
