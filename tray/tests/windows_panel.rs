@@ -172,12 +172,16 @@ impl Tray {
         });
     }
 
-    fn click_elsewhere(&self) {
+    /// Clicks another window, which closes the panel. Returns once a press
+    /// of the icon counts as a new one and not as part of that click.
+    fn click_elsewhere(&self, when: &str) {
         // SAFETY: calls that only ask.
         let (x, y) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let (x, y) = (x / 5, y / 4);
         assert!(!self.is_at(x, y), "the panel covers {x},{y}");
         click(x, y);
+        self.closes(&format!("after a click elsewhere {when}"));
+        pause(600);
     }
 
     fn is_at(&self, x: i32, y: i32) -> bool {
@@ -222,8 +226,7 @@ fn the_panel_stays_open_until_the_person_leaves_it() {
     assert!(!tray.open(), "the panel starts closed");
 
     tray.opens_and_stays("the first time");
-    tray.click_elsewhere();
-    tray.closes("after a click elsewhere");
+    tray.click_elsewhere("the first time");
 
     for round in 1..=3 {
         tray.opens_and_stays(&format!("in round {round}"));
@@ -232,9 +235,7 @@ fn the_panel_stays_open_until_the_person_leaves_it() {
         assert!(tray.is_at(x, y), "something covers the panel");
         click(x, y);
         tray.stays_open(&format!("after a press inside it in round {round}"));
-        tray.click_elsewhere();
-        tray.closes(&format!("after a click elsewhere in round {round}"));
-        pause(500);
+        tray.click_elsewhere(&format!("in round {round}"));
     }
 
     tray.opens_and_stays("before the second press");
