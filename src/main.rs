@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use eom::commands::{self, exit};
 use eom::contract::{self, CONTRACT_ENV};
 use eom::engine::Engine;
-use eom::{actions, claude, doctor, gc, ids, init, jobs, mcp, validate};
+use eom::{actions, claude, doctor, gc, ids, init, jobs, mcp, stats, validate};
 
 #[derive(Parser)]
 #[command(
@@ -160,6 +160,23 @@ enum Command {
     Log {
         /// An item key, like EOM-12.
         item: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What EO Mini has done, in numbers: items finished, problems the
+    /// reviewer and the tests caught before a pull request, tries and review
+    /// rounds. For every project and repository, or for one project,
+    /// repository or item.
+    Stats {
+        /// One item, like EOM-12.
+        item: Option<String>,
+        /// Only this project, by name or id, with a line for each item.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+        /// Only the repositories of this name, with a line for each item.
+        #[arg(long, value_name = "NAME", conflicts_with = "item")]
+        repo: Option<String>,
+        /// Everything as JSON, each item included.
         #[arg(long)]
         json: bool,
     },
@@ -1346,6 +1363,45 @@ fn run() -> ExitCode {
                     commands::print_log(&events, item.as_deref());
                 }
                 ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+
+        Command::Stats {
+            item: Some(key),
+            project,
+            json,
+            ..
+        } => match stats::item(&cwd, &key, project.as_deref()) {
+            Ok(v) => {
+                if json {
+                    print_json(&v);
+                } else {
+                    print!("{}", stats::render_item(&v));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+
+        Command::Stats {
+            item: None,
+            project,
+            repo,
+            json,
+        } => match stats::read(project.as_deref(), repo.as_deref()) {
+            Ok(s) => {
+                if json {
+                    print_json(&s);
+                } else {
+                    let scoped = project.is_some() || repo.is_some();
+                    print!("{}", stats::render(&s, scoped));
+                }
+                if s.problems.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(exit::PROBLEMS as u8)
+                }
             }
             Err(e) => fail(e),
         },

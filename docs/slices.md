@@ -209,6 +209,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **Handing an item to another computer (December 24, 2026).** `eom item export` and `eom item import` (`item_export`, `item_import`) move one item between two clones of a repository in a file: history, files, branch, uncommitted edits and pull request ([hand-over.md](hand-over.md)). The exported copy is paused and needs `take_back` to go on; the imported one arrives paused, on the rules of the repository it arrives in. No schema change: the events `item_exported`, `item_taken_back` and `item_imported` hold where a copy stands. `eom item resume` is the terminal's `item_resume`. `src/transfer/`; tests in `tests/transfer.rs`.
 
+**`eom stats` (December 24, 2026).** What EO Mini has done, in total and per project, repository and item: items finished, what the reviewer and the checks caught before the first pull request, tries and review rounds. Read from the registry and every project's store, with no new schema and nothing estimated. `src/stats.rs`; tests in `tests/stats.rs`.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.

@@ -466,8 +466,11 @@ fn item_detail_and_project_status_only_read() {
     let state = || engine.item(&key).unwrap().state;
     assert_eq!(state(), "blocked");
 
-    // Reads never start it.
-    let mut c = Client::start(&repo.dir);
+    // Reads never start it. The server's own tick would, five seconds in,
+    // which the calls below can outlast on a slow machine, so it waits.
+    let mut cmd = std::process::Command::new(eom_bin());
+    cmd.arg("mcp").env(eom::mcp::TICK_EVERY_ENV, "3600");
+    let mut c = Client::spawn(cmd, &repo.dir, "test");
     assert_eq!(state(), "blocked", "after start");
     for _ in 0..3 {
         let (v, err) = c.call("item_detail", json!({ "key": key }));
