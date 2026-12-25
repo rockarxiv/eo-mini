@@ -19,9 +19,16 @@ fn main() {
         let c = class.map(wide); let t = title.map(wide);
         unsafe { FindWindowW(c.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), t.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())) }
     }
+    fn name(h: HWND) -> String {
+        let mut b = [0u16; 64]; let mut t = [0u16; 64];
+        let (n, m) = unsafe { (GetClassNameW(h, b.as_mut_ptr(), 64), GetWindowTextW(h, t.as_mut_ptr(), 64)) };
+        format!("{}'{}'", String::from_utf16_lossy(&b[..n as usize]), String::from_utf16_lossy(&t[..m as usize]))
+    }
     fn click(x: i32, y: i32) {
         unsafe {
-            log(&format!("mouse click at {x},{y} set={}", SetCursorPos(x, y)));
+            let set = SetCursorPos(x, y);
+            let at = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+            log(&format!("mouse click at {x},{y} set={set} on {} (fg {})", name(at), name(GetForegroundWindow())));
             std::thread::sleep(Duration::from_millis(80));
             for f in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
                 let mut i: INPUT = std::mem::zeroed();
@@ -42,9 +49,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let fg = unsafe { GetForegroundWindow() };
-        let mut b = [0u16; 64];
-        let n = unsafe { GetClassNameW(fg, b.as_mut_ptr(), 64) };
-        log(&format!("[{what}] END visible={last:?} fg={}", String::from_utf16_lossy(&b[..n as usize])));
+        log(&format!("[{what}] END visible={last:?} fg={}", name(fg)));
     }
     fn shot(name: &str) {
         let d = std::env::var("EOM_SHOTS").unwrap();
@@ -54,7 +59,9 @@ fn main() {
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
     let exe = std::env::args().nth(1).unwrap();
     let mut tray = std::process::Command::new(exe).spawn().unwrap();
-    sleep(6000);
+    let t0 = Instant::now();
+    while find(Some("tray_icon_app"), None).is_null() && t0.elapsed() < Duration::from_secs(40) { sleep(200); }
+    sleep(4000);
     let icon_w = find(Some("tray_icon_app"), None);
     let panel = find(None, Some("EO Mini"));
     log(&format!("icon window {:x} panel {:x} taskbar {:x}", icon_w as usize, panel as usize, find(Some("Shell_TrayWnd"), None) as usize));
@@ -70,6 +77,10 @@ fn main() {
         }
         found
     };
+    unsafe { keybd_event(VK_ESCAPE as u8, 0, 0, 0); keybd_event(VK_ESCAPE as u8, 0, KEYEVENTF_KEYUP, 0); }
+    sleep(500);
+    let t0 = Instant::now();
+    while icon().is_none() && t0.elapsed() < Duration::from_secs(15) { sleep(300); }
     let i = icon();
     log(&format!("icon rect {:?}", i.map(|(id, r)| (id, r.left, r.top, r.right, r.bottom))));
     let real = std::env::args().nth(2).as_deref() == Some("real");
@@ -79,7 +90,7 @@ fn main() {
         if real { click((r.left + r.right) / 2, (r.top + r.bottom) / 2); }
         else {
             // the taskbar takes the foreground on a real press
-            click(500, (r.top + r.bottom) / 2);
+            click(30, (r.top + r.bottom) / 2);
             sleep(30);
             unsafe {
                 let mut pid = 0; GetWindowThreadProcessId(icon_w, &mut pid);
