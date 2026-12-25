@@ -205,6 +205,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **Item attachments (December 21, 2026).** `item_create` takes `attachments` and `item_update` `add_attachments`: files given by path, as text or as base64, copied into the store (schema 19). Briefs and `item_detail` list them, and workers read them with `attachment_read` (plan §6, §9). `src/attachments.rs`; tests in `tests/attachments.rs`.
 
+**Group steps (December 24, 2026).** `kind: group`: several read-only agents on one step at once, with one combined result (schema 20; plan §6). `src/groups.rs`; tests in `tests/groups.rs`. Not yet tried with real agents on either host.
+
 **Handing an item to another computer (December 24, 2026).** `eom item export` and `eom item import` (`item_export`, `item_import`) move one item between two clones of a repository in a file: history, files, branch, uncommitted edits and pull request ([hand-over.md](hand-over.md)). The exported copy is paused and needs `take_back` to go on; the imported one arrives paused, on the rules of the repository it arrives in. No schema change: the events `item_exported`, `item_taken_back` and `item_imported` hold where a copy stands. `eom item resume` is the terminal's `item_resume`. `src/transfer/`; tests in `tests/transfer.rs`.
 
 ## Backlog

@@ -11,6 +11,9 @@
 //! box ticked without saying what shows it, nothing that looks like a
 //! secret, and on GitLab no command the template doesn't have.
 //!
+//! In a group step one member alone is asked, and its text is used when the
+//! group as a whole approves (`groups.rs`).
+//!
 //! A repository without a template, and a pipeline without a reviewer, keep
 //! EO Mini's own description.
 
@@ -455,7 +458,8 @@ fn is_command(line: &str) -> bool {
 }
 
 impl Engine {
-    /// What to ask the worker at `step`: one who can approve and who fills
+    /// What to ask the worker at `step` (as that worker sees it, with the
+    /// `member` it is in a group): one who can approve and who fills
     /// templates in this pipeline (`ItemRules::fills_template`), on an
     /// item whose pipeline opens a pull request and that has none yet, in a
     /// repository with a template.
@@ -463,6 +467,7 @@ impl Engine {
         &self,
         item: &Item,
         step: &Step,
+        member: Option<&str>,
         action: &Action,
     ) -> Result<Option<Ask>> {
         if !action.results.iter().any(|r| r == APPROVED)
@@ -472,7 +477,7 @@ impl Engine {
             return Ok(None);
         }
         let rules = self.item_rules(item)?;
-        if !rules.fills_template(step) {
+        if !rules.fills_template(step, member) {
             return Ok(None);
         }
         let publishes = rules.pipeline.steps.iter().any(|s| {
@@ -498,22 +503,51 @@ impl Engine {
 
 impl ItemRules {
     /// Whether the worker at `step` is the one to fill in the template: EO
-    /// Mini's own reviewer, or, in a pipeline where no `reviewer` step can
+    /// Mini's own reviewer, or, in a pipeline where no `reviewer` can
     /// approve, a role of the project's own that does. So a security review
-    /// after the reviewer's isn't asked for the same text again.
-    fn fills_template(&self, step: &Step) -> bool {
+    /// after the reviewer's isn't asked for the same text again. In a group
+    /// it's one `member` alone ([`ItemRules::fills_template_in`]).
+    fn fills_template(&self, step: &Step, member: Option<&str>) -> bool {
+        match member {
+            Some(m) => self
+                .pipeline
+                .step(&step.id)
+                .and_then(|group| self.fills_template_in(group))
+                .is_some_and(|f| f == m),
+            None => self.may_fill(step),
+        }
+    }
+
+    /// The group's member who fills in the template: the first, in the
+    /// pipeline's order, who may.
+    pub(crate) fn fills_template_in<'a>(&self, group: &'a Step) -> Option<&'a str> {
+        group
+            .members()
+            .iter()
+            .map(|m| m.id.as_str())
+            .find(|m| group.for_worker(Some(m)).is_some_and(|s| self.may_fill(&s)))
+    }
+
+    fn may_fill(&self, worker: &Step) -> bool {
         let actions = self.rules.actions();
+        let approves = |s: &Step| {
+            s.action
+                .as_deref()
+                .and_then(|a| actions.get(a))
+                .is_some_and(|a| a.results.iter().any(|r| r == APPROVED))
+        };
+        let reviewer = |s: &Step| s.role.as_deref() == Some("reviewer") && approves(s);
         let by_reviewer = self.pipeline.steps.iter().any(|s| {
-            s.role.as_deref() == Some("reviewer")
-                && s.action
-                    .as_deref()
-                    .and_then(|a| actions.get(a))
-                    .is_some_and(|a| a.results.iter().any(|r| r == APPROVED))
+            reviewer(s)
+                || s.members()
+                    .iter()
+                    .filter_map(|m| s.for_worker(Some(&m.id)))
+                    .any(|m| reviewer(&m))
         });
         if by_reviewer {
-            step.role.as_deref() == Some("reviewer")
+            reviewer(worker)
         } else {
-            self.reviews(step)
+            approves(worker) && self.reviews(worker)
         }
     }
 }

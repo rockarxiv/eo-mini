@@ -12,7 +12,7 @@ max_cycles: 6            # backward moves allowed since a person last decided (d
 agent_tries: 3           # retry and rework choices the driver may make on failed jobs (default 3, 0 turns it off)
 steps:
   - id: implement        # lower case letters, digits, hyphens and underscores
-    kind: agent          # agent | script | watch | person | done
+    kind: agent          # agent | group | script | watch | person | done
     ...
     routes: { done: review, needs_input: needs-attention, ... }
 ```
@@ -22,6 +22,7 @@ The pipeline's own fields: `name` (required), `max_cycles`, `agent_tries` and `s
 | Kind | What it does | Fields | Results it can give |
 |---|---|---|---|
 | `agent` | A worker (a subagent) does it: EO Mini hands the driver an order, the worker reads its brief and submits an answer. With `role: driver`, the driver does it itself, in its own session. | `role` (`implementer`, `reviewer`, `planner`, `driver`, or one of the project's own), `action`, optional `isolation`, `verify`, `max_attempts`, `agent_judges` | the action's results, `needs_input`, `attempts_exhausted`; with `verify`, also `verify_failed` and `failed`; `failed` and `cycles_exhausted` may be routed ahead of time |
+| `group` | Several workers do it at the same time, each with its own role, action and order, and their answers become the step's one result ("Group steps" below). | `members`, `precedence`, `max_attempts` | the members' actions' results, `needs_input`, `attempts_exhausted`; `failed` and `cycles_exhausted` may be routed ahead of time |
 | `script` | EO Mini runs a script as a job and routes by its answer. | `run`, optional `verify`, `max_attempts`, `agent_judges` | the script's results, `failed`; with `verify`, `verify_failed`; with `max_attempts`, `attempts_exhausted` |
 | `watch` | EO Mini runs a watch script every `every` until it reports something. | `run` (a watch script), `every` (default 10m), `give_up_after`, `agent_judges` | the script's results, `failed`; with `give_up_after`, `timed_out` |
 | `person` | The driver asks the person `question` and they pick one of `results`. | `question`, `results` | exactly the `results` listed |
@@ -35,7 +36,9 @@ Any step that can move back may also route `cycles_exhausted`.
 - `action`: the name of the action the step asks for, `eom/actions/<name>.yaml` or a shipped one (see "Action rules" below). The action holds the brief the worker gets, the results it may answer and the JSON Schema of its answer.
 - `isolation`: where the worker runs. `in_session` (the default) is a subagent of the driving session; `sealed` isn't available yet, and a step may route `failed` ahead of time for when it is.
 - `verify`: the checks EO Mini runs on the step's work, below.
-- `max_attempts`: how many times the step may run in a row (routing to itself, or an order that ends without an answer) before it answers `attempts_exhausted` instead. Agent steps default to 3; script steps have no limit unless set.
+- `max_attempts`: how many times the step may run in a row (routing to itself, or an order that ends without an answer) before it answers `attempts_exhausted` instead. Agent and group steps default to 3 (in a group, each member has its own count); script steps have no limit unless set.
+- `members`: the agents of a group step, 2 to 8 of them, each with an `id`, a `role`, an `action` and optional `instructions`.
+- `precedence`: which result a group step gives when its members' results differ: the first in this list that any member gave.
 - `agent_judges: false`: keeps this step's failed jobs with the person; the driver never judges them (see "Failed jobs the driver judges").
 - `run`: the script a script or watch step runs: `eom:<name>@<version>` for a shipped one, or the name of a project script in `eom/scripts/`. The version is part of the name so an item keeps the version it started with.
 - `every`: how often a watch step checks, a duration like `10m` or `2h`.
@@ -45,6 +48,40 @@ Any step that can move back may also route `cycles_exhausted`.
 - `outcome`: how a done step ends the item.
 - `cleanup`: what a done step removes, after archiving the item's work under `refs/eom/archive`: `worktree` removes the item's worktree, `branch` its local branch. The PR and the remote branch are left as they are.
 - `routes`: for each result, the id of the step that comes next, or `$return`.
+
+### Group steps
+
+A group step runs several agents on one step at the same time, like a security review and a general review of the same commit:
+
+```yaml
+  - id: review
+    kind: group
+    members:
+      - { id: general, role: reviewer, action: review }
+      - { id: security, role: security-reviewer, action: review }   # a role of the project's own
+      - id: performance
+        role: reviewer
+        action: review
+        instructions: |
+          Look only at speed: work repeated in a loop, queries that grow with the data, large copies.
+    routes:
+      approved: sync
+      changes_requested: implement
+      needs_input: needs-attention
+      attempts_exhausted: needs-attention
+      cycles_exhausted: needs-attention
+```
+
+- **Members.** Each has an `id` (its name in the answers), a `role` and an `action`, as an agent step has, and may have `instructions`: a few words of its own, added after the action's brief, so several members can share one action. Members only read, since agents editing one worktree at once would undo each other's work: the role is `reviewer`, `planner` or one in `eom/roles/` with `access: read` or `run`, and there's no `verify`. An action that answers with a plan for the person to approve (like `plan`) needs an agent step of its own.
+- **Starting.** `next` hands the driver one order per member in one answer (`spawn_subagents`), and the driver starts a subagent for each, all at once. The order token in each prompt says which member is calling, so each `brief` has that member's own instructions, and answers count for the right member whatever order they come in. Every member's brief has the item's whole history, with every earlier answer of the group under the name of the member who gave it.
+- **Waiting.** The item stays on the step until every member has ended. One that ends without an answer is offered again on its own, up to `max_attempts` times, while the others carry on.
+- **One result.** When all members give the same result, that's the step's. When they differ, `precedence` says which wins. Reviews need no `precedence`: with only `approved` and `changes_requested`, any `changes_requested` wins, so the group approves only when every member does. Members that can give other results need it, with each result listed once and `approved`, if it's there, last: `precedence: [risky, unclear, clear]`.
+- **What the next step gets.** One entry with every member's answer under its name: for `changes_requested`, one list with each change marked by who asked for it. It counts as one backward move, however many asked. After a fix the item comes back to the group and every member runs again, since the code has changed.
+- **Questions and failures.** When a member calls `ask`, or is out of attempts, the item goes to the person (`needs_input`, or `attempts_exhausted`) once the others have ended too, with what they answered. When the person sends it back with `$return`, only the members without an answer run again; the answers of the others are kept, unless the last verified commit, the item's title, body or files, or its plan changed since.
+- **The pull request template.** In a repository with its own template, one member fills it in for the whole group, and its text is used once the group approves ("The repository's own pull request template" below).
+- **Moving the item.** An item can be exported (`item_export`) in the middle of a group, once no member is working. The answers so far go with it, and the other members answer on the other computer.
+
+Everything else is as for an agent step: the driver starts every worker in its own session, a group's own `failed` route is never used, and an item can wait for another to reach the group by its step id. A binary older than group steps can't read a pipeline that has one.
 
 ### Results EO Mini gives itself
 
@@ -224,7 +261,7 @@ When a job fails and the step routes `failed` to a person step, the driver reads
 
 A shipped script never changes once released; a new behaviour is a new version, and an item keeps the version its pipeline named when it started. The list of every script and result is under "Shipped scripts and their results" in `eom reference`, or `eom reference scripts`.
 
-`sync@2` binds a reviewer's approval to what goes out. When a reviewer (or a role of the project's own that edits nothing) answers `approved`, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
+`sync@2` binds a reviewer's approval to what goes out. When a reviewer (or a role of the project's own that edits nothing) answers `approved`, or every member of a group does, the item records the commit it approved. If `sync@2` later merges something (a collaborator's push, the base branch) that changes the item's diff against its base branch, it answers `review_changed` instead of `synced`, and `delivery.yaml` routes that back to `review`. Merging only base branch changes to files the item doesn't touch keeps the same diff, so it answers `synced`. The diffs are compared file by file, by each changed file's content before and after (its blob ids and mode), so a change that is only whitespace, an edit moved to another place in the file, or a base change inside a file the item changes, goes back to review. A submodule's pointer counts like a file, even where the repository's settings hide submodule changes from diffs. Items started on `sync@1` keep it and its two results.
 
 `publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and a pipeline routes that to a person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event). A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
 
@@ -235,7 +272,7 @@ The pull request's title starts with the item's outside ticket when it has one, 
 When the repository has a pull request template (a merge request template on GitLab), the pull request opens with it filled in, in place of the description above. EO Mini calls no model, so the reviewer fills it in as part of its approval; no extra agent runs. Nothing has to be set, and no action file has to change: EO Mini adds this to the brief and the answer itself.
 
 - **Which template.** On GitHub, `pull_request_template.md` (or `.txt`, or no extension) in `.github/`, the top folder or `docs/`, in that order. Without one, the files in a `PULL_REQUEST_TEMPLATE/` folder in any of the three. On GitLab, `Default.md` in `.gitlab/merge_request_templates/`, and without it the other `.md` files there. Upper and lower case don't matter. EO Mini reads them at the commit the item started from. When there are several and no default, the reviewer picks the one that fits, or none, and then EO Mini writes its own description. A template that is empty, over 20,000 bytes or looks like it holds a secret is passed over, and only the first ten of several are offered. Templates kept outside the repository (an organization's `.github` repository, a GitLab project's or group's settings) aren't read.
-- **Who is asked.** A `reviewer` step whose action can answer `approved`, in a pipeline with a `publish` step, while the item has no pull request. A step of the project's own role that approves is asked only in a pipeline where no `reviewer` step can. Its brief has `pull_request_template`: the template, what EO Mini recorded of the work (the commit messages, the checks it ran, the implementer's notes) and how to fill it in. The approval then carries `pr_description`: the `template`'s path, the filled `text`, and `ticked`, which names every ticked box with what shows it.
+- **Who is asked.** A `reviewer` step whose action can answer `approved`, in a pipeline with a `publish` step, while the item has no pull request. A step of the project's own role that approves is asked only in a pipeline where no `reviewer` can. In a group, one member is asked: the first in `members` who fits this. If the group as a whole doesn't approve, what it filled in is dropped, and the next review fills it in again. The brief has `pull_request_template`: the template, what EO Mini recorded of the work (the commit messages, the checks it ran, the implementer's notes) and how to fill it in. The approval then carries `pr_description`: the `template`'s path, the filled `text`, and `ticked`, which names every ticked box with what shows it.
 - **What EO Mini checks.** `submit` refuses an approval whose text ticks a box that `ticked` doesn't account for, looks like it holds a secret or, on GitLab, has a slash command (like `/merge`) that the template doesn't have. It can't tell whether the words are true: the brief tells the reviewer to say only what the record or the change shows, to write "not recorded" otherwise, and to leave unticked every box that speaks for a person, like an agreement or a check by hand.
 - **When it isn't used.** A pipeline without a reviewer, and a new pull request (`new_pr`) for work committed after the first one opened, get EO Mini's own description. Later pushes never rewrite an open pull request's description.
 
@@ -263,13 +300,18 @@ EO Mini's own line and hidden marker still come after the text. `eom doctor` nam
 | Code | Rule |
 |---|---|
 | `parse` | The file is YAML in this format, with no unknown fields. |
-| `missing-field` | A field the kind needs is there (`role` and `action` for agent steps, `run` for script and watch steps, `results` for person steps, `outcome` for done steps, `name` for the pipeline). |
+| `missing-field` | A field the kind needs is there (`role` and `action` for agent steps and for each member of a group, `members` for group steps, `run` for script and watch steps, `results` for person steps, `outcome` for done steps, `name` for the pipeline). |
 | `empty-pipeline` | The pipeline has steps. |
 | `bad-step-id`, `duplicate-step` | Step ids are lower-case names, each used once. |
-| `unknown-kind`, `field-not-for-kind` | The kind is one of the five, and each field belongs to it. |
+| `unknown-kind`, `field-not-for-kind` | The kind is one of the six, and each field belongs to it. |
 | `unknown-role`, `unknown-action` | Agent steps name a shipped role or one in `eom/roles/` that has no problems, and an action in `eom/actions/` or shipped with eom. |
 | `role-verify` | A step of a project's own role with `access: read` or `run` has no `verify`: it leaves nothing to commit or check. |
 | `role-edits-unchecked` | (warning) A step of a project's own role with `access: edit` has `verify`; without it nothing commits or checks the worker's edits. |
+| `group-size` | A group has 2 to 8 members. |
+| `bad-member-id`, `duplicate-member` | Member ids are lower-case names, each used once in the group. |
+| `group-role` | A group's members only read: their role is `reviewer`, `planner` or one of the project's own with `access: read` or `run`. |
+| `group-plan` | No member's action answers with a plan for the person to approve (`planned`, `planned_change`, `planned_reply`). |
+| `group-precedence` | `precedence` lists each result the members can give once, and nothing else, with `approved` last. It may be left out when they can give only one result, or only `approved` and `changes_requested`. |
 | `driver-step-verify` | A `driver` step has no `verify`: the driver never edits the worktree, so there's nothing to commit or check. |
 | `bad-isolation`, `not-yet-available` | `isolation` is `in_session`; `sealed` isn't available yet. |
 | `bad-run`, `unknown-script`, `script-kind-mismatch` | `run` is `eom:<name>@<version>` naming a shipped script and version, or the name of a project script with a manifest in `eom/scripts/`, and the script fits the step (a watch script on a watch step). |

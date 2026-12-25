@@ -128,6 +128,7 @@ fn check(m: &Manifest, reader: &Reader) -> Result<()> {
         commits.extend(g.uncommitted.iter());
         commits.extend(g.merge.iter().map(|x| &x.head));
     }
+    commits.extend(m.orders.iter().filter_map(|o| o.reviewed_commit.as_ref()));
     if let Some(c) = commits
         .iter()
         .find(|c| !matches!(c.len(), 40 | 64) || !c.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -641,6 +642,9 @@ impl Engine {
                 "the step `{shown}` of the pipeline `{name}` here is of another kind than where the item is"
             );
         }
+        if step.kind() == Some(Kind::Group) && !item.parked {
+            group_fits(m, step, &rules)?;
+        }
         let mut differ: Vec<String> = Vec::new();
         if m.rules.pipelines.get(&item.pipeline) != Some(&src) {
             differ.push(format!("the pipeline `{name}`"));
@@ -975,20 +979,31 @@ impl Engine {
         let carries_on = |o: &OrderData| {
             o.state == "open"
                 && o.step == item.step
-                && step.kind() == Some(Kind::Agent)
+                && matches!(step.kind(), Some(Kind::Agent | Kind::Group))
                 && matches!(m.work, Work::Step)
                 && !item.parked
         };
-        let current = m.orders.iter().rev().find(|o| carries_on(o)).map(|o| o.id);
+        // One order, or in a group one for each member who hasn't answered
+        // (`group_fits` saw to that).
+        let current: Vec<i64> = if step.kind() == Some(Kind::Group) {
+            visit(m, step)
+                .filter(|o| carries_on(o))
+                .map(|o| o.id)
+                .collect()
+        } else {
+            let last = m.orders.iter().rev().find(|o| carries_on(o));
+            last.map(|o| o.id).into_iter().collect()
+        };
         for o in &m.orders {
             let state = match o.state.as_str() {
-                "open" if current == Some(o.id) => "open",
+                "open" if current.contains(&o.id) => "open",
                 s @ ("submitted" | "asked" | "released") => s,
                 _ => "fenced",
             };
             conn.execute(
-                "INSERT INTO orders (token_id, item_id, step, entry_id, state, generation, answer, answer_generation, result, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO orders (token_id, item_id, step, entry_id, state, generation, answer, answer_generation, result, created_at, ended_at,
+                    member, reviewed_commit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     new.names.get(&o.token_id),
                     id,
@@ -1001,6 +1016,8 @@ impl Engine {
                     o.result,
                     at(o.created_at),
                     if state == "open" { None } else { Some(at(o.ended_at.unwrap_or(now))) },
+                    o.member,
+                    o.reviewed_commit,
                 ],
             )?;
             new.orders.insert(o.id, conn.last_insert_rowid());
@@ -1160,10 +1177,10 @@ impl Engine {
                 params![id, at(e.at), e.kind, new.value(&e.data).to_string()],
             )?;
         }
-        if step.kind() == Some(Kind::Agent)
+        if matches!(step.kind(), Some(Kind::Agent | Kind::Group))
             && matches!(m.work, Work::Step)
             && !item.parked
-            && current.is_none()
+            && current.is_empty()
         {
             bail!("{DAMAGED}: the item waits for a worker, but it holds no order for one");
         }
@@ -1259,7 +1276,7 @@ impl Engine {
             (Some(Kind::Person), _) if item.pr_number.is_some() => {
                 self.queue_pr_check(&item, &ir.rules, &step.id, self.now())?;
             }
-            (Some(Kind::Person), _) | (Some(Kind::Agent), Work::Step) => {}
+            (Some(Kind::Person), _) | (Some(Kind::Agent | Kind::Group), Work::Step) => {}
             _ => bail!("{DAMAGED}: what it was waiting for doesn't fit its step"),
         }
         Ok(())
@@ -1285,6 +1302,51 @@ fn fetch_bases(repo: &Safe, item: &ItemData, ctx: &RepoCtx) {
             &format!("+refs/heads/{b}:refs/remotes/origin/{b}"),
         ]);
     }
+}
+
+/// The orders of the item's current visit to a group step.
+fn visit<'a>(m: &'a Manifest, step: &'a Step) -> impl Iterator<Item = &'a OrderData> {
+    let entry = m.entries.iter().map(|e| e.id).max();
+    m.orders
+        .iter()
+        .filter(move |o| o.step == step.id && o.entry.is_some() && o.entry == entry)
+}
+
+/// An item in the middle of a group step keeps the answers its members gave
+/// and offers the other orders again, so each member here needs exactly the
+/// one order it has there, and an answer its action here knows.
+fn group_fits(m: &Manifest, step: &Step, rules: &Rules) -> Result<()> {
+    let id = &step.id;
+    if !matches!(m.work, Work::Step) {
+        bail!("{DAMAGED}: what it was waiting for doesn't fit its step");
+    }
+    let names = |mut v: Vec<&str>| {
+        v.sort_unstable();
+        printable(&v.join(", "))
+    };
+    let there = names(visit(m, step).filter_map(|o| o.member.as_deref()).collect());
+    let here = names(step.members().iter().map(|x| x.id.as_str()).collect());
+    if there != here {
+        bail!("the group `{id}` has the members {here} here, and {there} where the item is");
+    }
+    let actions = rules.actions();
+    for o in visit(m, step).filter(|o| o.state == "submitted") {
+        let result = o.result.as_deref().unwrap_or_default();
+        let known = o
+            .member
+            .as_deref()
+            .and_then(|x| step.member(x))
+            .and_then(|x| actions.get(x.action.as_deref()?))
+            .is_some_and(|a| a.results.iter().any(|r| r == result));
+        if !known {
+            bail!(
+                "{} in the group `{id}` answered `{}`, which its action here doesn't have",
+                o.member.as_deref().unwrap_or_default(),
+                printable(result)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether a pull request's address is on the forge its number is for, so
@@ -1319,6 +1381,9 @@ fn goes_on(step: &Step, item: &Item, work: &Work) -> String {
             format!("the agent session does the step `{id}`")
         }
         (Some(Kind::Agent), _) => format!("a worker does the step `{id}`"),
+        (Some(Kind::Group), _) => {
+            format!("those of the group `{id}` who haven't answered yet do their part")
+        }
         (Some(Kind::Person), _) => format!("the question at `{id}` waits for the person's answer"),
         (Some(Kind::Watch), _) => format!("EO Mini watches its pull request at `{id}`"),
         _ => {

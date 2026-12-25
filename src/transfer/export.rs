@@ -448,7 +448,8 @@ impl Engine {
             })
         );
         let orders: Vec<OrderData> = rows!(
-            "SELECT id, token_id, step, entry_id, state, generation, answer, answer_generation, result, created_at, ended_at
+            "SELECT id, token_id, step, entry_id, state, generation, answer, answer_generation, result, created_at, ended_at,
+                    member, reviewed_commit
              FROM orders WHERE item_id = ?1 ORDER BY id",
             |r| Ok(OrderData {
                 id: r.get(0)?,
@@ -462,6 +463,8 @@ impl Engine {
                 result: r.get(8)?,
                 created_at: r.get(9)?,
                 ended_at: r.get(10)?,
+                member: r.get(11)?,
+                reviewed_commit: r.get(12)?,
             })
         );
         let decisions: Vec<DecisionData> = rows!(

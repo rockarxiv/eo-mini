@@ -66,6 +66,12 @@ fn on_github(files: &[(&str, &str)]) -> (Repo, Github) {
 
 /// A new delivery item at its review, with the reviewer's token.
 fn to_review(engine: &Engine, driver: &Driver, repo: &Repo) -> (String, String) {
+    let key = at_implement(engine, driver);
+    let tok = implement(engine, driver, repo, &key, "hello\n");
+    (key, tok)
+}
+
+fn at_implement(engine: &Engine, driver: &Driver) -> String {
     let key = engine
         .create_item(&NewItem {
             title: "Add a greeting".into(),
@@ -77,18 +83,21 @@ fn to_review(engine: &Engine, driver: &Driver, repo: &Repo) -> (String, String) 
         .unwrap()
         .key;
     plan_approved(engine, driver, &key);
-    let tok = implement(engine, driver, repo, &key, "hello\n");
-    (key, tok)
+    key
 }
 
 fn implement(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, text: &str) -> String {
+    write_it(engine, driver, repo, key, text);
+    lease(engine, driver, key, "review")
+}
+
+fn write_it(engine: &Engine, driver: &Driver, repo: &Repo, key: &str, text: &str) {
     let tok = lease(engine, driver, key, "implement");
     let b = engine.brief(&tok).unwrap();
     assert!(b["pull_request_template"].is_null(), "{b}");
     std::fs::write(Path::new(&repo.worktree(key)).join("hello.txt"), text).unwrap();
     done(engine, &tok, "Write hello.txt");
     wait_for_step(engine, key, "review");
-    lease(engine, driver, key, "review")
 }
 
 fn approval(path: &str, text: &str, ticked: Value) -> Value {
@@ -259,6 +268,71 @@ fn a_projects_own_role_fills_it_in_only_where_no_reviewer_does() {
         .submit(&tok, &json!({ "result": "approved", "summary": "Safe." }))
         .unwrap();
     assert_eq!(r["status"], "routed", "{r}");
+}
+
+#[test]
+fn one_member_of_a_group_fills_it_in_for_all_of_them() {
+    let path = ".github/pull_request_template.md";
+    let (repo, gh) = on_github(&[(path, TEMPLATE)]);
+    let delivery = "eom/pipelines/delivery.yaml";
+    let src = std::fs::read_to_string(repo.dir.join(delivery)).unwrap();
+    commit(&repo, &[(delivery, &grouped_review(&src))]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = at_implement(&engine, &driver);
+    let plain = json!({ "result": "approved", "summary": "Fine." });
+
+    // The first who may is asked, and nobody else.
+    write_it(&engine, &driver, &repo, &key, "hello\n");
+    let t = lease_group(&engine, &driver, &key);
+    let b = engine.brief(&t["security"]).unwrap();
+    assert_eq!(b["pull_request_template"]["templates"][0]["path"], path);
+    assert!(b["answer_schema"]["properties"]["pr_description"].is_object());
+    let b = engine.brief(&t["general"]).unwrap();
+    assert!(b["pull_request_template"].is_null(), "{b}");
+    assert!(b["answer_schema"]["properties"]["pr_description"].is_null());
+    let e = errors(&engine, &t["security"], &plain);
+    assert!(e.contains("Call brief again"), "{e}");
+    let e = errors(
+        &engine,
+        &t["general"],
+        &approval(path, FILLED, tests_pass()),
+    );
+    assert!(e.contains("pr_description"), "{e}");
+
+    // Another member asks for changes, so what was filled in is dropped.
+    let early = FILLED.replace("Adds hello.txt", "Adds an early hello.txt");
+    let r = engine
+        .submit(&t["security"], &approval(path, &early, tests_pass()))
+        .unwrap();
+    assert_eq!(r["status"], "recorded", "{r}");
+    engine
+        .submit(
+            &t["general"],
+            &json!({ "result": "changes_requested", "summary": "Nearly.", "changes": ["Say hello twice."] }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "implement");
+    let (_, _, back) = latest(&engine, &key);
+    assert!(!back.to_string().contains("early hello.txt"), "{back}");
+
+    // Everybody approves the next one, and the pull request opens with it.
+    write_it(&engine, &driver, &repo, &key, "hello\nhello\n");
+    let t = lease_group(&engine, &driver, &key);
+    assert_eq!(t.len(), 2);
+    let b = engine.brief(&t["security"]).unwrap();
+    assert!(!b.to_string().contains("early hello.txt"), "{b}");
+    engine
+        .submit(&t["security"], &approval(path, FILLED, tests_pass()))
+        .unwrap();
+    engine.submit(&t["general"], &plain).unwrap();
+    wait_for_step(&engine, &key, "watch-pr");
+    let pr = gh.pr(1);
+    let body = pr["body"].as_str().unwrap();
+    assert!(
+        body.starts_with(&format!("{FILLED}\n\n---\nOpened by EO Mini for {key}.")),
+        "{body}"
+    );
 }
 
 #[test]

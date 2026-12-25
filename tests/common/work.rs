@@ -89,6 +89,40 @@ pub fn lease(engine: &Engine, driver: &Driver, key: &str, step: &str) -> String 
     v["order"].as_str().unwrap().to_string()
 }
 
+/// The delivery pipeline with its review done by a group: `security`, then
+/// `general`, both reviewers.
+pub fn grouped_review(delivery: &str) -> String {
+    let single = "    kind: agent\n    role: reviewer\n    action: review\n    isolation: in_session                # the default; `sealed` isn't available yet\n";
+    let group = "    kind: group\n    members:\n      - { id: security, role: reviewer, action: review }\n      - { id: general, role: reviewer, action: review }\n";
+    let delivery = delivery.replace("\r\n", "\n");
+    assert!(delivery.contains(single), "{delivery}");
+    delivery.replacen(single, group, 1).replacen(
+        "      failed: needs-attention            # required once this step is sealed\n",
+        "",
+        1,
+    )
+}
+
+/// Leases the orders of the item's group that are open, by member.
+pub fn lease_group(
+    engine: &Engine,
+    driver: &Driver,
+    key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let v = driver.next(engine, key);
+    let name = |w: &Value| {
+        (
+            w["member"].as_str().unwrap().to_string(),
+            w["order"].as_str().unwrap().to_string(),
+        )
+    };
+    match v["kind"].as_str() {
+        Some("spawn_subagents") => v["workers"].as_array().unwrap().iter().map(name).collect(),
+        Some("spawn_subagent") => [name(&v)].into(),
+        _ => panic!("no group to start: {v}"),
+    }
+}
+
 /// Takes a delivery item through its plan step: the driver leases it as its
 /// own step (no worker), submits a plan, and the person approves it, so the
 /// item goes on to the implementer.

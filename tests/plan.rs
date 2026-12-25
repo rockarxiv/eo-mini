@@ -532,6 +532,54 @@ fn an_approved_change_from_pr_comments_can_update_the_plan() {
 }
 
 #[test]
+fn a_new_plan_has_every_member_of_a_group_look_again() {
+    let (repo, _gh) = project();
+    let delivery = repo.dir.join("eom/pipelines/delivery.yaml");
+    let src = std::fs::read_to_string(&delivery).unwrap();
+    std::fs::write(&delivery, grouped_review(&src)).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "Two reviewers"]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = new_item(&engine, &driver);
+    plan_approved(&engine, &driver, &key);
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
+    done(&engine, &tok, "Write hello.txt");
+    wait_for_step(&engine, &key, "review");
+    let approved = json!({ "result": "approved", "summary": "Fine." });
+
+    // One approves and one asks, twice: an answer that leaves the plan alone
+    // keeps the approval, and one that changes it doesn't.
+    let mut t = lease_group(&engine, &driver, &key);
+    engine.submit(&t["general"], &approved).unwrap();
+    engine.ask(&t["security"], "Is it public?").unwrap();
+    wait_for_step(&engine, &key, "needs-attention");
+    let e = decide_with(&engine, &key, "retry", Some("Yes."));
+    assert_eq!(e, "");
+    wait_for_step(&engine, &key, "review");
+    t = lease_group(&engine, &driver, &key);
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["security"]);
+    engine.ask(&t["security"], "In a file?").unwrap();
+    wait_for_step(&engine, &key, "needs-attention");
+    let v = driver.next(&engine, &key);
+    assert!(v["rule"].as_str().unwrap().contains("updated_plan"), "{v}");
+    let e = decide_updating(
+        &engine,
+        &key,
+        "retry",
+        Some("No, in the README."),
+        "Say hello in the README.",
+    );
+    assert_eq!(e, "");
+    wait_for_step(&engine, &key, "review");
+    t = lease_group(&engine, &driver, &key);
+    assert_eq!(t.len(), 2);
+    let text = instructions(&engine, &t["general"]);
+    assert!(text.contains("Say hello in the README."), "{text}");
+}
+
+#[test]
 fn an_item_without_a_plan_has_none_to_update() {
     let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
         c.test_cmd = Some("sh test.sh".into());

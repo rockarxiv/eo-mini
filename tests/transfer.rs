@@ -407,6 +407,226 @@ fn an_item_watching_its_pull_request_moves() {
     assert!(e.contains("someone/else"), "{e}");
 }
 
+/// The first computer's repository, its reviews done by a group of three.
+const REVIEWERS: &str = "name: Team
+steps:
+  - id: worktree
+    kind: script
+    run: eom:worktree@1
+    routes: { created: implement, failed: needs-attention }
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    verify: [commit]
+    routes: { done: review, no_change: review, verify_failed: implement, failed: needs-attention, needs_input: needs-attention,
+              attempts_exhausted: needs-attention }
+  - id: review
+    kind: group
+    members:
+      - { id: security, role: reviewer, action: review }
+      - { id: general, role: reviewer, action: review }
+      - { id: speed, role: planner, action: review }
+    routes: { approved: check, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+  - id: check
+    kind: person
+    question: \"Good?\"
+    results: [approved, rework]
+    routes: { approved: done, rework: implement }
+  - id: needs-attention
+    kind: person
+    question: \"Retry or abandon?\"
+    results: [retry, abandon]
+    routes: { retry: $return, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+";
+
+/// An item at the group's step, with each member's token.
+fn at_group(
+    repo: &Repo,
+    engine: &Engine,
+    driver: &Driver,
+) -> (String, std::collections::BTreeMap<String, String>) {
+    let key = engine
+        .create_item(&NewItem {
+            title: "Add a greeting".into(),
+            pipeline: Some("team".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    wait_for_step(engine, &key, "implement");
+    let tok = lease(engine, driver, &key, "implement");
+    std::fs::write(repo.worktree(&key).join("hello.txt"), "hello\n").unwrap();
+    done(engine, &tok, "Write hello.txt");
+    wait_for_step(engine, &key, "review");
+    let t = lease_group(engine, driver, &key);
+    assert_eq!(t.len(), 3);
+    (key, t)
+}
+
+fn team(repo: &Repo, pipeline: &str) {
+    std::fs::write(repo.dir.join("eom/pipelines/team.yaml"), pipeline).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "Three reviewers"]);
+}
+
+fn answer(engine: &Engine, tok: &str, result: &str, changes: &[&str]) {
+    let r = engine
+        .submit(
+            tok,
+            &json!({ "result": result, "summary": "Read it all.", "changes": changes }),
+        )
+        .unwrap();
+    assert!(r["errors"].is_null(), "{r}");
+}
+
+#[test]
+fn a_group_keeps_the_answers_it_has_and_the_rest_answer_there() {
+    let repo = app();
+    team(&repo, REVIEWERS);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, t) = at_group(&repo, &engine, &driver);
+    answer(&engine, &t["general"], "approved", &[]);
+
+    // Not while the others are at it.
+    let e = refused(engine.export_item(&key, None, SAID, "cli"));
+    assert!(e.contains("a worker is on its review step"), "{e}");
+    engine.clock.set(Some(eom::ids::now_ms() + 3_600_000));
+    for m in ["security", "speed"] {
+        engine.release(&t[m], Some("stopped for today")).unwrap();
+    }
+    engine.clock.set(None);
+    let file = export(&repo, &engine, &key);
+
+    let other = Repo::clone_of(&repo.dir);
+    let there = other.engine();
+    let (k, v) = import(&there, &file);
+    let next = v["goes_on"].as_str().unwrap();
+    assert!(next.contains("haven't answered yet"), "{v}");
+    assert_eq!(open_orders(&there, &k), 2);
+    let second = Driver::start(&there);
+    there.resume_item(&k, "go on", "cli").unwrap();
+    wait_for_step(&there, &k, "review");
+    let t = lease_group(&there, &second, &k);
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["security", "speed"]);
+    answer(&there, &t["security"], "approved", &[]);
+    answer(&there, &t["speed"], "approved", &[]);
+    wait_for_step(&there, &k, "check");
+    // All three approved the same commit, so it's the approved one.
+    let item = there.item(&k).unwrap();
+    assert!(item.approved_commit.is_some());
+    assert_eq!(item.approved_commit, item.last_verified_commit);
+    let (_, payload) = last_entry(&there, &k);
+    let members: Vec<&str> = payload["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["member"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, ["security", "general", "speed"]);
+}
+
+#[test]
+fn a_groups_question_moves_with_the_answers_the_others_gave() {
+    let repo = app();
+    team(&repo, REVIEWERS);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, t) = at_group(&repo, &engine, &driver);
+    answer(&engine, &t["general"], "approved", &[]);
+    answer(
+        &engine,
+        &t["speed"],
+        "changes_requested",
+        &["Say it faster."],
+    );
+    engine.ask(&t["security"], "Is it public?").unwrap();
+    wait_for_step(&engine, &key, "needs-attention");
+    let file = export(&repo, &engine, &key);
+
+    let other = Repo::clone_of(&repo.dir);
+    let there = other.engine();
+    let (k, _) = import(&there, &file);
+    let second = Driver::start(&there);
+    there.resume_item(&k, "go on", "cli").unwrap();
+    wait_for_step(&there, &k, "needs-attention");
+    decide(&there, &k, "retry");
+    let t = lease_group(&there, &second, &k);
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["security"]);
+    answer(&there, &t["security"], "approved", &[]);
+    wait_for_step(&there, &k, "implement");
+    let (_, payload) = last_entry(&there, &k);
+    assert_eq!(payload["changes"], json!(["speed: Say it faster."]));
+}
+
+#[test]
+fn a_group_that_differs_here_is_refused() {
+    let repo = app();
+    team(&repo, REVIEWERS);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, t) = at_group(&repo, &engine, &driver);
+    answer(&engine, &t["general"], "approved", &[]);
+    engine.clock.set(Some(eom::ids::now_ms() + 3_600_000));
+    for m in ["security", "speed"] {
+        engine.release(&t[m], Some("stopped for today")).unwrap();
+    }
+    engine.clock.set(None);
+    let file = export(&repo, &engine, &key);
+
+    let other = Repo::clone_of(&repo.dir);
+    let there = other.engine();
+    let of = |m: &mut Value, member: &str| {
+        let orders = m["orders"].as_array().unwrap();
+        orders.iter().position(|o| o["member"] == member).unwrap()
+    };
+    // A file whose orders aren't one for each member, or whose answer isn't
+    // one the action here gives.
+    let e = refused(there.import_item(
+        &forged(&file, |m| {
+            let i = of(m, "speed");
+            m["orders"][i]["member"] = json!("security");
+        }),
+        None,
+        "take it",
+        "cli",
+    ));
+    assert!(e.contains("has the members"), "{e}");
+    let e = refused(there.import_item(
+        &forged(&file, |m| {
+            let i = of(m, "general");
+            m["orders"][i]["result"] = json!("ship-it");
+        }),
+        None,
+        "take it",
+        "cli",
+    ));
+    assert!(e.contains("answered `ship-it`"), "{e}");
+    let e = refused(there.import_item(
+        &forged(&file, |m| {
+            for o in m["orders"].as_array_mut().unwrap() {
+                if o["state"] == "open" {
+                    o["state"] = json!("released");
+                }
+            }
+        }),
+        None,
+        "take it",
+        "cli",
+    ));
+    assert!(e.contains("holds no order"), "{e}");
+    assert!(there.store.open_items().unwrap().is_empty());
+}
+
 #[test]
 fn a_question_waiting_for_the_person_moves_with_its_plan() {
     let (repo, gh) = delivery::project();

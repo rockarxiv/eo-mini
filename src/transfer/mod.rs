@@ -243,6 +243,12 @@ struct OrderData {
     answer: Option<Value>,
     answer_generation: Option<i64>,
     result: Option<String>,
+    /// The member of a group step it's for, and the commit that member's
+    /// answer is about (`groups.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed_commit: Option<String>,
     created_at: i64,
     ended_at: Option<i64>,
 }

@@ -159,7 +159,11 @@ pub fn describe(
     // the project's own roles, whose answers name them.
     let mut approvals: Vec<(&str, &str)> = Vec::new();
     for p in payloads.iter().rev().filter(|p| p["result"] == "approved") {
-        let role = p["role"].as_str().unwrap_or("reviewer");
+        // A group's summary holds each of its members' own, by name.
+        let role = match p["members"].is_array() {
+            true => "reviewers",
+            false => p["role"].as_str().unwrap_or("reviewer"),
+        };
         let summary = p["summary"].as_str().map(str::trim).unwrap_or_default();
         if !summary.is_empty() && !approvals.iter().any(|(r, _)| *r == role) {
             approvals.push((role, summary));

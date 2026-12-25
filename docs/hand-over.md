@@ -39,6 +39,7 @@ An item can't be exported while a worker or a job is running for it: pause it, l
 | Its pull request, and which comments were already handled | Reviewers, models, branch prefix and other settings of that computer |
 
 - **The key** stays if it's free there, else the item gets the next one. The branch keeps its name too, unless another branch there has it; its pull request stays on the remote branch it had.
+- **An item in a group step** keeps the answers its members gave, and the others answer there. The group needs the same members in both places, else the import is refused.
 - **A stacked item** goes without the item under it. Its pull request targets that item's branch while the remote has it, then the base branch.
 - **The code** in the file is what the remote's base branch doesn't have yet. Without a remote it's the repository's whole history.
 
