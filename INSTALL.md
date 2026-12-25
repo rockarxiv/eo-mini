@@ -307,7 +307,7 @@ Then update the tray, which `eom self-update` doesn't touch: build it again at t
 
 Linux uses a systemd user timer, macOS uses a launchd user agent, and Windows uses Task Scheduler while you are signed in. Windows uses the current account without elevation or a stored password. Task Scheduler calls a hidden Windows Script Host launcher. Windows PowerShell provides access to the scheduler and native toast notifications. Local policy can restrict these components. Set `EOM_NOTIFY_CMD` before installation to use your own notifier.
 
-Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
+Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. When an item ends that way, you hear it once: "EOM-12 is done: PR #93 merged." if its PR merged. The timer looks every 10 minutes and checks each PR about as often, so this can come up to 20 minutes after the merge. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
 
 ## Uninstalling
 
