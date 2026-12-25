@@ -2,7 +2,7 @@
 
 A pipeline is a YAML file in `eom/pipelines/`. Its steps run in the order an item reaches them, starting with the first; each step ends with a **result**, and the step's `routes` say which step comes next for each result. This page is the reference for the file format and for every rule `eom validate` checks. `eom reference` prints it, with the shipped scripts and the project script contract, and the `guide` tool serves it as the topic `reference`; `eom reference scripts` lists only the shipped scripts and what each result means.
 
-`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/`, every role in `eom/roles/` and every manifest in `eom/scripts/`. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data. `eom template show pipelines/delivery.yaml` prints the shipped pipeline, a complete example with a comment on each route.
+`eom validate` checks `eom/project.yaml`, every file in `eom/pipelines/`, every file in `eom/actions/`, every role in `eom/roles/` and every manifest in `eom/scripts/`. In a repository of a project that has no `eom/`, it says so and checks the shipped pipelines on the settings EO Mini keeps for the repository. `eom validate FILE…` checks the named files; `eom validate --builtin` checks the pipelines and actions shipped in the binary. Exit code 0 means no errors (warnings may be printed), 1 means errors, 2 means there's no project here. Each finding ends with its code in brackets, like `[unrouted-result]`; `--json` gives the same findings as data. `eom template show pipelines/delivery.yaml` prints the shipped pipeline, a complete example with a comment on each route.
 
 ## The format
 
@@ -386,7 +386,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 
 | Code | Rule |
 |---|---|
-| `project-missing`, `project-parse` | `eom/project.yaml` is there and in the right format. |
+| `project-missing`, `project-parse` | `eom/project.yaml` is there and in the right format. A repository whose settings EO Mini keeps (`eom repo add`) needs no `eom/`; `project-missing` is for one that lost its settings file: git still has it, or `eom/` holds other files. |
 | `project-id`, `key-prefix`, `base-branch` | The project id is the one `eom init` wrote, the key prefix is an upper-case letter followed by up to 9 upper-case letters or digits, and the base branch isn't empty. |
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
@@ -400,5 +400,5 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `forge-kind-missing` | (warning) `forge` has no `kind` and its `host` isn't one EO Mini recognises by name, so the forge comes from `origin`'s host alone. |
 | `allowed-findings-parse`, `bad-fingerprint` | `eom/allowed-findings.yaml` is in the right format, and each fingerprint is 16 hexadecimal characters, as `eom decide --for-future-items` writes them. |
 | `no-sandbox` | (warning) `verify.sandbox` is off, so setup and tests run in the person's normal environment. |
-| `no-pipelines`, `default-pipeline` | There's at least one pipeline, and `default_pipeline` names one. |
+| `no-pipelines`, `default-pipeline` | There's at least one pipeline, and `default_pipeline` names one. In a repository without `eom/`, that's one EO Mini ships. |
 | `unreadable` | Every file can be read. |

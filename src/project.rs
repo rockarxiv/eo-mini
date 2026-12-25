@@ -221,6 +221,38 @@ pub fn eom_kept_out_of_git(repo: &crate::git::Repo, rel: &str) -> bool {
     })
 }
 
+/// Whether git tracks a settings file under `rel`, from the top of the
+/// working tree.
+pub fn settings_tracked(repo: &Repo, rel: &str) -> bool {
+    SETTINGS_FILES
+        .iter()
+        .any(|f| repo.is_tracked(&format!("{rel}/{f}")))
+}
+
+/// Whether `eom/` holds EO Mini files besides its settings: a pipeline, an
+/// action, a role, a script or allowed findings.
+fn holds_rules(eom_dir: &Path) -> bool {
+    let yaml_in = |sub: &str| {
+        fs::read_dir(eom_dir.join(sub)).is_ok_and(|d| {
+            d.flatten().any(|e| {
+                matches!(
+                    e.path().extension().and_then(|x| x.to_str()),
+                    Some("yaml" | "yml")
+                )
+            })
+        })
+    };
+    [
+        "pipelines",
+        "actions",
+        crate::roles::DIR,
+        crate::custom::DIR,
+    ]
+    .into_iter()
+    .any(yaml_in)
+        || eom_dir.join(crate::scan::ALLOWED_FINDINGS_FILE).is_file()
+}
+
 /// What a command finds where it runs.
 pub enum Found {
     NotARepo(String),
@@ -362,6 +394,22 @@ impl Project {
         if let Some(r) = &mut self.registered {
             r.via = via;
         }
+    }
+
+    /// Whether this repository needs no `eom/` of its own: the registry
+    /// holds its settings, and its items run the shipped pipelines. Not
+    /// when git still has a settings file for it, here or on the base
+    /// branch, or `eom/` holds other EO Mini files: then the settings file
+    /// went missing.
+    pub fn runs_shipped(&self) -> bool {
+        let ctx = self.home_repo();
+        if self.registered.is_none() || ctx.has_eom {
+            return false;
+        }
+        let base = crate::branches::branch_commit(&ctx.top(), &ctx.config.base_branch);
+        crate::snapshot::runs_shipped(&ctx, base.as_deref())
+            && !settings_tracked(&self.repo, EOM_DIR)
+            && !holds_rules(&self.eom_dir)
     }
 
     pub fn store_path(&self) -> Result<PathBuf> {

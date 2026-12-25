@@ -55,6 +55,9 @@ impl fmt::Display for Finding {
 /// What a validation run found, and which files it read.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
+    /// What was checked, when it isn't the project's own `eom/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub files: Vec<String>,
     pub findings: Vec<Finding>,
 }
@@ -1439,6 +1442,64 @@ fn stem(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+/// Validates the rules the project's items run on here: its `eom/`, or, in
+/// a repository that needs none, the shipped pipelines on the settings the
+/// registry holds.
+pub fn validate_project(p: &project::Project) -> anyhow::Result<Report> {
+    if p.runs_shipped() {
+        validate_shipped(&p.home_repo())
+    } else {
+        Ok(validate_project_dir(&p.eom_dir, &p.repo.toplevel))
+    }
+}
+
+/// The shipped pipelines, on the settings the registry holds for a
+/// repository without `eom/`.
+fn validate_shipped(repo: &crate::repos::RepoCtx) -> anyhow::Result<Report> {
+    let mut report = Report {
+        note: Some(format!(
+            "No eom/ here: items run the shipped pipelines on the settings EO Mini keeps for the repository {} (`eom project show`).",
+            repo.name
+        )),
+        ..Report::default()
+    };
+    let rules = crate::snapshot::take_for(repo, None)?;
+    let ctx = Context {
+        actions: &rules.actions(),
+        project: Some(&repo.config),
+        scripts: &BTreeMap::new(),
+        roles: &Roles::new(),
+    };
+    for (name, src) in &rules.pipelines {
+        let shown = format!("templates/pipelines/{name}.yaml");
+        let mut findings = validate_pipeline(&shown, src, &ctx);
+        for f in &mut findings {
+            // The rule's own message sends the person to eom/project.yaml.
+            if f.code == "tests-without-command" {
+                f.message = format!(
+                    "the `tests` check runs the test command, and the repository {n} has none; set it with `eom repo update {n} --test-cmd COMMAND`",
+                    n = repo.name
+                );
+            }
+        }
+        report.extend(shown, findings);
+    }
+    let default = &repo.config.default_pipeline;
+    if !rules.pipelines.contains_key(default) {
+        let mut out = Out::new("the repository's settings");
+        out.error(
+            None,
+            "default-pipeline",
+            format!(
+                "the default pipeline `{default}` isn't one EO Mini ships; run `eom repo update {} --default-pipeline delivery`, or `eom init` to keep pipelines of your own in eom/",
+                repo.name
+            ),
+        );
+        report.findings.extend(out.findings);
+    }
+    Ok(report)
 }
 
 /// Validates everything under a project's `eom/` folder. `display_root` is

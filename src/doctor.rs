@@ -575,29 +575,24 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         p.config.project_id,
         p.repo.toplevel.display()
     )));
+    // A repository the registry holds the settings for needs no eom/.
+    let shipped = p.runs_shipped();
+    let name = p.home_repo().name;
     if !p.config.verify.sandbox {
-        checks.push(warn(
-            "This project runs setup and tests without the verify sandbox (`verify.sandbox: false`), on code an agent wrote",
-            "Turn it back on in eom/project.yaml once `eom doctor` shows the sandbox starts.",
-        ));
+        checks.push(if shipped {
+            warn(
+                "This repository runs setup and tests without the verify sandbox, on code an agent wrote",
+                format!("Run `eom repo update {name} --no-sandbox false` once `eom doctor` shows the sandbox starts."),
+            )
+        } else {
+            warn(
+                "This project runs setup and tests without the verify sandbox (`verify.sandbox: false`), on code an agent wrote",
+                "Turn it back on in eom/project.yaml once `eom doctor` shows the sandbox starts.",
+            )
+        });
     }
 
-    let report = validate::validate_project_dir(&p.eom_dir, &p.repo.toplevel);
-    let errors = report.errors().count();
-    let warnings = report.findings.len() - errors;
-    if errors > 0 {
-        checks.push(fail(
-            format!("eom validate finds {errors} error(s) in eom/"),
-            "Run `eom validate` to see them.",
-        ));
-    } else if warnings > 0 {
-        checks.push(warn(
-            format!("eom validate finds {warnings} warning(s) in eom/"),
-            "Run `eom validate` to see them.",
-        ));
-    } else {
-        checks.push(ok("eom/ validates"));
-    }
+    validation_check(p, shipped, checks);
 
     script_checks(p, checks);
     agent_extras_checks(p, checks);
@@ -645,11 +640,12 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     forge_checks(p, checks);
 
     let default = &p.config.default_pipeline;
-    if !p
-        .eom_dir
-        .join("pipelines")
-        .join(format!("{default}.yaml"))
-        .is_file()
+    if !shipped
+        && !p
+            .eom_dir
+            .join("pipelines")
+            .join(format!("{default}.yaml"))
+            .is_file()
     {
         checks.push(warn(
             format!("eom/pipelines/{default}.yaml, the default pipeline, is missing"),
@@ -693,6 +689,10 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
 
     if init::exclude_present(&p.repo) {
         checks.push(ok(".eom/ is excluded from git"));
+    } else if shipped {
+        checks.push(ok(
+            ".eom/ isn't excluded from git yet; the first item here sees to it",
+        ));
     } else {
         checks.push(fail(
             ".eom/ isn't excluded from git, so item worktrees would show as untracked",
@@ -700,6 +700,60 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         ));
     }
 
+    if !shipped {
+        committed_check(p, checks);
+    }
+    timer_checks(p, checks);
+}
+
+/// Whether the rules the project's items run on are in order: its `eom/`,
+/// or the shipped pipelines on the registry's settings.
+fn validation_check(p: &Project, shipped: bool, checks: &mut Vec<Check>) {
+    let place = if shipped {
+        "the settings EO Mini keeps for this repository"
+    } else {
+        "eom/"
+    };
+    let report = match validate::validate_project(p) {
+        Ok(r) => r,
+        Err(e) => {
+            checks.push(fail(
+                format!("can't check {place}: {e:#}"),
+                "Run `eom validate`.",
+            ));
+            return;
+        }
+    };
+    let errors = report.errors().count();
+    let warnings = report.findings.len() - errors;
+    if errors > 0 {
+        checks.push(fail(
+            format!("eom validate finds {errors} error(s) in {place}"),
+            "Run `eom validate` to see them.",
+        ));
+    } else if warnings > 0 {
+        checks.push(warn(
+            format!("eom validate finds {warnings} warning(s) in {place}"),
+            "Run `eom validate` to see them.",
+        ));
+    } else if !shipped {
+        checks.push(ok("eom/ validates"));
+    }
+    if !shipped {
+        return;
+    }
+    if crate::project::eom_kept_out_of_git(&p.repo, EOM_DIR) {
+        checks.push(warn(
+            "git ignores eom/ here, but there is no eom/, so items run the shipped pipelines on the settings EO Mini keeps for this repository",
+            "If eom/ went missing, put it back. If you don't want one, take eom/ out of .gitignore or .git/info/exclude.",
+        ));
+    } else if let Some(note) = report.note {
+        checks.push(ok(note));
+    }
+}
+
+/// Whether the rules in `eom/` are committed, so items start from them.
+fn committed_check(p: &Project, checks: &mut Vec<Check>) {
     let rel = p
         .eom_dir
         .strip_prefix(&p.repo.toplevel)
@@ -709,7 +763,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
         checks.push(ok(
             "eom/ is kept out of git on purpose (ignored), so items take their rules from the working tree",
         ));
-    } else if !p.repo.is_tracked(&format!("{rel}/project.yaml")) {
+    } else if !crate::project::settings_tracked(&p.repo, &rel) {
         checks.push(warn(
             "eom/ isn't committed yet, so items would take their rules from the working tree",
             "Commit eom/.",
@@ -720,7 +774,6 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
             "Commit eom/ when the changes are ready.",
         ));
     }
-    timer_checks(p, checks);
 }
 
 /// The OS timer, if this project has one (slice 2.6): what it runs, whether
@@ -786,7 +839,8 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
             "Install libnotify's notify-send.",
         ));
     }
-    // A push from the timer's environment: its PATH, the home folder, nothing else.
+    // A push from the timer's environment: its PATH and what the OS
+    // gives it, nothing this shell added.
     let path = crate::timer::recorded_path(&text);
     if p.repo.config("remote.origin.url").is_none() {
         return;
@@ -808,25 +862,9 @@ fn timer_checks(p: &Project, checks: &mut Vec<Check>) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(path) = &path {
-        cmd.env("PATH", path);
-    }
-    for k in [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "EOM_DATA_DIR",
-        "EOM_CONFIG_DIR",
-        "USERPROFILE",
-        "SystemRoot",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-    ] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
+    cmd.envs(crate::timer::environment(path.as_deref(), |k| {
+        std::env::var_os(k)
+    }));
     // The timer's eom looks for the SSH agent the same way (ssh_agent.rs).
     if let Some(sock) = crate::ssh_agent::lookup() {
         cmd.env(crate::ssh_agent::VAR, sock);

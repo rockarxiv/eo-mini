@@ -243,15 +243,21 @@ fn committed_settings(top: &Path, rel: &str, c: &str) -> Option<String> {
         .find_map(|f| crate::git::try_run(top, &["show", &format!("{c}:{rel}/{f}")]))
 }
 
+/// Whether an item started from `commit` runs the shipped pipelines on the
+/// registry's settings: no settings file under `eom/`, in the working tree
+/// or in that commit.
+pub fn runs_shipped(ctx: &crate::repos::RepoCtx, commit: Option<&str>) -> bool {
+    !ctx.has_eom
+        && !commit
+            .is_some_and(|c| committed_settings(&ctx.top(), crate::project::EOM_DIR, c).is_some())
+}
+
 /// Reads an item's rules from its repository (plan §3): its committed
 /// `eom/` at `commit`, else its working tree, else, for a repository with no
 /// `eom/` at all, the shipped pipelines and actions with the settings the
 /// registry holds.
 pub fn take_for(ctx: &crate::repos::RepoCtx, commit: Option<&str>) -> Result<Rules> {
-    let top = ctx.top();
-    let committed =
-        commit.is_some_and(|c| committed_settings(&top, crate::project::EOM_DIR, c).is_some());
-    if committed || ctx.has_eom {
+    if !runs_shipped(ctx, commit) {
         return take(&ctx.repo, &ctx.eom_dir, commit);
     }
     let delivery = if ctx.approve_push() {
