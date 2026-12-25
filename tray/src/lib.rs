@@ -6,9 +6,10 @@
 //! person answers in their agent session.
 //!
 //! This library is the part every machine can test: the panel's HTML, the
-//! icon's pixels and where the panel opens. `src/main.rs`, built with the
+//! icon's pixels, where the panel opens and what closes it. `src/main.rs`, built with the
 //! `gui` feature, puts them on screen.
 
 pub mod icon;
 pub mod panel;
 pub mod place;
+pub mod visibility;
