@@ -87,7 +87,7 @@ fn main() {
         Ok(only) => only,
         Err(code) => std::process::exit(code),
     };
-    let made_x11 = prefer_x11();
+    let own_env = set_environment();
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -274,7 +274,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Page(Message::Open(item))) => {
                 if let Some(url) = panel::pr_to_open(&state.overview, &item) {
-                    open_in_browser(url, made_x11);
+                    open_in_browser(url, &own_env);
                     if !state.windowed {
                         hide(&mut state, &window);
                     }
@@ -352,29 +352,46 @@ fn icon_place(tray: &TrayIcon) -> Option<Anchor> {
     })
 }
 
-/// On a Wayland desktop, runs under XWayland where it can: Wayland lets no
-/// window place itself, and the panel has to open under its icon. A
-/// `GDK_BACKEND` the person set wins. Says whether it set one.
-fn prefer_x11() -> bool {
+/// Sets what GTK and WebKit read from the environment as they start, and
+/// gives the names of the variables it set. One the person set wins.
+///
+/// - `GDK_BACKEND`: on a Wayland desktop, runs under XWayland where it can.
+///   Wayland lets no window place itself, and the panel has to open under its
+///   icon.
+/// - `WEBKIT_DISABLE_DMABUF_RENDERER`: on some graphics drivers WebKit can't
+///   get the buffers it shares with the window ("Failed to create GBM
+///   buffer"). It then draws nothing, and the panel, whose window is
+///   transparent, opens unseen and takes the focus. Without them it copies
+///   what it drew, which is quick enough for a panel this small.
+fn set_environment() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut own = Vec::new();
     #[cfg(target_os = "linux")]
-    if std::env::var_os("GDK_BACKEND").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var_os("DISPLAY").is_some()
     {
-        // SAFETY: nothing else runs yet; GTK reads it when the loop starts.
-        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
-        return true;
+        let is_set = |name: &str| std::env::var_os(name).is_some();
+        let mut set = |name: &'static str, value: &str| {
+            if !is_set(name) {
+                // SAFETY: nothing else runs yet; GTK and WebKit read them
+                // when the loop and the web view start.
+                unsafe { std::env::set_var(name, value) };
+                own.push(name);
+            }
+        };
+        if is_set("WAYLAND_DISPLAY") && is_set("DISPLAY") {
+            set("GDK_BACKEND", "x11");
+        }
+        set("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
-    false
+    own
 }
 
 /// Opens a PR's page in the person's default browser. `url` comes from
 /// [`panel::pr_to_open`], so it's always a PR's https address, and it goes
-/// to the opener as one argument, never through a shell. `made_x11` says
-/// that `GDK_BACKEND` is the tray's own doing, which the browser shouldn't
-/// inherit.
+/// to the opener as one argument, never through a shell. `own_env`
+/// names the variables that are the tray's own doing (see
+/// [`set_environment`]), which the browser shouldn't inherit.
 #[cfg(not(windows))]
-fn open_in_browser(url: &str, made_x11: bool) {
+fn open_in_browser(url: &str, own_env: &[&str]) {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
@@ -382,8 +399,8 @@ fn open_in_browser(url: &str, made_x11: bool) {
     };
     let mut cmd = std::process::Command::new(opener);
     cmd.arg(url).stdin(std::process::Stdio::null());
-    if made_x11 {
-        cmd.env_remove("GDK_BACKEND");
+    for name in own_env {
+        cmd.env_remove(name);
     }
     match cmd.spawn() {
         // xdg-open can last as long as the browser it starts.
@@ -395,7 +412,7 @@ fn open_in_browser(url: &str, made_x11: bool) {
 }
 
 #[cfg(windows)]
-fn open_in_browser(url: &str, _made_x11: bool) {
+fn open_in_browser(url: &str, _own_env: &[&str]) {
     win::open(url);
 }
 
