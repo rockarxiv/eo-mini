@@ -1,6 +1,7 @@
 //! One OS timer per user. Only the registry determines which projects to
 //! poll, so adding repositories never requires rewriting a running timer.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -20,6 +21,65 @@ pub const EVERY_SECS: u64 = 600;
 
 /// Variables the timer passes on when they're set where it's installed.
 const PASSED_ON: &[&str] = &["EOM_SECRET_STORE", "EOM_NOTIFY_CMD"];
+
+/// Variables a program the OS timer starts has without EO Mini setting them:
+/// the account's own, and on Windows the ones every signed-in process gets.
+/// Programs there break without them in ways that look like something else:
+/// OpenSSH finds its machine-wide settings through `ProgramData` and gives
+/// up when it's missing.
+const FROM_OS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    // Windows.
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "COMPUTERNAME",
+    "ComSpec",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "LOGONSERVER",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PUBLIC",
+    "SystemDrive",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "windir",
+];
+
+/// The environment the timer's `eom` runs in, as near as this process can
+/// tell, for `eom doctor` to try a push from: the `PATH` the timer recorded,
+/// EO Mini's folders and what the OS gives. Anything else set here, like a
+/// variable only this shell has, is left out, since the timer won't have it.
+pub fn environment(
+    recorded_path: Option<&str>,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, OsString)> {
+    let mut out: Vec<_> = ["EOM_DATA_DIR", "EOM_CONFIG_DIR"]
+        .iter()
+        .chain(FROM_OS)
+        .filter_map(|k| var(k).map(|v| (*k, v)))
+        .collect();
+    if let Some(p) = recorded_path {
+        out.push(("PATH", p.into()));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimerReport {
@@ -674,6 +734,32 @@ pub fn recorded_path(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_environment_is_what_the_os_gives_and_the_recorded_path() {
+        let shell = [
+            ("PATH", "/this/shell"),
+            ("ProgramData", r"C:\ProgramData"),
+            ("USERPROFILE", r"C:\Users\me"),
+            ("EOM_DATA_DIR", "/data"),
+            ("GIT_SSH_COMMAND", "ssh -i key"),
+        ];
+        let var = |k: &str| {
+            shell
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        let env = environment(Some("/recorded"), var);
+        let mut names: Vec<_> = env.iter().map(|(k, _)| *k).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["EOM_DATA_DIR", "PATH", "ProgramData", "USERPROFILE"]
+        );
+        assert!(env.contains(&("PATH", "/recorded".into())));
+        assert!(!environment(None, var).iter().any(|(k, _)| *k == "PATH"));
+    }
 
     #[test]
     fn the_files_name_the_binary_and_path() {
