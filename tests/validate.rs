@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use eom::actions::{self, Action};
 use eom::custom;
 use eom::project::ProjectConfig;
+use eom::roles::Roles;
 use eom::templates;
 use eom::validate::{self, Context, Finding, Severity};
 use serde_yaml_ng::{Mapping, Value};
@@ -74,6 +75,7 @@ fn check_with(
         actions,
         project,
         scripts: &scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", &src, &ctx)
 }
@@ -84,6 +86,7 @@ fn check_scripts(v: &Value, scripts: &BTreeMap<String, custom::Manifest>) -> Vec
         actions: &actions::builtin(),
         project: None,
         scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", &src, &ctx)
 }
@@ -98,6 +101,7 @@ fn check_src(src: &str) -> Vec<Finding> {
         actions: &actions::builtin(),
         project: None,
         scripts: &scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", src, &ctx)
 }
@@ -1140,4 +1144,190 @@ fn script_manifests_are_checked_with_their_program() {
         "script-name",
         None,
     );
+}
+
+// ------------------------------------------------------------------ group steps
+
+/// The shipped delivery pipeline with its review done by a group of `members`.
+fn grouped(members: &str) -> Value {
+    let mut v = delivery();
+    for field in ["role", "action", "isolation"] {
+        unset(&mut v, "review", field);
+    }
+    set(&mut v, "review", "kind", "group".into());
+    set(&mut v, "review", "members", doc(members));
+    v
+}
+
+const TWO: &str = "[{ id: general, role: reviewer, action: review }, { id: security, role: reviewer, action: review, instructions: Security only. }]";
+
+/// The shipped actions and one that answers `clear` or `risky`.
+fn with_triage() -> BTreeMap<String, Action> {
+    let mut a = actions::builtin();
+    let triage = Action::parse(
+        "name: triage\nresults: [clear, risky]\nbrief: Look.\nschema: { type: object, required: [result], properties: { result: { enum: [clear, risky] } } }\n",
+    )
+    .unwrap();
+    a.insert("triage".into(), triage);
+    a
+}
+
+#[test]
+fn a_review_group_is_clean_with_the_routes_a_review_had() {
+    clean(&check(&grouped(TWO)));
+}
+
+#[test]
+fn a_groups_results_must_be_routed() {
+    for r in [
+        "approved",
+        "changes_requested",
+        "needs_input",
+        "attempts_exhausted",
+    ] {
+        let mut v = grouped(TWO);
+        unroute(&mut v, "review", r);
+        has(&check(&v), "unrouted-result", Some("review"));
+    }
+    let mut v = grouped(TWO);
+    unroute(&mut v, "review", "cycles_exhausted");
+    has(&check(&v), "backward-needs-cycles", Some("review"));
+    let mut v = grouped(TWO);
+    route(&mut v, "review", "verify_failed", "implement");
+    has(&check(&v), "unknown-result", Some("review"));
+}
+
+#[test]
+fn a_group_needs_members_of_its_own_kind() {
+    let mut v = grouped(TWO);
+    unset(&mut v, "review", "members");
+    has(&check(&v), "missing-field", Some("review"));
+    let mut v = grouped(TWO);
+    set(&mut v, "review", "role", "reviewer".into());
+    has(&check(&v), "field-not-for-kind", Some("review"));
+    let mut v = delivery();
+    set(&mut v, "review", "members", doc(TWO));
+    has(&check(&v), "field-not-for-kind", Some("review"));
+    for (members, code, says) in [
+        (
+            "[{ id: a, role: reviewer, action: review }]",
+            "group-size",
+            "2 to 8",
+        ),
+        (
+            "[{ id: a, role: reviewer, action: review }, { id: a, role: reviewer, action: review }]",
+            "duplicate-member",
+            "`a`",
+        ),
+        (
+            "[{ id: A b, role: reviewer, action: review }, { id: a, role: reviewer, action: review }]",
+            "bad-member-id",
+            "`A b`",
+        ),
+        (
+            "[{ id: b, action: review }, { id: a, role: reviewer, action: review }]",
+            "missing-field",
+            "`role`",
+        ),
+        (
+            "[{ id: b, role: reviewer }, { id: a, role: reviewer, action: review }]",
+            "missing-field",
+            "`action`",
+        ),
+        (
+            "[{ id: b, role: tester, action: review }, { id: a, role: reviewer, action: review }]",
+            "unknown-role",
+            "`tester`",
+        ),
+        (
+            "[{ id: b, role: reviewer, action: nope }, { id: a, role: reviewer, action: review }]",
+            "unknown-action",
+            "`nope`",
+        ),
+        (
+            "[{ id: b, role: implementer, action: review }, { id: a, role: reviewer, action: review }]",
+            "group-role",
+            "only read",
+        ),
+        (
+            "[{ id: b, role: driver, action: review }, { id: a, role: reviewer, action: review }]",
+            "group-role",
+            "driver",
+        ),
+        (
+            "[{ id: b, role: planner, action: plan }, { id: a, role: reviewer, action: review }]",
+            "group-plan",
+            "`planned`",
+        ),
+    ] {
+        has_message(&check(&grouped(members)), code, says);
+    }
+    let nine: Vec<String> = (0..9)
+        .map(|i| format!("{{ id: m{i}, role: reviewer, action: review }}"))
+        .collect();
+    has(
+        &check(&grouped(&format!("[{}]", nine.join(", ")))),
+        "group-size",
+        Some("review"),
+    );
+}
+
+#[test]
+fn a_group_whose_results_differ_says_which_wins() {
+    let actions = with_triage();
+    let members =
+        "[{ id: a, role: reviewer, action: triage }, { id: b, role: planner, action: review }]";
+    let with = |precedence: Option<&str>| {
+        let mut v = grouped(members);
+        route(&mut v, "review", "clear", "sync");
+        route(&mut v, "review", "risky", "needs-attention");
+        if let Some(p) = precedence {
+            set(&mut v, "review", "precedence", doc(p));
+        }
+        check_with(&v, &actions, None)
+    };
+    has_message(&with(None), "group-precedence", "which wins");
+    clean(&with(Some("[risky, changes_requested, clear, approved]")));
+    for (p, says) in [
+        ("[risky, changes_requested, approved, clear]", "comes last"),
+        ("[risky, changes_requested, approved]", "leaves out `clear`"),
+        (
+            "[risky, risky, changes_requested, clear, approved]",
+            "twice",
+        ),
+        (
+            "[nope, risky, changes_requested, clear, approved]",
+            "no member can answer",
+        ),
+    ] {
+        has_message(&with(Some(p)), "group-precedence", says);
+    }
+}
+
+#[test]
+fn a_group_takes_the_projects_own_roles_that_edit_nothing() {
+    let with = |access: &str| {
+        let mut roles = eom::roles::Roles::new();
+        let role = format!(
+            "name: security\ndescription: Security.\naccess: {access}\ninstructions: Look.\n"
+        );
+        roles.insert("security".into(), eom::roles::Role::parse(&role).unwrap());
+        let mut v = grouped(
+            "[{ id: general, role: reviewer, action: review }, { id: security, role: security, action: review }]",
+        );
+        // Outside text straight to the group, to see who may read it first.
+        route(&mut v, "watch-pr", "others_commented", "review");
+        let src = serde_yaml_ng::to_string(&v).unwrap();
+        let ctx = Context {
+            actions: &actions::builtin(),
+            project: None,
+            scripts: &BTreeMap::new(),
+            roles: &roles,
+        };
+        validate::validate_pipeline("test.yaml", &src, &ctx)
+    };
+    clean(&with("read"));
+    has(&with("run"), "outside-text-role", Some("watch-pr"));
+    lacks(&with("run"), "group-role");
+    has(&with("edit"), "group-role", Some("review"));
 }

@@ -51,6 +51,24 @@ pub const ROLES: &[&str] = &["implementer", "reviewer", "planner", DRIVER_ROLE];
 /// brief, does the step in its own session and submits.
 pub const DRIVER_ROLE: &str = "driver";
 
+/// The shipped roles a `group` step's members may have, beside the
+/// project's own that edit nothing. They only read: agents editing one
+/// worktree at the same time would undo each other's work.
+pub const GROUP_ROLES: &[&str] = &["reviewer", "planner"];
+
+/// How many members a `group` step may have. Hosts cap how many agents one
+/// session runs at a time, so a larger group would only queue.
+pub const GROUP_SIZE: std::ops::RangeInclusive<usize> = 2..=8;
+
+/// The results of a review, and the only pair a `group` step combines
+/// without `precedence`: it approves only when every member does.
+pub const APPROVED: &str = "approved";
+pub const CHANGES_REQUESTED: &str = "changes_requested";
+
+/// Results of the actions whose answer is a plan the person decides on. A
+/// person step reads one plan, so a `group` step can't give them.
+pub const PLAN_RESULTS: &[&str] = &["planned", "planned_change", "planned_reply"];
+
 /// What a `done` step's `cleanup:` may name.
 pub const CLEANUPS: &[&str] = &["worktree", "branch"];
 
@@ -119,6 +137,13 @@ pub struct Step {
     // person; the driver never judges them (plan §12)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_judges: Option<bool>,
+    // group
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<Member>>,
+    /// Which result a group answers when its members' results differ: the
+    /// first of these that any member gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precedence: Option<Vec<String>>,
     // script and watch
     pub run: Option<String>,
     // watch
@@ -134,7 +159,62 @@ pub struct Step {
     pub routes: BTreeMap<String, String>,
 }
 
+/// One agent's part of a `group` step: a worker of its own, started at the
+/// same time as the others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub id: String,
+    pub role: Option<String>,
+    pub action: Option<String>,
+    /// What this member does beyond its action's brief, or which part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
 impl Step {
+    /// A group's members, none for any other step.
+    pub fn members(&self) -> &[Member] {
+        self.members.as_deref().unwrap_or_default()
+    }
+
+    pub fn member(&self, id: &str) -> Option<&Member> {
+        self.members().iter().find(|m| m.id == id)
+    }
+
+    /// The step as one worker sees it: itself, or for a group's member an
+    /// agent step with that member's role and action.
+    pub fn for_worker(&self, member: Option<&str>) -> Option<Step> {
+        let Some(id) = member else {
+            return Some(self.clone());
+        };
+        let m = self.member(id)?;
+        Some(Step {
+            role: m.role.clone(),
+            action: m.action.clone(),
+            members: None,
+            precedence: None,
+            ..self.clone()
+        })
+    }
+
+    /// The one result a group answers for its members' results.
+    pub fn combine<'a>(&'a self, results: &[&'a str]) -> Option<&'a str> {
+        let first = *results.first()?;
+        if results.iter().all(|r| *r == first) {
+            return Some(first);
+        }
+        match &self.precedence {
+            Some(order) => order
+                .iter()
+                .map(String::as_str)
+                .find(|r| results.contains(r)),
+            None => [CHANGES_REQUESTED, APPROVED]
+                .into_iter()
+                .find(|r| results.contains(r)),
+        }
+    }
+
     pub fn kind(&self) -> Option<Kind> {
         Kind::parse(&self.kind)
     }
@@ -153,6 +233,8 @@ impl Step {
         add(self.verify.is_some(), "verify");
         add(self.max_attempts.is_some(), "max_attempts");
         add(self.agent_judges.is_some(), "agent_judges");
+        add(self.members.is_some(), "members");
+        add(self.precedence.is_some(), "precedence");
         add(self.run.is_some(), "run");
         add(self.every.is_some(), "every");
         add(self.give_up_after.is_some(), "give_up_after");
@@ -168,6 +250,7 @@ impl Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Agent,
+    Group,
     Script,
     Watch,
     Person,
@@ -175,11 +258,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: &'static [&'static str] = &["agent", "script", "watch", "person", "done"];
+    pub const ALL: &'static [&'static str] =
+        &["agent", "group", "script", "watch", "person", "done"];
 
     pub fn parse(s: &str) -> Option<Kind> {
         Some(match s {
             "agent" => Kind::Agent,
+            "group" => Kind::Group,
             "script" => Kind::Script,
             "watch" => Kind::Watch,
             "person" => Kind::Person,
@@ -191,6 +276,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Agent => "agent",
+            Kind::Group => "group",
             Kind::Script => "script",
             Kind::Watch => "watch",
             Kind::Person => "person",
@@ -210,6 +296,7 @@ impl Kind {
                 "agent_judges",
                 "routes",
             ],
+            Kind::Group => &["members", "precedence", "max_attempts", "routes"],
             Kind::Script => &["run", "verify", "max_attempts", "agent_judges", "routes"],
             Kind::Watch => &["run", "every", "give_up_after", "agent_judges", "routes"],
             Kind::Person => &["question", "results", "routes"],
@@ -258,6 +345,25 @@ mod tests {
         assert_eq!(parse_duration("10"), None);
         assert_eq!(parse_duration("m"), None);
         assert_eq!(parse_duration("5w"), None);
+    }
+
+    #[test]
+    fn a_group_combines_its_members_results() {
+        let step = |precedence: Option<Vec<&str>>| Step {
+            precedence: precedence.map(|p| p.into_iter().map(str::to_string).collect()),
+            ..serde_yaml_ng::from_str("{ id: review, kind: group }").unwrap()
+        };
+        let plain = step(None);
+        assert_eq!(plain.combine(&["approved", "approved"]), Some("approved"));
+        assert_eq!(
+            plain.combine(&["approved", "changes_requested"]),
+            Some("changes_requested")
+        );
+        assert_eq!(plain.combine(&["done", "done"]), Some("done"));
+        assert_eq!(plain.combine(&["done", "nothing"]), None);
+        assert_eq!(plain.combine(&[]), None);
+        let ordered = step(Some(vec!["found", "nothing"]));
+        assert_eq!(ordered.combine(&["nothing", "found"]), Some("found"));
     }
 
     #[test]

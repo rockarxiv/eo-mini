@@ -122,6 +122,78 @@ fn it_counts_reviews_and_tries_per_item_and_adds_them_up() {
 }
 
 #[test]
+fn a_group_of_reviewers_is_one_round() {
+    let repo = Repo::new(&[]);
+    let pipeline = "name: Team
+steps:
+  - id: implement
+    kind: agent
+    role: implementer
+    action: implement
+    routes: { done: review, no_change: review, needs_input: needs-attention,
+              attempts_exhausted: needs-attention }
+  - id: review
+    kind: group
+    members:
+      - { id: security, role: reviewer, action: review }
+      - { id: general, role: reviewer, action: review }
+    routes: { approved: done, changes_requested: implement, needs_input: needs-attention,
+              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }
+  - id: needs-attention
+    kind: person
+    question: \"Retry?\"
+    results: [retry]
+    routes: { retry: $return }
+  - id: done
+    kind: done
+    outcome: success
+";
+    std::fs::write(repo.dir.join("eom/pipelines/team.yaml"), pipeline).unwrap();
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "Two reviewers"]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = engine
+        .create_item(&NewItem {
+            title: "x".into(),
+            pipeline: Some("team".into()),
+            driver_id: Some(driver.id.clone()),
+            ..NewItem::default()
+        })
+        .unwrap()
+        .key;
+    let approved = json!({ "result": "approved", "summary": "Fine." });
+
+    // Both ask for something: one round, and every change counts.
+    let tok = lease(&engine, &driver, &key, "implement");
+    done(&engine, &tok, "x");
+    let t = lease_group(&engine, &driver, &key);
+    for (m, changes) in [
+        ("security", vec!["One."]),
+        ("general", vec!["Two.", "Three."]),
+    ] {
+        let answer = json!({ "result": "changes_requested", "summary": "No.", "changes": changes });
+        engine.submit(&t[m], &answer).unwrap();
+    }
+    let i = one(&engine, &key);
+    assert_eq!((i.tries, i.review_rounds), (Some(1), Some(1)));
+    assert_eq!(i.caught_before_pr, caught(3, 0, 0));
+
+    // One approves and one asks, twice over: the approval kept for the
+    // second time isn't a verdict given again.
+    let tok = lease(&engine, &driver, &key, "implement");
+    done(&engine, &tok, "y");
+    let t = lease_group(&engine, &driver, &key);
+    engine.submit(&t["general"], &approved).unwrap();
+    engine.ask(&t["security"], "Public?").unwrap();
+    assert_eq!(one(&engine, &key).review_rounds, Some(2));
+    decide(&engine, &key, "retry");
+    let t = lease_group(&engine, &driver, &key);
+    engine.ask(&t["security"], "Really?").unwrap();
+    assert_eq!(one(&engine, &key).review_rounds, Some(2));
+}
+
+#[test]
 fn a_turn_that_ends_with_no_answer_is_a_try() {
     let repo = Repo::new(&[]);
     let engine = repo.engine();

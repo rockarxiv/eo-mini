@@ -98,7 +98,7 @@ If `command -v eom` finds nothing, `~/.local/bin` isn't on the person's `PATH`. 
 
 ## 3. Connect Claude Code
 
-Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the `eom-agents` skill for giving the workers extra skills and MCP servers, the `eom-update` skill for updating EO Mini and each repository's `eom/`, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
+Install the plugin once per user. It brings the MCP server, the `eom-drive` skill, the `eom-pipelines` and `eom-scripts` skills for changing a pipeline or writing a project script, the `eom-agents` skill for giving the workers extra skills and MCP servers or adding a worker role of the project's own, the `eom-update` skill for updating EO Mini and each repository's `eom/`, the implementer, reviewer and planner agents, and the `eom-wait` monitor that wakes a session when an item needs it:
 
 ```sh
 claude plugin marketplace add rockarxiv/eo-mini
@@ -148,7 +148,7 @@ In the Codex app, a scheduled task can check the repository every 10 minutes and
 
 ## 3c. Install the tray app
 
-`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. It only reads EO Mini's stores and offers nothing to press, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
+`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. Clicking an item that has a pull request opens it in the browser. It only reads EO Mini's stores and changes nothing, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
 
 ### Build it
 
@@ -255,7 +255,7 @@ Check: `eom validate` says there are no problems.
 
 - **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
 
-- **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them with the `eom-agents` skill, under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both.
+- **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them with the `eom-agents` skill, under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both. The same skill adds a worker role of the project's own (`eom/roles/`), like a security reviewer, only if the person asks for one.
 
 Custom scripts need nothing at install time. When the person wants one, the agent writes it in `eom/scripts/` with the `eom-scripts` skill, on their yes; [`docs/scripts.md`](docs/scripts.md) describes them.
 
@@ -307,7 +307,7 @@ Then update the tray, which `eom self-update` doesn't touch: build it again at t
 
 Linux uses a systemd user timer, macOS uses a launchd user agent, and Windows uses Task Scheduler while you are signed in. Windows uses the current account without elevation or a stored password. Task Scheduler calls a hidden Windows Script Host launcher. Windows PowerShell provides access to the scheduler and native toast notifications. Local policy can restrict these components. Set `EOM_NOTIFY_CMD` before installation to use your own notifier.
 
-Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
+Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. When an item ends that way, you hear it once: "EOM-12 is done: PR #93 merged." if its PR merged. The timer looks every 10 minutes and checks each PR about as often, so this can come up to 20 minutes after the merge. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
 
 ## Uninstalling
 

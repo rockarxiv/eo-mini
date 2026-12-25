@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::branches::{Wanted, branch_commit, check_name, clash};
 use crate::engine::{Engine, Item};
+use crate::pipeline::Kind;
 
 /// How many of an item's edits a brief shows.
 const EDITS_IN_BRIEF: i64 = 10;
@@ -512,16 +513,16 @@ impl Engine {
             [item.id],
             |r| r.get(0),
         )?;
-        let step = match (&item.step, item.state.as_str()) {
-            (Some(s), "open") => self
-                .item_rules(item)
-                .ok()
-                .and_then(|ir| ir.pipeline.step(s).cloned()),
-            _ => None,
+        let reviewing = match (&item.step, item.state.as_str()) {
+            (Some(s), "open") => self.item_rules(item).ok().is_some_and(|ir| {
+                ir.pipeline.step(s).is_some_and(|s| {
+                    s.kind() == Some(Kind::Group)
+                        || s.action.as_deref() == Some("review")
+                        || ir.reviews(s)
+                })
+            }),
+            _ => false,
         };
-        let reviewing = step.as_ref().is_some_and(|s| {
-            s.action.as_deref() == Some("review") || s.role.as_deref() == Some("reviewer")
-        });
         if reviewing {
             bail!(
                 "{key} is in review (on {}), so what it asks for can't change now: the review would judge work against text the implementer never saw. Try again once the review has answered, or leave a note for whoever works it next with item_note",

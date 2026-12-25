@@ -233,10 +233,11 @@ pub(crate) struct Order {
     answer: Option<String>,
     result: Option<String>,
     last_worker_call_at: Option<i64>,
+    /// The member of a group step it's for (`groups.rs`).
+    member: Option<String>,
 }
 
-const ORDER_COLUMNS: &str =
-    "id, token_id, item_id, step, entry_id, state, generation, answer, result, last_worker_call_at";
+const ORDER_COLUMNS: &str = "id, token_id, item_id, step, entry_id, state, generation, answer, result, last_worker_call_at, member";
 
 fn order_from_row(r: &rusqlite::Row) -> rusqlite::Result<Order> {
     Ok(Order {
@@ -250,6 +251,7 @@ fn order_from_row(r: &rusqlite::Row) -> rusqlite::Result<Order> {
         answer: r.get(7)?,
         result: r.get(8)?,
         last_worker_call_at: r.get(9)?,
+        member: r.get(10)?,
     })
 }
 
@@ -315,12 +317,41 @@ const WORKER_BRIEF_RULES: &str = "Use only brief, item_detail, attachment_read, 
 
 const DRIVER_BRIEF_RULES: &str = "This step is yours, the driver's: do it in this session and start no subagent for it. Read the item's worktree, but edit, create and delete nothing there, and run no command that changes it. Use this token only with brief, item_detail, attachment_read, heartbeat, ask and submit. Submit once, when the step is done; then call next.";
 
-/// The approved plan as the `{{plan}}` placeholder gives it: a short
-/// section, or nothing when the item has none.
-fn plan_section(p: &crate::engine::ApprovedPlan) -> String {
+/// What a worker does with an updated plan where it and the person's words
+/// part ways.
+const UPDATED_PLAN_NOTE: &str =
+    "The person hasn't read this version, so where it and their own words differ, their words win.";
+
+/// The rule on the item's plan beside a brief whose action has no `{{plan}}`.
+const PLAN_RULE: &str = "Work to this plan; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.";
+
+/// What the driver may do to the item's plan while the person decides.
+const UPDATE_PLAN_RULE: &str = "This item has a plan (plan in item_detail). If what the person says here, or the change they approve, changes that plan, update it yourself before you call decide: write the whole plan again with their change in it and pass it as updated_plan, with their instructions as answer. Don't ask them to approve it again; tell them in a line what changed in it. Leave updated_plan out when the plan still holds, as for a small fix, and never change the plan on your own idea.";
+
+/// The item's plan as the `{{plan}}` placeholder gives it: a short section,
+/// or nothing when the item has none.
+fn plan_section(p: &crate::engine::ItemPlan) -> String {
+    let follow = "The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:";
+    if let Some(at) = &p.updated_at {
+        let mut out = format!(
+            "The plan for this item, as the main agent updated it ({at}) from what the person said after approving an earlier one. {UPDATED_PLAN_NOTE} {follow}\n\n{}",
+            p.text.trim()
+        );
+        let quote = p.quote.as_deref().map(str::trim).unwrap_or_default();
+        if !quote.is_empty() {
+            out.push_str(&format!("\n\nThe person's words: {quote}"));
+        }
+        if let Some(a) = p.answer.as_deref().map(str::trim)
+            && !quote.contains(a)
+        {
+            out.push_str(&format!("\n\nTheir instructions, as passed on: {a}"));
+        }
+        out.push('\n');
+        return out;
+    }
     let mut out = format!(
-        "The plan the person approved for this item ({}), before anything was built. The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:\n\n{}",
-        p.approved_at,
+        "The plan the person approved for this item ({}), before anything was built. Where they have said something different since, their later words win. {follow}\n\n{}",
+        p.approved_at.as_deref().unwrap_or_default(),
         p.text.trim()
     );
     if let Some(a) = &p.answer {
@@ -340,8 +371,27 @@ fn driver_step_rule(tok: &str) -> String {
     )
 }
 
-fn worker_prompt(role: &str, tok: &str) -> String {
+fn worker_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str) -> String {
+    use crate::roles::Access;
+    // A role of the project's own: its standing rules are in the brief, and
+    // its limits are those of its access.
+    let own = own.map(|r| {
+        let limits = match r.access {
+            Access::Read => "Only read: edit no file and run no command.",
+            Access::Run => {
+                "Read, and run only commands that change nothing; edit, create and delete no file."
+            }
+            Access::Edit => {
+                "Edit files only in the directory the brief names, by absolute path. Don't commit; EO Mini commits for you."
+            }
+        };
+        format!(
+            "You work as this project's own role {}: the brief's role_rules say what your job is, in place of any other description of it you were given. {limits}",
+            r.name
+        )
+    });
     let work = match role {
+        _ if own.is_some() => own.as_deref().unwrap_or_default(),
         "implementer" => {
             "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Before you submit, run only the tests that cover the code you changed, none if the brief says the item's tests are none: EO Mini's checks run the item's tests after you submit, and CI runs everything. Say in your notes which tests you ran and which you couldn't run."
         }
@@ -356,7 +406,8 @@ fn worker_prompt(role: &str, tok: &str) -> String {
 /// The roles whose worker carries on across an item's laps when the host can
 /// continue it: the implementer keeps what it learned about the change (EO
 /// keeps one implementer thread per item). A reviewer starts fresh each time,
-/// for a fresh read.
+/// for a fresh read. A project's own role follows its access: one that edits
+/// carries on, any other starts fresh.
 pub const CONTINUED_ROLES: &[&str] = &["implementer"];
 
 /// The longest `worker_id` EO Mini keeps.
@@ -394,10 +445,10 @@ pub struct WorkerReport {
     pub continued: Option<bool>,
 }
 
-fn continue_prompt(role: &str, tok: &str, from: &str) -> String {
+fn continue_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str, from: &str) -> String {
     format!(
         "There's a new EO Mini order for the item you worked on as order {from}: {tok}. That earlier token has ended; use only {tok} from now on. Call the eom MCP server's brief tool with order_token \"{tok}\" first: it says why the item came back to you. {}",
-        worker_prompt(role, tok)
+        worker_prompt(role, own, tok)
             .split_once(" first. ")
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_default()
@@ -776,12 +827,13 @@ impl Engine {
     }
 
     fn owned_pending_decisions(&self, driver: &str) -> Result<Vec<Value>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT d.id, i.key, d.step, d.question, d.results, d.state, d.worker_question
              FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1
+             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1 AND NOT {}
              ORDER BY d.created_at",
-        )?;
+            crate::transfer::EXPORTED
+        ))?;
         let rows = stmt.query_map([driver], |r| {
             let results: String = r.get(4)?;
             Ok(json!({
@@ -825,11 +877,16 @@ impl Engine {
                             params![item.id, o],
                         )?;
                         if let Some(order) = held.first() {
-                            let tok = token(&order.token_id, order.generation);
+                            let tok = held
+                                .iter()
+                                .map(|o| token(&o.token_id, o.generation))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let order = token(&order.token_id, order.generation);
                             if !opts.force {
                                 return Ok(json!({
                                     "kind": "owned_elsewhere",
-                                    "items": [{ "item": key, "owner": self.driver_label(&o)?, "silent_for": self.driver_silence(&o, now)?, "order": tok }],
+                                    "items": [{ "item": key, "owner": self.driver_label(&o)?, "silent_for": self.driver_silence(&o, now)?, "order": order }],
                                     "rule": format!("Another live agent session has a worker on {key} ({tok}). Tell the person. Take it over with next(item: \"{key}\", force: true) only if they ask you to."),
                                 }));
                             }
@@ -1017,12 +1074,16 @@ impl Engine {
         // A paused item gets no worker and no driver's judgment until the
         // person resumes it (src/pause.rs); its questions still go to them.
         let paused = self.paused_items()?;
+        // An imported item's worker waits for its worktree.
+        let restoring = self.restoring_items()?;
         let mut active = Vec::new();
         let mut working = Vec::new();
         for id in scope {
-            if opts.watcher || self.parked_at(*id)?.is_none() {
+            // An exported item's questions are asked where it goes on.
+            if self.exported_at(*id)?.is_none() && (opts.watcher || self.parked_at(*id)?.is_none())
+            {
                 active.push(id.to_string());
-                if !paused.contains(id) {
+                if !paused.contains(id) && !restoring.contains(id) {
                     working.push(id.to_string());
                 }
             }
@@ -1042,7 +1103,11 @@ impl Engine {
             )
             .optional()?;
         if let Some(order) = open {
-            return self.lease(&order, driver, opts.host, opts.watcher, now);
+            return if order.member.is_some() {
+                self.lease_group(&order, driver, opts, now)
+            } else {
+                self.lease(&order, driver, opts.host, opts.watcher, now)
+            };
         }
         // 2. A question the driver hasn't put to the person yet. The
         // scheduled tick never asks; it reports questions among its items.
@@ -1115,6 +1180,15 @@ impl Engine {
                 "{} In decide, pass as shown what you put to the person, in your own words.",
                 v["rule"].as_str().unwrap_or_default()
             ));
+            let choices: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
+            if let Some(step) = &item.step
+                && self.plan_may_change(&item, step, &choices)?
+            {
+                v["rule"] = json!(format!(
+                    "{} {UPDATE_PLAN_RULE}",
+                    v["rule"].as_str().unwrap_or_default()
+                ));
+            }
             // Kept with the decision, so a later look sees what was asked.
             self.conn().execute(
                 "UPDATE decisions SET relayed = ?1 WHERE id = ?2",
@@ -1159,9 +1233,14 @@ impl Engine {
                 key: key.clone(),
                 state: "paused",
                 fields: json!({ "paused_by": quote }),
-                rule: format!(
-                    "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
-                ),
+                rule: match self.exported_at(item_id)? {
+                    Some(at) => format!(
+                        "{key} was exported at {at} and is paused here, so it isn't worked in two places. Leave it: start no worker for it. Call item_resume with take_back only when the person says the export was never imported, or that copy is cancelled, with their words."
+                    ),
+                    None => format!(
+                        "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
+                    ),
+                },
             });
         }
         let ticking = !opts.watcher && self.watcher_lease(item_id)?.is_some();
@@ -1186,18 +1265,18 @@ impl Engine {
                 }
             });
         }
-        let order: Option<Order> = self
-            .conn()
-            .query_row(
-                &format!(
-                    "SELECT {ORDER_COLUMNS} FROM orders
-                     WHERE item_id = ?1 AND state IN ('leased', 'release_pending') ORDER BY id DESC LIMIT 1"
-                ),
-                [item_id],
-                order_from_row,
-            )
-            .optional()?;
-        if let Some(o) = order.as_ref().filter(|o| o.state == "release_pending") {
+        // One order, or several of a group step's members.
+        let held: Vec<Order> = {
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {ORDER_COLUMNS} FROM orders
+                 WHERE item_id = ?1 AND state IN ('leased', 'release_pending') ORDER BY id DESC"
+            ))?;
+            stmt.query_map([item_id], order_from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let running: Vec<&Order> = held.iter().rev().filter(|o| o.state == "leased").collect();
+        let order = held.first();
+        if let Some(o) = held.iter().find(|o| o.state == "release_pending") {
             let tok = token(&o.token_id, o.generation);
             let job: Option<(String, Option<i64>)> = self
                 .conn()
@@ -1209,11 +1288,21 @@ impl Engine {
                 )
                 .optional()?;
             let (job, at) = job.unwrap_or_default();
+            let mut fields =
+                json!({ "order": tok, "job": job, "applies_in": span(at.unwrap_or(now) - now) });
+            let mut rule = wait_rule(heard, &job);
+            if let Some(m) = &o.member {
+                fields["member"] = json!(m);
+            }
+            if !running.is_empty() {
+                fields["running"] = running_json(&running, now);
+                rule.push_str(" The workers in running are on other parts of the same step: leave them at work, and when one finishes, call release with its order, then next.");
+            }
             return Ok(Passive {
                 key,
                 state: "release_pending",
-                fields: json!({ "order": tok, "job": job, "applies_in": span(at.unwrap_or(now) - now) }),
-                rule: wait_rule(heard, &job),
+                fields,
+                rule,
             });
         }
         let job: Option<(String, String, String)> = self
@@ -1233,6 +1322,9 @@ impl Engine {
                     format!("running the project script {s}")
                 }
                 Some(s) if kind == "script" => format!("running eom:{s}@{}", spec["version"]),
+                _ if kind == crate::transfer::RESTORE_JOB => {
+                    "putting its worktree back together after the import".to_string()
+                }
                 _ if kind == "verify" => {
                     "committing the worker's change and running its checks".to_string()
                 }
@@ -1243,6 +1335,18 @@ impl Engine {
                 state: "eom_working",
                 fields: json!({ "job": id, "doing": doing }),
                 rule: wait_rule(heard, &id),
+            });
+        }
+        if running.len() > 1 {
+            return Ok(Passive {
+                key,
+                state: "worker_running",
+                fields: json!({ "running": running_json(&running, now) }),
+                rule: if host.is_codex() {
+                    "Several workers are on this step, one for each order in running. Wait for any of the agents you spawned for them to finish, then call release with its order, then next. If no agent is running for one of the orders (the spawn failed or was interrupted, the person stopped it, or you lost track of it), call release with that order now.".to_string()
+                } else {
+                    "Several workers are on this step, one for each order in running. If they're still running, stop here and wait for a completion notification; when one comes, call release with that worker's order, then next. If no worker is running for one of the orders (the spawn failed or was interrupted, the person stopped it, or you lost track after a /clear), call release with that order now.".to_string()
+                },
             });
         }
         if let Some(o) = order {
@@ -1435,6 +1539,46 @@ impl Engine {
         }))
     }
 
+    /// Leases every open order of a group step at once, so its workers start
+    /// together; a member offered again on its own is a plain spawn.
+    fn lease_group(&self, first: &Order, driver: &str, opts: &NextOpts, now: i64) -> Result<Value> {
+        let open: Vec<Order> = {
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {ORDER_COLUMNS} FROM orders
+                 WHERE item_id = ?1 AND step = ?2 AND state = 'open' ORDER BY id"
+            ))?;
+            stmt.query_map(params![first.item_id, first.step], order_from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut workers = Vec::new();
+        for order in &open {
+            let mut v = self.lease(order, driver, opts.host, opts.watcher, now)?;
+            v["member"] = json!(order.member);
+            workers.push(v);
+        }
+        if let [_] = workers.as_slice() {
+            return Ok(workers.remove(0));
+        }
+        let item = workers[0]["item"].clone();
+        for w in &mut workers {
+            if let Some(o) = w.as_object_mut() {
+                for k in ["kind", "item", "step"] {
+                    o.remove(k);
+                }
+            }
+        }
+        Ok(json!({
+            "kind": "spawn_subagents",
+            "item": item,
+            "step": first.step,
+            "rule": format!(
+                "This step is a group: start all {} workers in workers now, at the same time, before you wait for any of them. Give each the prompt beside it, word for word, on the agent beside it, and follow its own rule. Each time one finishes, call release with that worker's order, then call next, which says whether to wait for the others. If your host refuses a spawn because too many agents are running, don't release that order: spawn its worker as soon as another one finishes.",
+                workers.len()
+            ),
+            "workers": workers,
+        }))
+    }
+
     fn lease(
         &self,
         order: &Order,
@@ -1476,15 +1620,11 @@ impl Engine {
         self.event(
             Some(order.item_id),
             "order_leased",
-            json!({ "order": tok, "step": order.step, "driver": driver, "replaces": replaces }),
+            json!({ "order": tok, "step": order.step, "member": order.member, "driver": driver, "replaces": replaces }),
         )?;
         let item = self.item_by_id(order.item_id)?;
         let ir = self.item_rules(&item)?;
-        let role = ir
-            .pipeline
-            .step(&order.step)
-            .and_then(|s| s.role.clone())
-            .unwrap_or_else(|| "implementer".into());
+        let role = role_in(&ir, &order.step, order.member.as_deref());
         // A step the driver does itself: no worker, no agent file.
         if role == pipeline::DRIVER_ROLE {
             let mut v = json!({
@@ -1500,21 +1640,40 @@ impl Engine {
             }
             return Ok(v);
         }
+        // A role of the project's own runs on the shipped agent with the
+        // same access, under the limits that agent has.
+        let own_role = ir.own_role(&role);
+        let shipped = own_role
+            .as_ref()
+            .map_or(role.as_str(), |r| r.access.shipped_role());
         // A role the project gives skills or MCP servers runs on the
         // project's own Claude Code agent (`eom install --agent claude`),
         // with the usual agent as its fallback.
+        let has_extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r).is_some(),
+            None => {
+                crate::agents::ROLES.contains(&role.as_str())
+                    && crate::agents::for_role(&self.project.config, &role).is_some()
+            }
+        };
+        // An agent file written when the role had more access than the item's
+        // rules give it would hand the worker tools it may not have.
+        let too_wide = own_role.as_ref().is_some_and(|r| {
+            crate::agents::claude_file_access(&crate::agents::claude_file(
+                &self.project.repo.toplevel,
+                &role,
+            ))
+            .is_some_and(|a| a > r.access)
+        });
         let own = match host {
-            Host::ClaudeCode | Host::ClaudePlugin
-                if crate::agents::ROLES.contains(&role.as_str())
-                    && crate::agents::for_role(&self.project.config, &role).is_some() =>
-            {
+            Host::ClaudeCode | Host::ClaudePlugin if has_extras && !too_wide => {
                 Some(crate::agents::claude_name(&role))
             }
             _ => None,
         };
         let (agent, fallback, mut rule) = match &own {
             Some(name) => {
-                let fallback = host.agent(&role).to_string();
+                let fallback = host.agent(shipped).to_string();
                 let rule = format!(
                     "{} If the host says there is no {name} agent, spawn {fallback} with the same prompt instead, and tell the person this project's {name} agent wasn't found, so the worker went without the skills and MCP servers eom/ gives the {role} (`eom install --agent claude` in the folder this session started in writes it; then start a new session).",
                     host.spawn_rule_for(name)
@@ -1522,12 +1681,15 @@ impl Engine {
                 (name.clone(), fallback, rule)
             }
             None => {
-                let agent = host.agent(&role);
-                (
-                    agent.to_string(),
-                    host.fallback_agent().to_string(),
-                    host.spawn_rule(agent),
-                )
+                let agent = host.agent(shipped);
+                let mut rule = host.spawn_rule(agent);
+                if has_extras && too_wide && matches!(host, Host::ClaudeCode | Host::ClaudePlugin) {
+                    rule = format!(
+                        "{rule} Tell the person {} lets the {role} do more than its role file allows, so the worker runs without the skills and MCP servers eom/ gives it until `eom install --agent claude` writes that file again and a new session starts.",
+                        crate::agents::claude_name(&role)
+                    );
+                }
+                (agent.to_string(), host.fallback_agent().to_string(), rule)
             }
         };
         let model = host
@@ -1540,7 +1702,10 @@ impl Engine {
             "UPDATE leases SET agent = ?1, model = ?2 WHERE order_id = ?3 AND generation = ?4",
             params![agent, model, order.id, generation],
         )?;
-        let carry_on = CONTINUED_ROLES.contains(&role.as_str());
+        let carry_on = match &own_role {
+            Some(r) => r.access == crate::roles::Access::Edit,
+            None => CONTINUED_ROLES.contains(&role.as_str()),
+        };
         let earlier = if carry_on && !watcher && !self.is_watcher(driver)? {
             self.earlier_worker(
                 &item,
@@ -1572,7 +1737,7 @@ impl Engine {
             json!({
                 "worker_id": worker,
                 "from_order": from,
-                "prompt": continue_prompt(&role, &tok, from),
+                "prompt": continue_prompt(&role, own_role.as_ref(), &tok, from),
             })
         });
         if let Some((worker, from)) = &earlier {
@@ -1595,7 +1760,7 @@ impl Engine {
             "agent": agent,
             "fallback_agent": fallback,
             "order": tok,
-            "prompt": worker_prompt(&role, &tok),
+            "prompt": worker_prompt(&role, own_role.as_ref(), &tok),
             "rule": rule,
         });
         if let Some(m) = model {
@@ -1637,11 +1802,12 @@ impl Engine {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = {
             let mut stmt = self.conn().prepare(
                 "SELECT o.id, o.token_id, o.step, l.generation, l.driver_id, l.end_reason,
-                        l.worker_id, l.agent, l.model
+                        l.worker_id, l.agent, l.model, o.member
                  FROM leases l JOIN orders o ON o.id = l.order_id
                  WHERE o.item_id = ?1 AND NOT (o.id = ?2 AND l.generation = ?3)
                  ORDER BY o.id DESC, l.generation DESC",
@@ -1657,19 +1823,14 @@ impl Engine {
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        let role_of = |step: &str| {
-            ir.pipeline
-                .step(step)
-                .and_then(|s| s.role.clone())
-                .unwrap_or_else(|| "implementer".into())
-        };
-        let Some((_, token_id, _, lap, by, why, worker, was_agent, was_model)) = rows
+        let Some((_, token_id, _, lap, by, why, worker, was_agent, was_model, _)) = rows
             .into_iter()
-            .find(|(_, _, step, ..)| role_of(step) == role)
+            .find(|(_, _, step, .., member)| role_in(ir, step, member.as_deref()) == role)
         else {
             return Ok(None);
         };
@@ -1732,13 +1893,16 @@ impl Engine {
         self.order_by_id(order.id)
     }
 
-    fn step_action(&self, item: &Item, step: &str) -> Result<(pipeline::Step, Action)> {
+    /// The step an order is for, as its worker sees it (a group's member has
+    /// its own role and action), and its action.
+    fn step_action(&self, item: &Item, order: &Order) -> Result<(pipeline::Step, Action)> {
         let ir = self.item_rules(item)?;
+        let step = &order.step;
         let s = ir
             .pipeline
             .step(step)
-            .ok_or_else(|| anyhow!("{}'s pipeline has no step {step}", item.key))?
-            .clone();
+            .and_then(|s| s.for_worker(order.member.as_deref()))
+            .ok_or_else(|| anyhow!("{}'s pipeline has no step {step}", item.key))?;
         let name = s
             .action
             .clone()
@@ -1758,9 +1922,13 @@ impl Engine {
         let now = self.now();
         let order = self.tx(|| self.worker_call(tok, now))?;
         let item = self.item_by_id(order.item_id)?;
-        let (step, action) = self.step_action(&item, &order.step)?;
+        let (step, action) = self.step_action(&item, &order)?;
         let max = max_attempts(&step);
-        let attempt = item.step_attempts + 1;
+        let failed_before = match order.member {
+            Some(_) => self.failed_leases(order.id)?,
+            None => item.step_attempts,
+        };
+        let attempt = failed_before + 1;
         let entry = self.entry_view(order.entry_id)?;
         let mut entry_text = entry_text(&entry, &order.step, attempt, max);
         // The person's last answer keeps applying after the lap that heard it,
@@ -1843,7 +2011,7 @@ impl Engine {
         let history = self.history_text(&item, order.entry_id)?;
         let history_in_brief =
             action.brief.contains("{{history}}") || action.brief.contains("{{ history }}");
-        let plan = self.approved_plan(item.id)?;
+        let plan = self.item_plan(item.id)?;
         let plan_text = plan.as_ref().map(plan_section).unwrap_or_default();
         let plan_in_brief = actions::placeholders(&action.brief)
             .iter()
@@ -1888,7 +2056,22 @@ impl Engine {
             }
             false => (entry_text, values),
         };
-        let instructions = render(&action.brief, &values);
+        let mut instructions = render(&action.brief, &values);
+        let group = match &order.member {
+            Some(m) => self
+                .item_rules(&item)?
+                .pipeline
+                .step(&order.step)
+                .map(|s| (s.clone(), m.clone())),
+            None => None,
+        };
+        if let Some((s, m)) = &group {
+            instructions = format!(
+                "{}{}",
+                instructions.trim_end(),
+                crate::groups::part_text(s, m)
+            );
+        }
         let notes = self.person_notes(item.id)?;
         let mut brief = json!({
             "order": tok,
@@ -1911,15 +2094,33 @@ impl Engine {
                 WORKER_BRIEF_RULES
             },
         });
+        if let Some((s, m)) = &group {
+            brief["group"] = json!({
+                "member": m,
+                "members": s.members().iter().map(|x| &x.id).collect::<Vec<_>>(),
+            });
+        }
         // An action file written before `{{plan}}` existed still gets the
-        // approved plan, beside its instructions.
-        if !plan_in_brief && let Some(p) = &plan {
+        // plan, beside its instructions, under a name that says whether the
+        // person approved it.
+        if !plan_in_brief
+            && let Some(p) = &plan
+            && let Some(at) = &p.updated_at
+        {
+            brief["updated_plan"] = json!({
+                "text": p.text,
+                "updated_at": at,
+                "person_said": p.quote,
+                "answer": p.answer,
+                "rule": format!("The main agent updated the item's plan from what the person said here. {UPDATED_PLAN_NOTE} {PLAN_RULE}"),
+            });
+        } else if !plan_in_brief && let Some(p) = &plan {
             brief["approved_plan"] = json!({
                 "text": p.text,
                 "summary": p.summary,
                 "approved_at": p.approved_at,
                 "added": p.answer,
-                "rule": "The person approved this plan for the item before it was built. Work to it; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.",
+                "rule": format!("The person approved this plan for the item before it was built. Where they have said something different since, their later words win. {PLAN_RULE}"),
             });
         }
         // An action file written before `{{history}}` existed still gets
@@ -1939,11 +2140,30 @@ impl Engine {
         }
         // The role's extras, as `next` reads them (no role is the implementer).
         let role = step.role.as_deref().unwrap_or("implementer");
-        if let Some(e) = crate::agents::for_role(&self.project.config, role) {
+        let own_role = self.item_rules(&item)?.own_role(role);
+        let extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r),
+            None => crate::agents::for_role(&self.project.config, role).cloned(),
+        };
+        if let Some(e) = &extras {
             brief["agent_extras"] = crate::agents::brief_part(e);
+        }
+        if let Some(r) = &own_role {
+            brief["role_rules"] = r.brief_part();
         }
         if let Some(files) = self.brief_attachments(item.id)? {
             brief["attachments"] = files;
+        }
+        // The repository's own pull request template, for the reviewer to
+        // fill in with its approval (`pr_template`).
+        if let Some(ask) = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)? {
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["instructions"] = json!(format!(
+                "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
+                instructions.trim_end(),
+                ask.kind.pr_word()
+            ));
+            brief["answer_schema"] = ask.answer_schema(&action);
         }
         if !notes.is_empty() {
             brief["person_notes"] = json!({
@@ -2107,7 +2327,7 @@ impl Engine {
             if kind == "handoff"
                 && !matches!(
                     from_kind,
-                    Some(pipeline::Kind::Agent) | Some(pipeline::Kind::Person)
+                    Some(pipeline::Kind::Agent | pipeline::Kind::Group | pipeline::Kind::Person)
                 )
             {
                 continue;
@@ -2199,7 +2419,7 @@ impl Engine {
                 }));
             }
             return Ok(json!({
-                "status": "routed",
+                "status": if self.group_open(&order, &item)? { "recorded" } else { "routed" },
                 "repeat": true,
                 "item": item.key,
                 "result": order.result,
@@ -2210,8 +2430,26 @@ impl Engine {
         }
         let order = self.tx(|| self.worker_call(tok, now))?;
         let item = self.item_by_id(order.item_id)?;
-        let (step, action) = self.step_action(&item, &order.step)?;
-        let errors = schema_errors(&action.schema, answer)?;
+        let (step, action) = self.step_action(&item, &order)?;
+        // The filled pull request template is EO Mini's own field, checked
+        // apart from the action's schema (`pr_template`).
+        let template_ask = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)?;
+        let mut own_answer = answer.clone();
+        let filled = match &template_ask {
+            Some(_) => own_answer
+                .as_object_mut()
+                .and_then(|o| o.remove(crate::pr_template::FIELD)),
+            None => None,
+        };
+        let mut errors = schema_errors(&action.schema, &own_answer)?;
+        if let Some(ask) = &template_ask
+            && own_answer[&action.result_field] == crate::pr_template::APPROVED
+        {
+            errors.extend(ask.problems(filled.as_ref())?);
+            if let Some(f) = filled.filter(|f| !f.is_null()) {
+                own_answer[crate::pr_template::FIELD] = f;
+            }
+        }
         if !errors.is_empty() {
             return Ok(json!({
                 "status": "invalid",
@@ -2244,6 +2482,9 @@ impl Engine {
             self.drop_empty_leftovers(&item)?;
         }
         let verify_now = verifies && result != "no_change";
+        let ir = self.item_rules(&item)?;
+        let reviews = ir.reviews(&step);
+        let own_role = step.role.as_deref().and_then(|r| ir.own_role(r));
         let mut verify_job: Option<String> = None;
         self.tx(|| {
             let current = self.order_by_id(order.id)?;
@@ -2271,9 +2512,16 @@ impl Engine {
             self.event(
                 Some(order.item_id),
                 "submitted",
-                json!({ "order": tok, "result": result }),
+                json!({ "order": tok, "result": result, "member": order.member }),
             )?;
-            if step.role.as_deref() == Some("reviewer") {
+            if order.member.is_some() {
+                self.conn().execute(
+                    "UPDATE orders SET reviewed_commit = ?1 WHERE id = ?2",
+                    params![item.last_verified_commit, order.id],
+                )?;
+                return self.settle_group(order.item_id, &order.step);
+            }
+            if reviews {
                 self.conn().execute(
                     "UPDATE items SET last_reviewed_commit = last_verified_commit WHERE id = ?1",
                     [order.item_id],
@@ -2300,8 +2548,13 @@ impl Engine {
             } else {
                 "handoff"
             };
-            let mut payload = answer.clone();
+            let mut payload = own_answer.clone();
             payload["order"] = json!(tok);
+            if let Some(r) = &own_role
+                && payload.get("role").is_none()
+            {
+                payload["role"] = json!(r.name);
+            }
             self.route(order.item_id, &order.step, &result, kind, payload)
         })?;
         let _ = self.tick_at(self.now());
@@ -2313,6 +2566,16 @@ impl Engine {
                 "result": result,
                 "job": job,
                 "rule": "EO Mini is committing your work and running the checks; the driver hears how it went. Your work on this order is done. Stop here and report back in a line.",
+            }));
+        }
+        if self.group_open(&order, &item)? {
+            return Ok(json!({
+                "status": "recorded",
+                "item": item.key,
+                "result": result,
+                "step": item.step,
+                "still_out": self.group_waits_on(item.id, &order.step)?,
+                "rule": "Your answer is kept. The step ends once the others in its group have answered too, but your work on this order is done. Stop here and report back in a line.",
             }));
         }
         let rule = if step.role.as_deref() == Some(pipeline::DRIVER_ROLE) {
@@ -2337,7 +2600,7 @@ impl Engine {
             bail!("ask needs the question for the person");
         }
         let now = self.now();
-        let item_id = self.tx(|| {
+        let order = self.tx(|| {
             let order = self.worker_call(tok, now)?;
             let item = self.item_by_id(order.item_id)?;
             if item.state != "open" || item.step.as_deref() != Some(order.step.as_str()) {
@@ -2366,8 +2629,12 @@ impl Engine {
             self.event(
                 Some(order.item_id),
                 "asked",
-                json!({ "order": tok, "question": question }),
+                json!({ "order": tok, "question": question, "member": order.member }),
             )?;
+            if order.member.is_some() {
+                self.settle_group(order.item_id, &order.step)?;
+                return Ok(order);
+            }
             self.route(
                 order.item_id,
                 &order.step,
@@ -2375,15 +2642,25 @@ impl Engine {
                 "handoff",
                 json!({ "question": question, "order": tok, "order_id": order.id }),
             )?;
-            Ok(order.item_id)
+            Ok(order)
         })?;
-        let item = self.item_by_id(item_id)?;
+        let item = self.item_by_id(order.item_id)?;
+        if self.group_open(&order, &item)? {
+            return Ok(json!({
+                "status": "asked",
+                "item": item.key,
+                "decision_id": Value::Null,
+                "step": item.step,
+                "still_out": self.group_waits_on(item.id, &order.step)?,
+                "rule": "Stop here. Your question goes to the person once the others in this step's group have answered, and your part comes back to a worker with their answer.",
+            }));
+        }
         let decision: Option<String> = self
             .conn()
             .query_row(
                 "SELECT id FROM decisions WHERE item_id = ?1 AND state IN ('pending', 'relayed')
                  ORDER BY created_at DESC LIMIT 1",
-                [item_id],
+                [item.id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2394,6 +2671,14 @@ impl Engine {
             "step": item.step,
             "rule": "Stop here. The person answers, and the item comes back to a worker with their answer.",
         }))
+    }
+
+    /// Whether `order` is one of a group whose other members are still out.
+    fn group_open(&self, order: &Order, item: &Item) -> Result<bool> {
+        Ok(order.member.is_some()
+            && item.state == "open"
+            && item.step.as_deref() == Some(order.step.as_str())
+            && !self.group_waits_on(item.id, &order.step)?.is_empty())
     }
 
     /// `heartbeat`: renews the lease. Optional; leases measure silence.
@@ -2573,6 +2858,29 @@ impl Engine {
     }
 }
 
+/// The role of the worker on a step, or on one member of a group step.
+fn role_in(ir: &crate::engine::ItemRules, step: &str, member: Option<&str>) -> String {
+    ir.pipeline
+        .step(step)
+        .and_then(|s| s.for_worker(member))
+        .and_then(|s| s.role)
+        .unwrap_or_else(|| "implementer".into())
+}
+
+/// The orders a group step's workers hold, for `next`.
+fn running_json(orders: &[&Order], now: i64) -> Value {
+    orders
+        .iter()
+        .map(|o| {
+            json!({
+                "member": o.member,
+                "order": token(&o.token_id, o.generation),
+                "last_heard": ago(now, o.last_worker_call_at),
+            })
+        })
+        .collect()
+}
+
 fn lowercase_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -2654,6 +2962,10 @@ fn history_payload(kind: &str, mut payload: Value) -> Value {
     {
         o.remove("plan");
     }
+    // The plan as it is now has its own place in the brief.
+    if kind == "plan_approved" || payload["updated_plan"].is_string() {
+        payload["earlier"] = json!(true);
+    }
     if kind == "verify_failed"
         && let Some(checks) = payload["verification"]["checks"].as_array_mut()
     {
@@ -2674,9 +2986,19 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
     let p = &entry["payload"];
     let from = entry["from_step"].as_str();
     let result = entry["result"].as_str().unwrap_or_default();
+    let earlier = p["earlier"].as_bool() == Some(true);
     let mut lines: Vec<String> = Vec::new();
+    // What each member of a group step answered, under its own name.
+    let group = crate::groups::answers_text(p);
     match entry["kind"].as_str().unwrap_or_default() {
         "first_run" => lines.push(format!("This is the item's first step, {step}.")),
+        "changes_requested" if !group.is_empty() => {
+            lines.push(format!(
+                "The group at {} asked for changes. Make every change asked for below, whoever asked for it. Where two of them can't both be done, follow what the item and the person say, or call ask.",
+                from.unwrap_or("review")
+            ));
+            lines.extend(group);
+        }
         "changes_requested" => {
             lines.push(format!(
                 "The reviewer at {} asked for changes:",
@@ -2966,9 +3288,10 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             }
         }
         "plan_approved" => {
-            lines.push(
-                "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
-            );
+            lines.push(match earlier {
+                true => "The person approved the plan for this item.".to_string(),
+                false => "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
+            });
             if let Some(a) = p["answer"].as_str().filter(|a| !a.trim().is_empty()) {
                 lines.push(format!("The person added: {}", a.trim()));
             }
@@ -2999,11 +3322,14 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 Some(f) => lines.push(format!("{f} finished with `{result}`.")),
                 None => lines.push(format!("The item arrived here with `{result}`.")),
             }
-            for k in ["summary", "comment", "why", "notes"] {
-                if let Some(s) = p[k].as_str() {
-                    lines.push(s.to_string());
+            if group.is_empty() {
+                for k in ["summary", "comment", "why", "notes"] {
+                    if let Some(s) = p[k].as_str() {
+                        lines.push(s.to_string());
+                    }
                 }
             }
+            lines.extend(group);
             let v = &p["verification"];
             if let Some(s) = v["summary"].as_str() {
                 lines.push(s.to_string());
@@ -3030,6 +3356,12 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
         }
+    }
+    if p["updated_plan"].is_string() {
+        lines.push(match earlier {
+            true => "The main agent updated the item's plan from this.".to_string(),
+            false => "The main agent updated the item's plan from this, and the plan in this brief is the updated one. Bring the work in line with it.".to_string(),
+        });
     }
     if attempt > 1 {
         match max {

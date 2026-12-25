@@ -377,7 +377,9 @@ fn read_items(store: &Store, first_repo: Option<&str>) -> Result<Vec<ItemStats>>
     }
 
     // Tries and review rounds, and how many changes each review asked for.
-    // Several verdicts on one entry into a step are one round.
+    // Several verdicts on one entry into a step, as a group's members give,
+    // are one round. An answer a group kept from an earlier visit was never
+    // leased (generation 0) and says nothing new.
     let mut reviewed: HashSet<i64> = HashSet::new();
     let mut asked_for: HashMap<String, usize> = HashMap::new();
     let mut pipelines: HashMap<(i64, String), Option<Pipeline>> = HashMap::new();
@@ -385,7 +387,7 @@ fn read_items(store: &Store, first_repo: Option<&str>) -> Result<Vec<ItemStats>>
         let mut stmt = tx.prepare(
             "SELECT o.token_id, o.item_id, o.step, o.state, o.result, o.answer,
                     (SELECT COUNT(*) FROM leases l WHERE l.order_id = o.id AND l.counts_as_attempt = 1),
-                    COALESCE(o.entry_id, -o.id)
+                    COALESCE(o.entry_id, -o.id), o.generation
              FROM orders o ORDER BY o.id",
         )?;
         let mut rows = stmt.query([])?;
@@ -425,7 +427,9 @@ fn read_items(store: &Store, first_repo: Option<&str>) -> Result<Vec<ItemStats>>
                     let silent: i64 = r.get(6)?;
                     (answered + usize::from(running) + silent.max(0) as usize, 0)
                 }
-                Work::Reviews if answered > 0 => (0, usize::from(reviewed.insert(r.get(7)?))),
+                Work::Reviews if answered > 0 && r.get::<_, i64>(8)? > 0 => {
+                    (0, usize::from(reviewed.insert(r.get(7)?)))
+                }
                 Work::Reviews => (0, 0),
                 Work::Other => (0, 0),
             };

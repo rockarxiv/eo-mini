@@ -293,23 +293,30 @@ pub struct Detail {
     pub decisions: Vec<PendingDecision>,
     pub jobs: Vec<JobView>,
     pub archives: Vec<String>,
-    /// The plan the person approved for the item, if its pipeline has a
-    /// plan step and they approved one.
+    /// The item's plan, if its pipeline has a plan step and the person
+    /// approved one: that plan, or the driver's update of it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<ApprovedPlan>,
+    pub plan: Option<ItemPlan>,
     /// The files attached to it, without their bytes.
     pub attachments: Vec<crate::attachments::AttachmentView>,
 }
 
-/// A plan the driver wrote and the person approved (the `plan` action).
+/// The plan an item is built to: the one the driver wrote and the person
+/// approved (the `plan` action), or the driver's update of it from what the
+/// person said later, which they haven't read. It has either `approved_at`
+/// or `updated_at`, never both.
 #[derive(Debug, Clone, Serialize)]
-pub struct ApprovedPlan {
+pub struct ItemPlan {
     pub text: String,
     pub summary: Option<String>,
-    pub approved_at: String,
-    /// The person's words when they approved it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// The person's words when they approved it, or the ones it was updated
+    /// from.
     pub quote: Option<String>,
-    /// What they added to the approval, for the implementer.
+    /// What they passed on to the worker with them.
     pub answer: Option<String>,
 }
 
@@ -409,6 +416,30 @@ fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 pub(crate) struct ItemRules {
     pub(crate) rules: Rules,
     pub(crate) pipeline: Pipeline,
+}
+
+impl ItemRules {
+    /// The project's own role behind `name`, in the item's rules; `None`
+    /// for a role EO Mini ships.
+    pub(crate) fn own_role(&self, name: &str) -> Option<crate::roles::Role> {
+        self.rules.roles().remove(name)
+    }
+
+    /// Whether `step` judges the change, so its `approved` binds what may
+    /// go out: the reviewer's steps, and those of a project's own role that
+    /// edits nothing and may answer `approved`.
+    pub(crate) fn reviews(&self, step: &pipeline::Step) -> bool {
+        let role = step.role.as_deref().unwrap_or_default();
+        role == "reviewer"
+            || (self
+                .own_role(role)
+                .is_some_and(|r| r.access != crate::roles::Access::Edit)
+                && step
+                    .action
+                    .as_deref()
+                    .and_then(|a| self.rules.actions().remove(a))
+                    .is_some_and(|a| a.results.iter().any(|r| r == "approved")))
+    }
 }
 
 impl Engine {
@@ -1171,6 +1202,10 @@ impl Engine {
             )?;
             return Ok(());
         }
+        // A group's member counts its own attempts; the others carry on.
+        if self.order_member(order_id)?.is_some() {
+            return self.count_member_attempt(&item, &step, order_id, why);
+        }
         let ir = self.item_rules(&item)?;
         let attempts = item.step_attempts + 1;
         let max = ir.pipeline.step(&step).and_then(max_attempts);
@@ -1561,42 +1596,14 @@ impl Engine {
                     self.recheck_allowed(&item, &step, payload["decision"].as_str())?;
                 }
                 let run = step.run.as_deref().unwrap_or_default();
-                let (name, version) = match scripts::parse_run(run) {
-                    Ok(ScriptRef::Shipped { name, version }) => (name, version),
-                    Ok(ScriptRef::Custom(name)) => {
-                        self.queue_custom(
-                            &item,
-                            &ir.rules,
-                            "script",
-                            &name,
-                            &step.id,
-                            Value::Null,
-                            None,
-                        )?;
-                        return Ok(());
-                    }
-                    Err(_) => bail!("{run} isn't a script this eom can run"),
-                };
-                let item = if result == "new_pr" {
+                let item = if result == "new_pr"
+                    && matches!(scripts::parse_run(run), Ok(ScriptRef::Shipped { .. }))
+                {
                     self.start_new_pr(&item)?
                 } else {
                     item
                 };
-                let mut input = self.script_input(&item, &ir.rules, Vec::new(), None)?;
-                let mut remote = self.remote_input(&item, &ir.rules)?;
-                if name == "publish" {
-                    remote.nonce = Some(self.outbox_nonce(item_id, "publish", &step.id)?);
-                }
-                input.remote = Some(remote);
-                self.queue_job(
-                    Some(item_id),
-                    "script",
-                    &name,
-                    version,
-                    &step.id,
-                    &input,
-                    None,
-                )?;
+                self.queue_script(&item, &ir, &step)?;
             }
             Some(Kind::Person) => {
                 // While the person decides, EO Mini keeps an eye on the PR, so
@@ -1683,6 +1690,7 @@ impl Engine {
                 )?;
                 self.event(Some(item_id), "order_opened", json!({ "step": step.id }))?;
             }
+            Some(Kind::Group) => self.open_group(&item, &step, from_kind, now)?,
             Some(Kind::Watch) => {
                 // Going back to waiting keeps what the watch has reported;
                 // give_up_after counts from the last activity or decision.
@@ -1707,6 +1715,43 @@ impl Engine {
                 bail!("{} steps aren't runnable in this eom yet", step.kind);
             }
         }
+        Ok(())
+    }
+
+    /// Queues a script step's script. Runs inside a transaction.
+    pub(crate) fn queue_script(&self, item: &Item, ir: &ItemRules, step: &Step) -> Result<()> {
+        let run = step.run.as_deref().unwrap_or_default();
+        let (name, version) = match scripts::parse_run(run) {
+            Ok(ScriptRef::Shipped { name, version }) => (name, version),
+            Ok(ScriptRef::Custom(name)) => {
+                self.queue_custom(
+                    item,
+                    &ir.rules,
+                    "script",
+                    &name,
+                    &step.id,
+                    Value::Null,
+                    None,
+                )?;
+                return Ok(());
+            }
+            Err(_) => bail!("{run} isn't a script this eom can run"),
+        };
+        let mut input = self.script_input(item, &ir.rules, Vec::new(), None)?;
+        let mut remote = self.remote_input(item, &ir.rules)?;
+        if name == "publish" {
+            remote.nonce = Some(self.outbox_nonce(item.id, "publish", &step.id)?);
+        }
+        input.remote = Some(remote);
+        self.queue_job(
+            Some(item.id),
+            "script",
+            &name,
+            version,
+            &step.id,
+            &input,
+            None,
+        )?;
         Ok(())
     }
 
@@ -1750,6 +1795,7 @@ impl Engine {
             if outcome == "success" {
                 input.expect_tip = item.last_verified_commit.clone();
             }
+            input.restore = self.unrestored(item.id)?;
             let step = item.step.clone().unwrap_or_default();
             self.queue_job(
                 Some(item.id),
@@ -1764,7 +1810,7 @@ impl Engine {
         Ok(())
     }
 
-    fn script_input(
+    pub(crate) fn script_input(
         &self,
         item: &Item,
         rules: &Rules,
@@ -1795,6 +1841,7 @@ impl Engine {
             verify: None,
             secrets: Default::default(),
             remote: None,
+            restore: None,
         })
     }
 
@@ -1861,6 +1908,7 @@ impl Engine {
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
+            earlier_project_ids: self.earlier_projects(item.id)?,
             nonce: None,
             allowed_findings: allowed,
             size_limit_mb: Some(config.verify.size_limit_mb),
@@ -1879,35 +1927,58 @@ impl Engine {
         crate::pr_description::reference(item.ticket.as_deref(), &item.key)
     }
 
-    /// The description for the item's new PR: what changed, why and how it
-    /// was tested, from its entries (see `pr_description`).
+    /// The description for the item's new PR: the repository's own template
+    /// as the reviewer filled it in (see `pr_template`), or else what
+    /// changed, why and how it was tested, from its entries (see
+    /// `pr_description`).
     fn pr_description(&self, item: &Item) -> Result<String> {
+        let payloads = self.entry_payloads(item.id)?;
+        if let Some(filled) = crate::pr_template::filled(&payloads) {
+            return Ok(filled);
+        }
+        Ok(self.describe(item, &item.body, &payloads))
+    }
+
+    /// What EO Mini recorded of the item's work, without the item's own
+    /// text, for the reviewer who fills in the repository's template.
+    pub(crate) fn recorded_work(&self, item: &Item) -> Result<String> {
+        Ok(self.describe(item, "", &self.entry_payloads(item.id)?))
+    }
+
+    fn describe(&self, item: &Item, body: &str, payloads: &[Value]) -> String {
+        crate::pr_description::describe(
+            &item.title,
+            body,
+            Self::reference(item),
+            item.last_verified_commit.as_deref(),
+            payloads,
+        )
+    }
+
+    /// The payloads of the item's entries, oldest first.
+    fn entry_payloads(&self, item_id: i64) -> Result<Vec<Value>> {
         let mut stmt = self
             .conn()
             .prepare("SELECT payload FROM entries WHERE item_id = ?1 ORDER BY id")?;
-        let payloads: Vec<Value> = stmt
-            .query_map([item.id], |r| r.get::<_, String>(0))?
+        Ok(stmt
+            .query_map([item_id], |r| r.get::<_, String>(0))?
             .filter_map(|p| p.ok())
             .map(|p| serde_json::from_str(&p).unwrap_or(Value::Null))
-            .collect();
-        Ok(crate::pr_description::describe(
-            &item.title,
-            &item.body,
-            Self::reference(item),
-            item.last_verified_commit.as_deref(),
-            &payloads,
-        ))
+            .collect())
     }
 
     /// The reviewers the person chose at the item's own `reviewers` or
     /// `no_reviewers` decision, newest first: for a repository the registry
-    /// can't keep them for.
+    /// can't keep them for. One chosen on the computer an item was imported
+    /// from was that computer's choice.
     fn reviewers_decided(&self, item_id: i64) -> Result<Option<Vec<String>>> {
         let row: Option<(String, Option<String>)> = self
             .conn()
             .query_row(
                 "SELECT result, answer FROM decisions
                  WHERE item_id = ?1 AND state = 'decided' AND result IN ('reviewers', 'no_reviewers')
+                   AND decided_at > COALESCE((SELECT MAX(at) FROM events
+                        WHERE item_id = ?1 AND kind = 'item_imported'), 0)
                  ORDER BY decided_at DESC, rowid DESC LIMIT 1",
                 [item_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1969,7 +2040,13 @@ impl Engine {
     }
 
     /// Runs the watch step's check script at `at`.
-    fn queue_watch(&self, item: &Item, rules: &Rules, step: &Step, at: Option<i64>) -> Result<()> {
+    pub(crate) fn queue_watch(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        step: &Step,
+        at: Option<i64>,
+    ) -> Result<()> {
         let run = step.run.as_deref().unwrap_or_default();
         let watch_state = self
             .conn()
@@ -2095,7 +2172,13 @@ impl Engine {
     }
 
     /// Reads the PR's state at `at` while the item waits at person step `step`.
-    fn queue_pr_check(&self, item: &Item, rules: &Rules, step: &str, at: i64) -> Result<()> {
+    pub(crate) fn queue_pr_check(
+        &self,
+        item: &Item,
+        rules: &Rules,
+        step: &str,
+        at: i64,
+    ) -> Result<()> {
         let mut input = self.script_input(item, rules, Vec::new(), None)?;
         input.remote = Some(self.remote_input(item, rules)?);
         self.cancel_queued(item.id, "check")?;
@@ -2231,17 +2314,7 @@ impl Engine {
     /// brought it there is one (a `planned` answer from the `plan` action):
     /// its text and summary.
     fn driver_plan_at(&self, item_id: i64, step: &str) -> Result<Option<Value>> {
-        let latest: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT payload FROM entries WHERE item_id = ?1 AND step = ?2 ORDER BY id DESC LIMIT 1",
-                params![item_id, step],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let latest = latest
-            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
-            .unwrap_or(Value::Null);
+        let latest = self.latest_payload(item_id, step)?;
         if latest["result"].as_str() != Some("planned") {
             return Ok(None);
         }
@@ -2254,13 +2327,103 @@ impl Engine {
         })))
     }
 
-    /// The plan the person last approved for the item, kept as the entry
-    /// their approval made: its text, summary, when, and their words.
-    pub fn approved_plan(&self, item_id: i64) -> Result<Option<ApprovedPlan>> {
+    /// What came with the item when it last reached `step`.
+    fn latest_payload(&self, item_id: i64, step: &str) -> Result<Value> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT payload FROM entries WHERE item_id = ?1 AND step = ?2 ORDER BY id DESC LIMIT 1",
+                params![item_id, step],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or(Value::Null))
+    }
+
+    /// Whether the person's `result` at `step` sends the item to a worker,
+    /// who then builds to its plan.
+    fn goes_to_worker(&self, item: &Item, step: &str, result: &str) -> Result<bool> {
+        let ir = self.item_rules(item)?;
+        let target = match ir.pipeline.step(step).and_then(|s| s.routes.get(result)) {
+            Some(t) if t == pipeline::RETURN => item.return_step.as_ref(),
+            t => t,
+        };
+        Ok(target
+            .and_then(|t| ir.pipeline.step(t))
+            .is_some_and(|s| match s.kind() {
+                Some(Kind::Agent) => s.role.as_deref() != Some(pipeline::DRIVER_ROLE),
+                kind => kind == Some(Kind::Group),
+            }))
+    }
+
+    /// Whether the driver may update the item's plan with the person's
+    /// decision at `step`: the item has a plan, the step isn't the plan's own
+    /// approval, and one of `results` sends the item to a worker.
+    pub(crate) fn plan_may_change(
+        &self,
+        item: &Item,
+        step: &str,
+        results: &[String],
+    ) -> Result<bool> {
+        if self.item_plan(item.id)?.is_none() || self.driver_plan_at(item.id, step)?.is_some() {
+            return Ok(false);
+        }
+        for r in results {
+            if self.goes_to_worker(item, step, r)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refuses an updated plan that has nothing to update, no worker to go
+    /// to, or no words of the person's behind it.
+    fn check_updated_plan(
+        &self,
+        item: &Item,
+        step: &str,
+        result: &str,
+        answer: Option<&str>,
+    ) -> Result<()> {
+        if self.driver_plan_at(item.id, step)?.is_some() {
+            bail!(
+                "the person is deciding on the plan itself at {step}, so leave updated_plan out; `revise` with what they want changed brings it back to you"
+            );
+        }
+        if self.item_plan(item.id)?.is_none() {
+            bail!(
+                "{} has no approved plan, so there's none to update; leave updated_plan out. The person's answer reaches the worker without it",
+                item.key
+            );
+        }
+        if !self.goes_to_worker(item, step, result)? {
+            bail!(
+                "`{result}` doesn't send {} to a worker, so leave updated_plan out",
+                item.key
+            );
+        }
+        // A change the planner worked out from PR comments carries its own
+        // words; anything else needs the person's.
+        if answer.is_none_or(|a| a.trim().is_empty())
+            && self.latest_payload(item.id, step)?["result"] != "planned_change"
+        {
+            bail!(
+                "updated_plan follows what the person said to change, so give their instructions as the answer, or leave it out"
+            );
+        }
+        Ok(())
+    }
+
+    /// The item's plan: the one the person last approved, kept as the entry
+    /// their approval made, or the driver's later update of it, kept with the
+    /// decision whose words it was updated from.
+    pub fn item_plan(&self, item_id: i64) -> Result<Option<ItemPlan>> {
         let row: Option<(String, i64)> = self
             .conn()
             .query_row(
-                "SELECT payload, created_at FROM entries WHERE item_id = ?1 AND kind = 'plan_approved'
+                "SELECT payload, created_at FROM entries WHERE item_id = ?1
+                 AND (kind = 'plan_approved' OR json_extract(payload, '$.updated_plan') IS NOT NULL)
                  ORDER BY id DESC LIMIT 1",
                 [item_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -2270,8 +2433,14 @@ impl Engine {
             return Ok(None);
         };
         let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        let Some(text) = p["plan"]["text"].as_str() else {
+        let updated = p["updated_plan"].as_str();
+        let Some(text) = updated.or(p["plan"]["text"].as_str()) else {
             return Ok(None);
+        };
+        let at = crate::ids::format_ms(at);
+        let (approved_at, updated_at) = match updated {
+            Some(_) => (None, Some(at)),
+            None => (Some(at), None),
         };
         let quote: Option<String> = match p["decision"].as_str() {
             Some(d) => self
@@ -2283,10 +2452,15 @@ impl Engine {
                 .flatten(),
             None => None,
         };
-        Ok(Some(ApprovedPlan {
+        Ok(Some(ItemPlan {
             text: text.to_string(),
-            summary: p["plan"]["summary"].as_str().map(str::to_string),
-            approved_at: crate::ids::format_ms(at),
+            // The approved plan's summary may not fit its update.
+            summary: match updated {
+                Some(_) => None,
+                None => p["plan"]["summary"].as_str().map(str::to_string),
+            },
+            approved_at,
+            updated_at,
             quote,
             answer: p["answer"]
                 .as_str()
@@ -2461,7 +2635,7 @@ impl Engine {
     /// and checks the commit the worktree holds (after an allowed finding).
     /// `then` is the result to route by once the checks pass, for a script
     /// step's commit (a `sync` merge), which has no worker's order.
-    fn queue_verify_with(
+    pub(crate) fn queue_verify_with(
         &self,
         item: &Item,
         order_id: Option<i64>,
@@ -2544,7 +2718,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn queue_job(
+    pub(crate) fn queue_job(
         &self,
         item_id: Option<i64>,
         kind: &str,
@@ -3047,6 +3221,24 @@ impl Engine {
         driver: Option<&str>,
         shown: Option<&str>,
     ) -> Result<Decided> {
+        self.decide_with_plan(id, result, answer, channel, quote, driver, shown, None)
+    }
+
+    /// The same, with the item's plan as the driver updated it from what the
+    /// person said. It replaces the plan they approved in every later brief,
+    /// marked as an update they haven't read, and isn't put to them again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_plan(
+        &self,
+        id: &str,
+        result: &str,
+        answer: Option<&str>,
+        channel: &str,
+        quote: Option<&str>,
+        driver: Option<&str>,
+        shown: Option<&str>,
+        updated_plan: Option<&str>,
+    ) -> Result<Decided> {
         let row: Option<(i64, String, String, String, Option<String>)> = self
             .conn()
             .query_row(
@@ -3058,6 +3250,12 @@ impl Engine {
         let Some((item_id, step, results, state, worker_question)) = row else {
             bail!("there's no decision {id}; `eom status` lists the ones waiting");
         };
+        if self.exported_at(item_id)?.is_some() {
+            let key = self.item_by_id(item_id)?.key;
+            bail!(
+                "{key} was exported, so its question is answered where it was imported. To answer it here after all, take the item back first (item_resume with take_back)"
+            );
+        }
         let results: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
         match state.as_str() {
             "pending" | "relayed" => {}
@@ -3077,6 +3275,10 @@ impl Engine {
             bail!(
                 "`revise` sends the plan back to be changed, so give what the person wants changed as the answer"
             );
+        }
+        let updated_plan = updated_plan.map(str::trim).filter(|p| !p.is_empty());
+        if updated_plan.is_some() {
+            self.check_updated_plan(&self.item_by_id(item_id)?, &step, result, answer)?;
         }
         match result {
             "reviewers" => {
@@ -3147,7 +3349,7 @@ impl Engine {
                     payload["plan"] = plan;
                 } else if let Some(p) = item_plan.filter(|_| matches!(kind, "plan_approved" | "plan_changes")) {
                     // An approved plan is kept as this entry: every later
-                    // brief on the item shows it (`Engine::approved_plan`).
+                    // brief on the item shows it (`Engine::item_plan`).
                     payload["plan"] = p;
                     if kind == "plan_approved" {
                         self.event(
@@ -3156,6 +3358,16 @@ impl Engine {
                             json!({ "decision": id, "quote": quote }),
                         )?;
                     }
+                }
+                if let Some(text) = updated_plan {
+                    // Kept as this entry, as an approved plan is, with the
+                    // decision that has the person's words (`Engine::item_plan`).
+                    payload["updated_plan"] = json!(text);
+                    self.event(
+                        Some(item_id),
+                        "plan_updated",
+                        json!({ "decision": id, "quote": quote }),
+                    )?;
                 }
                 self.route(item_id, &step, result, kind, payload)?;
             }
@@ -3190,7 +3402,10 @@ impl Engine {
             });
         }
         if item.paused_at.is_some() {
-            return Ok("you: it's paused; resume it to carry on".to_string());
+            return Ok(match self.exported_at(item.id)? {
+                Some(_) => crate::transfer::EXPORTED_WAITS.to_string(),
+                None => "you: it's paused; resume it to carry on".to_string(),
+            });
         }
         if item.parked {
             return Ok("you: it has no route for its last result; see `eom log`".to_string());
@@ -3241,7 +3456,7 @@ impl Engine {
             }
             Err(_) => Vec::new(),
         };
-        let plan = self.approved_plan(item.id)?;
+        let plan = self.item_plan(item.id)?;
         Ok(Detail {
             waiting_on: self.waiting_on(&item)?,
             attachments: self.attachments(item.id)?,
@@ -3758,6 +3973,16 @@ impl Engine {
                 && let Some(item_id) = job.item_id
             {
                 self.finish_check(item_id, &step, &result, &entry)?;
+            }
+            if job.kind == crate::transfer::RESTORE_JOB
+                && let Some(item_id) = job.item_id
+            {
+                self.finish_restore(
+                    job,
+                    item_id,
+                    result == pipeline::FAILED,
+                    comment.as_deref(),
+                )?;
             }
             if job.kind == "script"
                 && let Some(item_id) = job.item_id
@@ -4417,9 +4642,15 @@ impl Engine {
         // A paused item's jobs wait for its resume; its cleanup doesn't, so
         // a cancelled item still cleans up.
         let paused = self.paused_items()?;
+        // An imported item's worktree comes before anything that needs it.
+        let restoring = self.restoring_items()?;
         let due: Vec<Job> = due
             .into_iter()
             .filter(|j| !(j.kind == "cleanup" && j.item_id.is_some_and(|i| busy.contains(&i))))
+            .filter(|j| {
+                matches!(j.kind.as_str(), "cleanup" | crate::transfer::RESTORE_JOB)
+                    || j.item_id.is_none_or(|i| !restoring.contains(&i))
+            })
             .filter(|j| j.kind == "cleanup" || j.item_id.is_none_or(|i| !paused.contains(&i)))
             .collect();
         if due.is_empty() {
@@ -4509,7 +4740,7 @@ fn person_step(p: &Pipeline) -> Option<String> {
 /// script it runs is there to run. `item_create`, `item_preview` and a
 /// blocked item's new snapshot all check through this.
 #[allow(clippy::type_complexity)]
-fn check_pipeline(
+pub(crate) fn check_pipeline(
     rules: &Rules,
     config: &ProjectConfig,
     name: &str,
@@ -4518,10 +4749,12 @@ fn check_pipeline(
 ) -> Result<(Result<Pipeline>, Vec<validate::Finding>, Result<()>)> {
     let actions = rules.actions();
     let custom = rules.custom_manifests();
+    let roles = rules.roles();
     let vctx = validate::Context {
         actions: &actions,
         project: Some(config),
         scripts: &custom,
+        roles: &roles,
     };
     let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
     let findings = validate::validate_pipeline(&file, src, &vctx);
@@ -4773,7 +5006,7 @@ fn untrusted_tag(text: &str) -> String {
 /// or the default for agent steps.
 pub(crate) fn max_attempts(step: &Step) -> Option<u32> {
     step.max_attempts.or(match step.kind() {
-        Some(Kind::Agent) => Some(pipeline::DEFAULT_MAX_ATTEMPTS),
+        Some(Kind::Agent | Kind::Group) => Some(pipeline::DEFAULT_MAX_ATTEMPTS),
         _ => None,
     })
 }

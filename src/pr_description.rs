@@ -1,7 +1,8 @@
 //! The description of the pull request EO Mini opens for an item: what
 //! changed, why, and how it was tested, from what the item's workers and
 //! checks recorded, rather than the item's raw text (which goes last, folded
-//! away). `eom:publish` adds its own footer and marker after it. The PR's
+//! away). A repository with its own pull request template gets that one
+//! instead, filled in by the reviewer (`pr_template`). `eom:publish` adds its own footer and marker after it. The PR's
 //! title starts with the item's reference: its outside ticket when it has
 //! one, else EO Mini's own key.
 
@@ -154,16 +155,26 @@ pub fn describe(
         out.push_str(&quote(&piece(n)));
     }
 
-    let review = payloads
-        .iter()
-        .rev()
-        .find(|p| p["result"] == "approved" && p["summary"].is_string())
-        .and_then(|p| p["summary"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(r) = review {
-        out.push_str("\n## Review\n\nEO Mini's reviewer approved it:\n\n");
-        out.push_str(&quote(&piece(r)));
+    // The newest approval of each role that reviews: EO Mini's reviewer, and
+    // the project's own roles, whose answers name them.
+    let mut approvals: Vec<(&str, &str)> = Vec::new();
+    for p in payloads.iter().rev().filter(|p| p["result"] == "approved") {
+        // A group's summary holds each of its members' own, by name.
+        let role = match p["members"].is_array() {
+            true => "reviewers",
+            false => p["role"].as_str().unwrap_or("reviewer"),
+        };
+        let summary = p["summary"].as_str().map(str::trim).unwrap_or_default();
+        if !summary.is_empty() && !approvals.iter().any(|(r, _)| *r == role) {
+            approvals.push((role, summary));
+        }
+    }
+    if !approvals.is_empty() {
+        out.push_str("\n## Review\n");
+    }
+    for (role, summary) in approvals.iter().rev() {
+        out.push_str(&format!("\nEO Mini's {role} approved it:\n\n"));
+        out.push_str(&quote(&piece(summary)));
     }
 
     if !body.trim().is_empty() {
@@ -232,6 +243,28 @@ mod tests {
         assert_eq!(
             describe("Title", "  The body.\n", "APP-1", None, &[]),
             "The body."
+        );
+    }
+
+    #[test]
+    fn each_role_that_approved_is_named_once_with_its_newest_words() {
+        let payloads = vec![
+            implemented("Add a greeting", "abc123abc123abc123", None),
+            json!({ "result": "approved", "summary": "First look." }),
+            json!({ "result": "approved", "role": "security-reviewer", "summary": "No new input." }),
+            json!({ "result": "approved", "summary": "Second look." }),
+            json!({ "result": "approved", "role": "security-reviewer", "summary": "Still none." }),
+        ];
+        let d = describe("Add a greeting", "", "APP-1", None, &payloads);
+        assert!(
+            d.contains(
+                "## Review\n\nEO Mini's reviewer approved it:\n\n> Second look.\n\nEO Mini's security-reviewer approved it:\n\n> Still none."
+            ),
+            "{d}"
+        );
+        assert!(
+            !d.contains("First look") && !d.contains("No new input"),
+            "{d}"
         );
     }
 

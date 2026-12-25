@@ -14,6 +14,7 @@ use crate::actions::{self, Action};
 use crate::custom;
 use crate::pipeline::{self, Kind, Pipeline, RETURN, Step};
 use crate::project::{self, ProjectConfig};
+use crate::roles::{self, Access, Roles};
 use crate::scripts::{self, ScriptRef, Use};
 use crate::templates;
 
@@ -87,6 +88,8 @@ pub struct Context<'a> {
     pub project: Option<&'a ProjectConfig>,
     /// The project's own scripts in `eom/scripts/`, by name.
     pub scripts: &'a BTreeMap<String, custom::Manifest>,
+    /// The project's own worker roles in `eom/roles/`, by name.
+    pub roles: &'a Roles,
 }
 
 struct Out {
@@ -288,6 +291,7 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
 
         let results = match kind {
             Kind::Agent => agent_results(s, ctx, out),
+            Kind::Group => group_results(s, ctx, out),
             Kind::Script | Kind::Watch => script_results(s, kind, ctx, out),
             Kind::Person => person_results(s, out),
             Kind::Done => {
@@ -409,6 +413,27 @@ fn check_pipeline(p: &Pipeline, ctx: &Context, out: &mut Out) {
                             ),
                         );
                 }
+                // A role of the project's own gets it only without a shell
+                // or editing tools, like the planner.
+                let to = index.get(t.as_str()).map(|&i| &p.steps[i]);
+                let named = to.into_iter().flat_map(|s| {
+                    let members = s.members().iter().map(|m| m.role.as_deref());
+                    members.chain([s.role.as_deref()]).flatten()
+                });
+                for role in named
+                    .filter_map(|r| ctx.roles.get(r))
+                    .filter(|r| r.access != Access::Read)
+                {
+                    out.error(
+                        step,
+                        "outside-text-role",
+                        format!(
+                            "`{r}` carries other people's comments, and `{t}` hands them to the role `{}`, which has `access: {}`. Only a role that can't run or edit anything may read them first: the `planner`, or one with `access: read`",
+                            role.name,
+                            role.access.name()
+                        ),
+                    );
+                }
             }
         }
     }
@@ -457,14 +482,37 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
     let mut r = Results::new();
     match s.role.as_deref() {
         None => out.error(step, "missing-field", "an agent step needs a `role`".into()),
-        Some(role) if !pipeline::ROLES.contains(&role) => out.error(
-            step,
-            "unknown-role",
-            format!(
-                "`{role}` isn't a role EO Mini has a worker for; use one of {}",
-                list(pipeline::ROLES)
+        Some(role) if !pipeline::ROLES.contains(&role) => match ctx.roles.get(role) {
+            None => out.error(
+                step,
+                "unknown-role",
+                format!(
+                    "`{role}` isn't a role EO Mini has a worker for; use one of {}, or define it in eom/roles/{role}.yaml (if that file is there, it has a problem of its own)",
+                    list(
+                        pipeline::ROLES
+                            .iter()
+                            .copied()
+                            .chain(ctx.roles.keys().map(String::as_str))
+                    )
+                ),
             ),
-        ),
+            Some(r) if r.access != Access::Edit && s.verify.is_some() => out.error(
+                step,
+                "role-verify",
+                format!(
+                    "the role `{role}` has `access: {}`, so it leaves nothing to commit or check, and its step can't have `verify:`",
+                    r.access.name()
+                ),
+            ),
+            Some(r) if r.access == Access::Edit && s.verify.is_none() => out.warn(
+                step,
+                "role-edits-unchecked",
+                format!(
+                    "the role `{role}` edits files, but the step has no `verify:`, so EO Mini neither commits its work nor checks it; add at least `verify: [commit]`"
+                ),
+            ),
+            Some(_) => {}
+        },
         Some(pipeline::DRIVER_ROLE) if s.verify.is_some() => out.error(
             step,
             "driver-step-verify",
@@ -532,6 +580,183 @@ fn agent_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
         r.require(pipeline::FAILED, "a sealed run can end without submitting");
     }
     // A step that may become sealed can route `failed` ahead of time.
+    r.allow(pipeline::FAILED);
+    r.allow(pipeline::CYCLES_EXHAUSTED);
+    r
+}
+
+/// A group step: its members, each an agent with a role and an action of its
+/// own, and how their results become the step's one result.
+fn group_results(s: &Step, ctx: &Context, out: &mut Out) -> Results {
+    let step = Some(s.id.as_str());
+    let mut r = Results::new();
+    let members = s.members();
+    if s.members.is_none() {
+        out.error(
+            step,
+            "missing-field",
+            "a group step needs `members:`, the agents that run at the same time".into(),
+        );
+    } else if !pipeline::GROUP_SIZE.contains(&members.len()) {
+        out.error(
+            step,
+            "group-size",
+            format!(
+                "a group has {} to {} members, and this one has {}; for one agent, use an agent step",
+                pipeline::GROUP_SIZE.start(),
+                pipeline::GROUP_SIZE.end(),
+                members.len()
+            ),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut given: BTreeSet<&str> = BTreeSet::new();
+    for m in members {
+        let id = &m.id;
+        if !pipeline::valid_name(id) {
+            out.error(
+                step,
+                "bad-member-id",
+                format!("the member id `{id}` uses more than lower-case letters, digits, `-` and `_`, starting with a letter or digit"),
+            );
+        }
+        if !seen.insert(id.as_str()) {
+            out.error(
+                step,
+                "duplicate-member",
+                format!("two members are called `{id}`"),
+            );
+        }
+        match m.role.as_deref() {
+            None => out.error(
+                step,
+                "missing-field",
+                format!("the member `{id}` needs a `role`"),
+            ),
+            Some(role) if pipeline::GROUP_ROLES.contains(&role) => {}
+            Some(role) if ctx.roles.get(role).is_some_and(|r| r.access != Access::Edit) => {}
+            Some(role) if pipeline::ROLES.contains(&role) || ctx.roles.contains_key(role) => out
+                .error(
+                    step,
+                    "group-role",
+                    format!(
+                        "the member `{id}` can't be the {role}: a group's agents run at the same time on one worktree, so they only read; use one of {}, or a role in eom/roles/ with `access: read` or `run`",
+                        list(pipeline::GROUP_ROLES)
+                    ),
+                ),
+            Some(role) => out.error(
+                step,
+                "unknown-role",
+                format!(
+                    "`{role}`, the role of the member `{id}`, isn't one EO Mini has a worker for; use one of {}, or define it in eom/roles/{role}.yaml (if that file is there, it has a problem of its own)",
+                    list(
+                        pipeline::GROUP_ROLES
+                            .iter()
+                            .copied()
+                            .chain(ctx.roles.keys().map(String::as_str))
+                    )
+                ),
+            ),
+        }
+        let Some(name) = m.action.as_deref() else {
+            out.error(
+                step,
+                "missing-field",
+                format!("the member `{id}` needs an `action`"),
+            );
+            continue;
+        };
+        let Some(a) = ctx.actions.get(name) else {
+            out.error(
+                step,
+                "unknown-action",
+                format!(
+                    "there's no action `{name}`, which the member `{id}` asks for; add eom/actions/{name}.yaml or use a shipped one"
+                ),
+            );
+            continue;
+        };
+        if let Some(plan) = a
+            .results
+            .iter()
+            .find(|x| pipeline::PLAN_RESULTS.contains(&x.as_str()))
+        {
+            out.error(
+                step,
+                "group-plan",
+                format!(
+                    "the member `{id}` can answer `{plan}`, a plan for the person to approve; they approve one plan at a time, so plan in an agent step of its own"
+                ),
+            );
+        }
+        for res in &a.results {
+            given.insert(res);
+            r.require(res, format!("the member `{id}` can answer it"));
+        }
+    }
+
+    // How different results become one.
+    let mut listed = BTreeSet::new();
+    for p in s.precedence.iter().flatten() {
+        if !listed.insert(p.as_str()) {
+            out.error(
+                step,
+                "group-precedence",
+                format!("`precedence` lists `{p}` twice"),
+            );
+        } else if !given.contains(p.as_str()) {
+            out.error(
+                step,
+                "group-precedence",
+                format!(
+                    "`precedence` lists `{p}`, which no member can answer; they can answer {}",
+                    list(&given)
+                ),
+            );
+        }
+    }
+    let review = [pipeline::APPROVED, pipeline::CHANGES_REQUESTED];
+    match &s.precedence {
+        Some(p) => {
+            let missing: Vec<&str> = given.difference(&listed).copied().collect();
+            if !missing.is_empty() {
+                out.error(
+                    step,
+                    "group-precedence",
+                    format!("`precedence` leaves out {}", list(missing)),
+                );
+            }
+            // An approval lets the change go out, so one member's can't
+            // stand for the rest.
+            if p.iter().any(|x| x == pipeline::APPROVED)
+                && p.last().is_some_and(|x| x != pipeline::APPROVED)
+            {
+                out.error(
+                    step,
+                    "group-precedence",
+                    "`approved` comes last in `precedence`, so the group approves only when every member does".into(),
+                );
+            }
+        }
+        None if given.len() > 1 && !given.iter().all(|g| review.contains(g)) => out.error(
+            step,
+            "group-precedence",
+            format!(
+                "the members can answer {}, so say which wins when they differ: `precedence:` with each of them, the one that wins first",
+                list(&given)
+            ),
+        ),
+        None => {}
+    }
+    r.require(pipeline::NEEDS_INPUT, "any worker can ask");
+    r.require(
+        pipeline::ATTEMPTS_EXHAUSTED,
+        format!(
+            "each member has `max_attempts`, {} unless set",
+            s.max_attempts.unwrap_or(pipeline::DEFAULT_MAX_ATTEMPTS)
+        ),
+    );
+    // As on an agent step, so turning one into a group keeps its routes.
     r.allow(pipeline::FAILED);
     r.allow(pipeline::CYCLES_EXHAUSTED);
     r
@@ -970,8 +1195,43 @@ pub fn validate_allowed_findings(file: &str, src: &str) -> Vec<Finding> {
     out.findings
 }
 
-/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text.
+/// Validates one role file's text. Returns the role when it could be read.
+pub fn validate_role(file: &str, src: &str, name: &str) -> (Option<roles::Role>, Vec<Finding>) {
+    let mut out = Out::new(file);
+    match roles::Role::parse(src) {
+        Err(e) => {
+            out.error(
+                None,
+                "role-parse",
+                format!(
+                    "can't read this role: {e}. `access` is one of {}",
+                    list(Access::ALL)
+                ),
+            );
+            (None, out.findings)
+        }
+        Ok(r) => {
+            for (code, message) in roles::problems(name, &r) {
+                out.error(None, code, message);
+            }
+            (Some(r), out.findings)
+        }
+    }
+}
+
+/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text, for a project
+/// with no roles of its own.
 pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>, Vec<Finding>) {
+    validate_settings(file, src, &Roles::new())
+}
+
+/// Validates `eom/repo.yaml`'s or `eom/project.yaml`'s text, for a project
+/// with these roles of its own.
+pub fn validate_settings(
+    file: &str,
+    src: &str,
+    roles: &Roles,
+) -> (Option<ProjectConfig>, Vec<Finding>) {
     let mut out = Out::new(file);
     let c = match ProjectConfig::parse(src) {
         Ok(c) => c,
@@ -1025,11 +1285,11 @@ pub fn validate_project_config(file: &str, src: &str) -> (Option<ProjectConfig>,
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }
-    for role in crate::agents::custom_roles(&c.agents) {
+    for role in crate::agents::unknown_roles(&c.agents, roles) {
         out.warn(
             None,
             "agent-extras-role",
-            format!("EO Mini ships no agent for the role `{role}` in `agents`: its workers are general agents that already have every skill and MCP server the session has, and only their briefs list these"),
+            format!("there's no role `{role}`, so what `agents` gives it reaches no worker: EO Mini doesn't ship it, and no usable eom/roles/{role}.yaml defines it"),
         );
     }
     for (name, paths) in [
@@ -1197,9 +1457,32 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         .map(|n| eom_dir.join(n))
         .find(|f| f.is_file())
         .unwrap_or_else(|| eom_dir.join("project.yaml"));
+    let mut own_roles = Roles::new();
+    for file in yaml_files(&eom_dir.join(roles::DIR)) {
+        let name = stem(&file);
+        let shown = show(&file);
+        let findings = match fs::read_to_string(&file) {
+            Ok(src) => {
+                let (r, f) = validate_role(&shown, &src, &name);
+                if let Some(r) = r
+                    && f.is_empty()
+                {
+                    own_roles.insert(name, r);
+                }
+                f
+            }
+            Err(e) => {
+                let mut out = Out::new(&shown);
+                out.error(None, "unreadable", format!("can't read the file: {e}"));
+                out.findings
+            }
+        };
+        report.extend(shown, findings);
+    }
+
     let config = match fs::read_to_string(&project_file) {
         Ok(src) => {
-            let (c, f) = validate_project_config(&show(&project_file), &src);
+            let (c, f) = validate_settings(&show(&project_file), &src, &own_roles);
             report.extend(show(&project_file), f);
             c
         }
@@ -1270,6 +1553,7 @@ pub fn validate_project_dir(eom_dir: &Path, display_root: &Path) -> Report {
         actions: &available,
         project: config.as_ref(),
         scripts: &scripts,
+        roles: &own_roles,
     };
     for file in &pipelines {
         match fs::read_to_string(file) {
@@ -1348,6 +1632,7 @@ pub fn validate_builtin() -> Report {
         actions: &available,
         project: None,
         scripts: &no_scripts,
+        roles: &Roles::new(),
     };
     for (file, src) in templates::PIPELINES {
         let shown = format!("templates/pipelines/{file}");
@@ -1392,7 +1677,14 @@ pub fn validate_files(files: &[PathBuf], ctx: &Context) -> Report {
             .file_name()
             .is_some_and(|n| n == "project.yaml" || n == "repo.yaml")
         {
-            let (_, f) = validate_project_config(&shown, &src);
+            let (_, f) = validate_settings(&shown, &src, ctx.roles);
+            report.extend(shown, f);
+        } else if path
+            .parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|d| d == roles::DIR)
+        {
+            let (_, f) = validate_role(&shown, &src, &stem(path));
             report.extend(shown, f);
         } else if path
             .parent()
