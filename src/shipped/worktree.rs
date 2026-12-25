@@ -12,7 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use super::{Input, Output, check_pointer, find_admin_dir, tail};
+use super::{Input, Output, RestoreInput, check_pointer, find_admin_dir, tail};
 use crate::git::Safe;
 
 pub fn run(input: &Input) -> Output {
@@ -108,6 +108,10 @@ fn create(input: &Input) -> Result<Output> {
         }
     }
 
+    if let Some(r) = &input.restore {
+        restore(input, r)?;
+    }
+
     let copied = copy_files(input)?;
 
     let mut setup = serde_json::Value::Null;
@@ -161,6 +165,37 @@ fn create(input: &Input) -> Result<Output> {
             "notes": notes,
         }),
     ))
+}
+
+/// Puts an imported item's worktree back in the state it was exported in:
+/// the files as they were, with nothing staged, and a merge that was in
+/// progress. Done once per import: a retry leaves the files alone.
+fn restore(input: &Input, r: &RestoreInput) -> Result<()> {
+    let path = &input.worktree;
+    let Some(admin) = find_admin_dir(&input.repo.common_dir, path) else {
+        bail!("git doesn't know the worktree at {}", path.display());
+    };
+    let note = admin.join("eom-restored");
+    if fs::read_to_string(&note).is_ok_and(|id| id == r.id) {
+        return Ok(());
+    }
+    let wt = Safe::worktree(&admin, path);
+    if let Some(c) = &r.uncommitted {
+        wt.run(&["read-tree", "--reset", "-u", c])
+            .and_then(|_| wt.run(&["reset", "--quiet"]))
+            .context("can't put the item's uncommitted files back")?;
+    }
+    if let Some(m) = &r.merge {
+        // As `git merge` leaves it on a conflict.
+        fs::write(admin.join("MERGE_HEAD"), format!("{}\n", m.head))?;
+        fs::write(admin.join("MERGE_MSG"), &m.message)?;
+        fs::write(admin.join("MERGE_MODE"), "no-ff")?;
+    }
+    fs::write(&note, &r.id)?;
+    for name in &r.refs {
+        let _ = wt.try_run(&["update-ref", "-d", name]);
+    }
+    Ok(())
 }
 
 /// From phase 2 a new branch starts from the base branch as the remote has

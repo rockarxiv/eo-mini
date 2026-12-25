@@ -317,12 +317,41 @@ const WORKER_BRIEF_RULES: &str = "Use only brief, item_detail, attachment_read, 
 
 const DRIVER_BRIEF_RULES: &str = "This step is yours, the driver's: do it in this session and start no subagent for it. Read the item's worktree, but edit, create and delete nothing there, and run no command that changes it. Use this token only with brief, item_detail, attachment_read, heartbeat, ask and submit. Submit once, when the step is done; then call next.";
 
-/// The approved plan as the `{{plan}}` placeholder gives it: a short
-/// section, or nothing when the item has none.
-fn plan_section(p: &crate::engine::ApprovedPlan) -> String {
+/// What a worker does with an updated plan where it and the person's words
+/// part ways.
+const UPDATED_PLAN_NOTE: &str =
+    "The person hasn't read this version, so where it and their own words differ, their words win.";
+
+/// The rule on the item's plan beside a brief whose action has no `{{plan}}`.
+const PLAN_RULE: &str = "Work to this plan; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.";
+
+/// What the driver may do to the item's plan while the person decides.
+const UPDATE_PLAN_RULE: &str = "This item has a plan (plan in item_detail). If what the person says here, or the change they approve, changes that plan, update it yourself before you call decide: write the whole plan again with their change in it and pass it as updated_plan, with their instructions as answer. Don't ask them to approve it again; tell them in a line what changed in it. Leave updated_plan out when the plan still holds, as for a small fix, and never change the plan on your own idea.";
+
+/// The item's plan as the `{{plan}}` placeholder gives it: a short section,
+/// or nothing when the item has none.
+fn plan_section(p: &crate::engine::ItemPlan) -> String {
+    let follow = "The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:";
+    if let Some(at) = &p.updated_at {
+        let mut out = format!(
+            "The plan for this item, as the main agent updated it ({at}) from what the person said after approving an earlier one. {UPDATED_PLAN_NOTE} {follow}\n\n{}",
+            p.text.trim()
+        );
+        let quote = p.quote.as_deref().map(str::trim).unwrap_or_default();
+        if !quote.is_empty() {
+            out.push_str(&format!("\n\nThe person's words: {quote}"));
+        }
+        if let Some(a) = p.answer.as_deref().map(str::trim)
+            && !quote.contains(a)
+        {
+            out.push_str(&format!("\n\nTheir instructions, as passed on: {a}"));
+        }
+        out.push('\n');
+        return out;
+    }
     let mut out = format!(
-        "The plan the person approved for this item ({}), before anything was built. The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:\n\n{}",
-        p.approved_at,
+        "The plan the person approved for this item ({}), before anything was built. Where they have said something different since, their later words win. {follow}\n\n{}",
+        p.approved_at.as_deref().unwrap_or_default(),
         p.text.trim()
     );
     if let Some(a) = &p.answer {
@@ -798,12 +827,13 @@ impl Engine {
     }
 
     fn owned_pending_decisions(&self, driver: &str) -> Result<Vec<Value>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT d.id, i.key, d.step, d.question, d.results, d.state, d.worker_question
              FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1
+             WHERE d.state IN ('pending', 'relayed') AND i.owner_driver_id = ?1 AND NOT {}
              ORDER BY d.created_at",
-        )?;
+            crate::transfer::EXPORTED
+        ))?;
         let rows = stmt.query_map([driver], |r| {
             let results: String = r.get(4)?;
             Ok(json!({
@@ -1044,12 +1074,16 @@ impl Engine {
         // A paused item gets no worker and no driver's judgment until the
         // person resumes it (src/pause.rs); its questions still go to them.
         let paused = self.paused_items()?;
+        // An imported item's worker waits for its worktree.
+        let restoring = self.restoring_items()?;
         let mut active = Vec::new();
         let mut working = Vec::new();
         for id in scope {
-            if opts.watcher || self.parked_at(*id)?.is_none() {
+            // An exported item's questions are asked where it goes on.
+            if self.exported_at(*id)?.is_none() && (opts.watcher || self.parked_at(*id)?.is_none())
+            {
                 active.push(id.to_string());
-                if !paused.contains(id) {
+                if !paused.contains(id) && !restoring.contains(id) {
                     working.push(id.to_string());
                 }
             }
@@ -1146,6 +1180,15 @@ impl Engine {
                 "{} In decide, pass as shown what you put to the person, in your own words.",
                 v["rule"].as_str().unwrap_or_default()
             ));
+            let choices: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
+            if let Some(step) = &item.step
+                && self.plan_may_change(&item, step, &choices)?
+            {
+                v["rule"] = json!(format!(
+                    "{} {UPDATE_PLAN_RULE}",
+                    v["rule"].as_str().unwrap_or_default()
+                ));
+            }
             // Kept with the decision, so a later look sees what was asked.
             self.conn().execute(
                 "UPDATE decisions SET relayed = ?1 WHERE id = ?2",
@@ -1190,9 +1233,14 @@ impl Engine {
                 key: key.clone(),
                 state: "paused",
                 fields: json!({ "paused_by": quote }),
-                rule: format!(
-                    "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
-                ),
+                rule: match self.exported_at(item_id)? {
+                    Some(at) => format!(
+                        "{key} was exported at {at} and is paused here, so it isn't worked in two places. Leave it: start no worker for it. Call item_resume with take_back only when the person says the export was never imported, or that copy is cancelled, with their words."
+                    ),
+                    None => format!(
+                        "{key} is paused at the person's word. Leave it: start no worker for it. Call item_resume only when they ask to carry on, with their words."
+                    ),
+                },
             });
         }
         let ticking = !opts.watcher && self.watcher_lease(item_id)?.is_some();
@@ -1274,6 +1322,9 @@ impl Engine {
                     format!("running the project script {s}")
                 }
                 Some(s) if kind == "script" => format!("running eom:{s}@{}", spec["version"]),
+                _ if kind == crate::transfer::RESTORE_JOB => {
+                    "putting its worktree back together after the import".to_string()
+                }
                 _ if kind == "verify" => {
                     "committing the worker's change and running its checks".to_string()
                 }
@@ -1960,7 +2011,7 @@ impl Engine {
         let history = self.history_text(&item, order.entry_id)?;
         let history_in_brief =
             action.brief.contains("{{history}}") || action.brief.contains("{{ history }}");
-        let plan = self.approved_plan(item.id)?;
+        let plan = self.item_plan(item.id)?;
         let plan_text = plan.as_ref().map(plan_section).unwrap_or_default();
         let plan_in_brief = actions::placeholders(&action.brief)
             .iter()
@@ -2050,14 +2101,26 @@ impl Engine {
             });
         }
         // An action file written before `{{plan}}` existed still gets the
-        // approved plan, beside its instructions.
-        if !plan_in_brief && let Some(p) = &plan {
+        // plan, beside its instructions, under a name that says whether the
+        // person approved it.
+        if !plan_in_brief
+            && let Some(p) = &plan
+            && let Some(at) = &p.updated_at
+        {
+            brief["updated_plan"] = json!({
+                "text": p.text,
+                "updated_at": at,
+                "person_said": p.quote,
+                "answer": p.answer,
+                "rule": format!("The main agent updated the item's plan from what the person said here. {UPDATED_PLAN_NOTE} {PLAN_RULE}"),
+            });
+        } else if !plan_in_brief && let Some(p) = &plan {
             brief["approved_plan"] = json!({
                 "text": p.text,
                 "summary": p.summary,
                 "approved_at": p.approved_at,
                 "added": p.answer,
-                "rule": "The person approved this plan for the item before it was built. Work to it; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.",
+                "rule": format!("The person approved this plan for the item before it was built. Where they have said something different since, their later words win. {PLAN_RULE}"),
             });
         }
         // An action file written before `{{history}}` existed still gets
@@ -2090,6 +2153,17 @@ impl Engine {
         }
         if let Some(files) = self.brief_attachments(item.id)? {
             brief["attachments"] = files;
+        }
+        // The repository's own pull request template, for the reviewer to
+        // fill in with its approval (`pr_template`).
+        if let Some(ask) = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)? {
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["instructions"] = json!(format!(
+                "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
+                instructions.trim_end(),
+                ask.kind.pr_word()
+            ));
+            brief["answer_schema"] = ask.answer_schema(&action);
         }
         if !notes.is_empty() {
             brief["person_notes"] = json!({
@@ -2357,7 +2431,25 @@ impl Engine {
         let order = self.tx(|| self.worker_call(tok, now))?;
         let item = self.item_by_id(order.item_id)?;
         let (step, action) = self.step_action(&item, &order)?;
-        let errors = schema_errors(&action.schema, answer)?;
+        // The filled pull request template is EO Mini's own field, checked
+        // apart from the action's schema (`pr_template`).
+        let template_ask = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)?;
+        let mut own_answer = answer.clone();
+        let filled = match &template_ask {
+            Some(_) => own_answer
+                .as_object_mut()
+                .and_then(|o| o.remove(crate::pr_template::FIELD)),
+            None => None,
+        };
+        let mut errors = schema_errors(&action.schema, &own_answer)?;
+        if let Some(ask) = &template_ask
+            && own_answer[&action.result_field] == crate::pr_template::APPROVED
+        {
+            errors.extend(ask.problems(filled.as_ref())?);
+            if let Some(f) = filled.filter(|f| !f.is_null()) {
+                own_answer[crate::pr_template::FIELD] = f;
+            }
+        }
         if !errors.is_empty() {
             return Ok(json!({
                 "status": "invalid",
@@ -2456,7 +2548,7 @@ impl Engine {
             } else {
                 "handoff"
             };
-            let mut payload = answer.clone();
+            let mut payload = own_answer.clone();
             payload["order"] = json!(tok);
             if let Some(r) = &own_role
                 && payload.get("role").is_none()
@@ -2870,6 +2962,10 @@ fn history_payload(kind: &str, mut payload: Value) -> Value {
     {
         o.remove("plan");
     }
+    // The plan as it is now has its own place in the brief.
+    if kind == "plan_approved" || payload["updated_plan"].is_string() {
+        payload["earlier"] = json!(true);
+    }
     if kind == "verify_failed"
         && let Some(checks) = payload["verification"]["checks"].as_array_mut()
     {
@@ -2890,6 +2986,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
     let p = &entry["payload"];
     let from = entry["from_step"].as_str();
     let result = entry["result"].as_str().unwrap_or_default();
+    let earlier = p["earlier"].as_bool() == Some(true);
     let mut lines: Vec<String> = Vec::new();
     // What each member of a group step answered, under its own name.
     let group = crate::groups::answers_text(p);
@@ -3191,9 +3288,10 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             }
         }
         "plan_approved" => {
-            lines.push(
-                "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
-            );
+            lines.push(match earlier {
+                true => "The person approved the plan for this item.".to_string(),
+                false => "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
+            });
             if let Some(a) = p["answer"].as_str().filter(|a| !a.trim().is_empty()) {
                 lines.push(format!("The person added: {}", a.trim()));
             }
@@ -3258,6 +3356,12 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
         }
+    }
+    if p["updated_plan"].is_string() {
+        lines.push(match earlier {
+            true => "The main agent updated the item's plan from this.".to_string(),
+            false => "The main agent updated the item's plan from this, and the plan in this brief is the updated one. Bring the work in line with it.".to_string(),
+        });
     }
     if attempt > 1 {
         match max {

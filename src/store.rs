@@ -949,10 +949,12 @@ impl Store {
                     i.paused_at IS NOT NULL,
                     (SELECT group_concat(bi.key, ', ') FROM item_blockers b JOIN items bi ON bi.id = b.blocker_id
                      WHERE b.item_id = i.id AND {BLOCKER_FAILED}),
+                    {},
                     (SELECT count(*) FROM orders o WHERE o.item_id = i.id AND o.state = 'leased')
              FROM items i
              WHERE i.state IN ('open', 'blocked')
-             ORDER BY i.id"
+             ORDER BY i.id",
+            crate::transfer::EXPORTED
         ))?;
         let rows = stmt.query_map([], |r| {
             let state: String = r.get(3)?;
@@ -963,8 +965,10 @@ impl Store {
             let parked: bool = r.get(9)?;
             let paused: bool = r.get(10)?;
             let failed: Option<String> = r.get(11)?;
-            let workers: i64 = r.get(12)?;
-            let waiting_on = if paused {
+            let workers: i64 = r.get(13)?;
+            let waiting_on = if paused && r.get(12)? {
+                crate::transfer::EXPORTED_WAITS.to_string()
+            } else if paused {
                 "you: it's paused; resume it to carry on".to_string()
             } else if let (true, None, Some(f)) = (state == "blocked", &blockers, &failed) {
                 format!(
@@ -1076,14 +1080,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Decisions the person hasn't made yet.
+    /// Decisions the person hasn't made yet. An exported item's question is
+    /// asked where the item goes on, so it isn't among them.
     pub fn pending_decisions(&self) -> Result<Vec<PendingDecision>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT d.id, i.key, d.step, d.question, d.results, d.worker_question
              FROM decisions d JOIN items i ON i.id = d.item_id
-             WHERE d.state IN ('pending', 'relayed')
+             WHERE d.state IN ('pending', 'relayed') AND NOT {}
              ORDER BY d.created_at",
-        )?;
+            crate::transfer::EXPORTED
+        ))?;
         let rows = stmt.query_map([], |r| {
             let results: String = r.get(4)?;
             Ok(PendingDecision {

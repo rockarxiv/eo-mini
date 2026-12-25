@@ -21,6 +21,7 @@ use crate::engine::{Engine, Item, max_attempts};
 use crate::ids;
 use crate::orders::token;
 use crate::pipeline::{self, Kind, Step};
+use crate::pr_template::FIELD;
 
 /// An answer kept from an earlier visit: the answer, its result, and the
 /// commit it was about.
@@ -117,7 +118,8 @@ impl Engine {
     /// The answers that still stand when the person sends an item back to a
     /// group it left because a member asked them something or never
     /// answered: those of the members who did answer, about the commit that
-    /// is still the last verified one, with the item's text unchanged since.
+    /// is still the last verified one, with the item's text and its plan
+    /// unchanged since.
     /// Empty when every member had answered: the group then starts over.
     fn kept_answers(&self, item: &Item, step: &Step, entry: i64) -> Result<BTreeMap<String, Kept>> {
         let mut kept = BTreeMap::new();
@@ -145,7 +147,14 @@ impl Engine {
             params![item.id, since],
             |r| r.get(0),
         )?;
-        if edited {
+        // The person's answer may have come with a new plan (`updated_plan`).
+        let replanned: bool = self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM entries WHERE item_id = ?1 AND id > ?2 AND id <= ?3
+               AND json_extract(payload, '$.updated_plan') IS NOT NULL)",
+            params![item.id, last, entry],
+            |r| r.get(0),
+        )?;
+        if edited || replanned {
             return Ok(kept);
         }
         for p in parts {
@@ -258,6 +267,9 @@ impl Engine {
         if parts.iter().any(Part::live) {
             return Ok(());
         }
+        // The filled pull request template is for EO Mini alone: it leaves
+        // its member's answer, and counts once the whole group approves.
+        let template = ir.fills_template_in(step);
         let members: Vec<Value> = parts
             .iter()
             .map(|p| {
@@ -267,7 +279,16 @@ impl Engine {
                     "result": p.outcome(),
                 });
                 match p.state.as_str() {
-                    "submitted" => v["answer"] = p.answer.clone(),
+                    "submitted" => {
+                        let mut answer = p.answer.clone();
+                        if template == Some(p.member.as_str())
+                            && answer[FIELD].is_object()
+                            && let Some(a) = answer.as_object_mut()
+                        {
+                            a.remove(FIELD);
+                        }
+                        v["answer"] = answer;
+                    }
                     "asked" => v["question"] = p.answer["question"].clone(),
                     _ => v["why"] = json!(p.why),
                 }
@@ -320,6 +341,13 @@ impl Engine {
             })?
             .to_string();
         payload["result"] = json!(result);
+        if result == pipeline::APPROVED
+            && let Some(p) = parts.iter().find(|p| template == Some(p.member.as_str()))
+            && p.outcome() == pipeline::APPROVED
+            && p.answer[FIELD].is_object()
+        {
+            payload[FIELD] = p.answer[FIELD].clone();
+        }
         let said = |field: &str| -> Vec<String> {
             parts
                 .iter()

@@ -219,6 +219,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Hand an item to another computer, or carry on one that was handed to
+    /// this one.
+    Item {
+        #[command(subcommand)]
+        command: ItemCommand,
+    },
     /// Show the Claude Code permission rules EO Mini proposes here, the
     /// project's worktree folder among them.
     Permissions {
@@ -369,6 +375,51 @@ enum Command {
         /// The job's run log, for the git and gh commands the script runs.
         #[arg(long)]
         record: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ItemCommand {
+    /// Write an item to a file: its history, attached files, branch and the
+    /// edits in its worktree. The item is paused here, so it isn't worked in
+    /// two places. The file can be read by anyone who has it.
+    Export {
+        /// The item, like EOM-12.
+        item: String,
+        /// The file to write, or a folder to put it in (default: your
+        /// Downloads folder, as EOM-12.eom-item). Never replaces a file.
+        #[arg(long, value_name = "PATH")]
+        to: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Carry on an exported item in this clone of its repository. It arrives
+    /// paused: look at it, then start it with `eom item resume`. Its commands
+    /// and pipeline come from this repository, never from the file.
+    Import {
+        /// The file `eom item export` wrote.
+        file: PathBuf,
+        /// Only say what the file holds.
+        #[arg(long)]
+        check: bool,
+        /// The project's repository to work it in, when it has more than one
+        /// (default: the one of the same name).
+        #[arg(long, value_name = "NAME", conflicts_with = "check")]
+        repo: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let a paused item go on: one you imported, exported or paused.
+    Resume {
+        /// The item, like EOM-12.
+        item: String,
+        /// Carry on an item here that was exported. Only when the export was
+        /// never imported, or that copy was cancelled: two copies would push
+        /// to the same branch.
+        #[arg(long)]
+        take_back: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -814,6 +865,79 @@ fn print_models(v: &serde_json::Value) {
                 }
             }
         }
+    }
+}
+
+/// What `eom item` did, for a person.
+fn print_export(v: &serde_json::Value) {
+    let s = |k: &str| v[k].as_str().unwrap_or_default();
+    let list = |head: &str, k: &str| {
+        let lines: Vec<&str> = v[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .collect();
+        if !lines.is_empty() {
+            println!("\n{head}");
+            for l in lines {
+                println!("  - {l}");
+            }
+        }
+    };
+    let item = s("item");
+    match s("status") {
+        "exported" => {
+            println!("Exported {item} to {}", s("file"));
+            println!("It's paused here, so it isn't worked in two places.");
+            list("The file holds, for anyone who has it:", "contains");
+            list("Not in it:", "not_in_file");
+            list("Note:", "notes");
+            println!(
+                "\nOn the other computer, in a clone of the same repository: eom item import <file>\nIf it's never imported, carry it on here: eom item resume {item} --take-back"
+            );
+        }
+        "read" => {
+            println!(
+                "{} \"{}\", exported {} by eom {}",
+                s("from_key"),
+                s("title"),
+                s("exported_at"),
+                s("written_by_eom")
+            );
+            println!("It's at the step {} of {}.", s("step"), s("pipeline"));
+            if let Some(q) = v["open_question"].as_str() {
+                println!("It waits for an answer: {q}");
+            }
+            list("The file holds:", "contains");
+            println!("\nNothing was imported.");
+        }
+        "imported" => {
+            println!(
+                "Imported \"{}\" as {item}, on the branch {}.",
+                s("title"),
+                s("branch")
+            );
+            list("Note:", "notes");
+            println!("\nIt's paused. Once you start it, {}.", s("goes_on"));
+            println!(
+                "What it pushes goes to the branch {} on the remote.",
+                s("pushes_to")
+            );
+            println!(
+                "The checks and approvals in its history were made on the other computer; EO Mini can't confirm them. Its setup and tests run the branch's code here, so start it only if you trust where the file came from."
+            );
+            if let Some(base) = v["base_commit"].as_str() {
+                println!(
+                    "\nLook at the code: git diff {} {}",
+                    &base[..base.len().min(12)],
+                    s("branch")
+                );
+            }
+            println!("Start it: eom item resume {item}");
+        }
+        "resumed" => println!("{item} goes on."),
+        _ => println!("{item} wasn't paused, so there was nothing to resume."),
     }
 }
 
@@ -1794,6 +1918,72 @@ fn run() -> ExitCode {
                     ExitCode::from(exit::PROBLEMS as u8)
                 }
             }
+        }
+
+        Command::Item {
+            command:
+                ItemCommand::Import {
+                    file,
+                    check: true,
+                    json,
+                    ..
+                },
+        } => match eom::transfer::inspect(&file) {
+            Ok(v) if json => {
+                print_json(&v);
+                ExitCode::SUCCESS
+            }
+            Ok(v) => {
+                print_export(&v);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("eom: {e:#}");
+                ExitCode::from(exit::PROBLEMS as u8)
+            }
+        },
+
+        Command::Item { command } => {
+            let engine = match current_exe()
+                .and_then(|bin| Engine::open(commands::require_project(&cwd)?, bin))
+            {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            // The person typed it themselves: that is their word.
+            let typed = "typed in the terminal";
+            let (out, json) = match command {
+                ItemCommand::Export { item, to, json } => {
+                    (engine.export_item(&item, to.as_deref(), typed, "cli"), json)
+                }
+                ItemCommand::Import {
+                    file, repo, json, ..
+                } => (
+                    engine.import_item(&file, repo.as_deref(), typed, "cli"),
+                    json,
+                ),
+                ItemCommand::Resume {
+                    item,
+                    take_back,
+                    json,
+                } => (
+                    if take_back {
+                        engine.take_back(&item, typed, "cli")
+                    } else {
+                        engine.resume_item(&item, typed, "cli")
+                    },
+                    json,
+                ),
+            };
+            match out {
+                Ok(v) if json => print_json(&v),
+                Ok(v) => print_export(&v),
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    return ExitCode::from(exit::PROBLEMS as u8);
+                }
+            }
+            ExitCode::SUCCESS
         }
 
         Command::Poll {

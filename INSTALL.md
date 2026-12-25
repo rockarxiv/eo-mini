@@ -148,7 +148,7 @@ In the Codex app, a scheduled task can check the repository every 10 minutes and
 
 ## 3c. Install the tray app
 
-`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. It only reads EO Mini's stores and offers nothing to press, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
+`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. Clicking an item that has a pull request opens it in the browser. It only reads EO Mini's stores and changes nothing, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
 
 ### Build it
 
@@ -307,7 +307,7 @@ Then update the tray, which `eom self-update` doesn't touch: build it again at t
 
 Linux uses a systemd user timer, macOS uses a launchd user agent, and Windows uses Task Scheduler while you are signed in. Windows uses the current account without elevation or a stored password. Task Scheduler calls a hidden Windows Script Host launcher. Windows PowerShell provides access to the scheduler and native toast notifications. Local policy can restrict these components. Set `EOM_NOTIFY_CMD` before installation to use your own notifier.
 
-Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
+Only the monitor in the item's owning session gets its wake line. If that session has no live monitor, the timer sends you a desktop notification with the project and item key. When an item ends that way, you hear it once: "EOM-12 is done: PR #93 merged." if its PR merged. The timer looks every 10 minutes and checks each PR about as often, so this can come up to 20 minutes after the merge. It spends no model tokens and cannot wake an idle Codex chat. Open the project and ask your agent to continue the item.
 
 ## Uninstalling
 
