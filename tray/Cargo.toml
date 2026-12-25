@@ -20,7 +20,7 @@ required-features = ["gui"]
 default = ["gui"]
 # The tray icon and its panel. Without it the crate is the panel's HTML and
 # the icon's pixels only, which the tests check on any machine.
-gui = ["dep:tray-icon", "dep:tao", "dep:wry"]
+gui = ["dep:tray-icon", "dep:tao", "dep:wry", "dep:gtk", "dep:gdkx11"]
 
 [dependencies]
 eom = { path = ".." }
@@ -31,13 +31,22 @@ tray-icon = { version = "0.28", default-features = false, features = ["ksni"], o
 tao = { version = "0.38", optional = true }
 wry = { version = "0.58", optional = true }
 
+# Linux: the panel's size, which tao can only raise once the window was shown,
+# and telling the window manager that the person asked for the panel just now.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+gdkx11 = { version = "0.19", optional = true }
+
 # Windows: whether the taskbar is light, for the icon's colour, opening a PR
-# in the browser, and when the panel stops being the active window.
+# in the browser, when the panel stops being the active window, and a second
+# start telling the tray that runs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
-tempfile = "3"
 windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 # macOS: the count and the accent dot in the menu bar title.

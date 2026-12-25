@@ -964,6 +964,8 @@ name = "eom-tray"
 version = "0.4.1"
 dependencies = [
  "eom",
+ "gdkx11",
+ "gtk",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
