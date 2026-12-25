@@ -1,6 +1,6 @@
 {
   "name": "eom",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "EO Mini: lets a Codex chat drive work items through a pipeline of steps, spawning EO Mini's own implementer and reviewer.",
   "author": {
     "name": "rockarxiv"
