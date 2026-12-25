@@ -217,6 +217,51 @@ schema:
 }
 
 #[test]
+fn a_projects_own_role_fills_it_in_only_where_no_reviewer_does() {
+    let path = ".github/pull_request_template.md";
+    let role = "name: security-reviewer\ndescription: Looks for security problems.\naccess: run\ninstructions: Look for security problems.\n";
+    let own = "eom/roles/security-reviewer.yaml";
+    let delivery = "eom/pipelines/delivery.yaml";
+
+    // Reviewed by the project's own role alone: it is asked.
+    let (repo, _gh) = on_github(&[(path, TEMPLATE), (own, role)]);
+    let src = std::fs::read_to_string(repo.dir.join(delivery)).unwrap();
+    let alone = src.replacen("role: reviewer", "role: security-reviewer", 1);
+    assert_ne!(src, alone);
+    commit(&repo, &[(delivery, &alone)]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (_, tok) = to_review(&engine, &driver, &repo);
+    let b = engine.brief(&tok).unwrap();
+    assert_eq!(b["pull_request_template"]["templates"][0]["path"], path);
+
+    // After EO Mini's reviewer, who filled it in: it isn't.
+    let (repo, _gh) = on_github(&[(path, TEMPLATE), (own, role)]);
+    let both = src
+        .replacen("approved: sync", "approved: security", 1)
+        .replacen(
+            "  - id: sync\n",
+            "  - id: security\n    kind: agent\n    role: security-reviewer\n    action: review\n    routes: { approved: sync, changes_requested: implement, needs_input: needs-attention,\n              attempts_exhausted: needs-attention, cycles_exhausted: needs-attention }\n\n  - id: sync\n",
+            1,
+        );
+    commit(&repo, &[(delivery, &both)]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let (key, tok) = to_review(&engine, &driver, &repo);
+    engine
+        .submit(&tok, &approval(path, FILLED, tests_pass()))
+        .unwrap();
+    wait_for_step(&engine, &key, "security");
+    let tok = lease(&engine, &driver, &key, "security");
+    let b = engine.brief(&tok).unwrap();
+    assert!(b["pull_request_template"].is_null(), "{b}");
+    let r = engine
+        .submit(&tok, &json!({ "result": "approved", "summary": "Safe." }))
+        .unwrap();
+    assert_eq!(r["status"], "routed", "{r}");
+}
+
+#[test]
 fn with_several_templates_the_reviewer_picks_one_or_none() {
     let (fix, release) = (
         ".github/PULL_REQUEST_TEMPLATE/fix.md",
