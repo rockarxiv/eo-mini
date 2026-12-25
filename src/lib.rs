@@ -68,6 +68,7 @@ pub mod wait;
 pub mod watcher;
 #[cfg(windows)]
 pub mod win;
+pub mod worker_files;
 
 /// Only the tagged release workflow stamps a version, even with --release.
 pub const VERSION: &str = match option_env!("EOM_RELEASE_VERSION") {

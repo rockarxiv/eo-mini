@@ -14,6 +14,7 @@ use common::*;
 use eom::attachments::NewAttachment;
 use eom::engine::{Engine, NewItem};
 use eom::transfer::file::{Blob, Reader, write};
+use eom::worker_files::Given;
 use serde_json::{Value, json};
 
 const SAID: &str = "move it to my laptop";
@@ -85,6 +86,12 @@ fn halfway(repo: &Repo, engine: &Engine, driver: &Driver) -> String {
     std::fs::remove_file(wt.join("old.txt")).unwrap();
     std::fs::write(wt.join(".gitignore"), "ignored.txt\n").unwrap();
     std::fs::write(wt.join("ignored.txt"), "TOKEN=kept-out-of-it\n").unwrap();
+    let log = Given::Bytes(NewAttachment {
+        name: "run.log".into(),
+        content: b"1 failed".to_vec(),
+    });
+    let note = format!("the run in {}", wt.display());
+    engine.attachment_add(&tok, log, &note).unwrap();
     // Long enough after its last call to be released at once.
     engine.clock.set(Some(eom::ids::now_ms() + 3_600_000));
     engine.release(&tok, Some("stopped for today")).unwrap();
@@ -124,6 +131,10 @@ fn an_item_goes_on_elsewhere_with_its_history_files_and_edits() {
     assert_eq!(v["step"], "implement");
     let contains = v["contains"].to_string();
     assert!(contains.contains("spec.txt"), "{contains}");
+    assert!(
+        contains.contains("its workers added: run.log"),
+        "{contains}"
+    );
     assert!(contains.contains("4 changed file(s)"), "{contains}");
 
     let other = Repo::clone_of(&repo.dir);
@@ -210,6 +221,19 @@ fn an_item_goes_on_elsewhere_with_its_history_files_and_edits() {
     );
     let read = there.attachment_read(&tok, "spec.txt", None, None).unwrap();
     assert_eq!(read.meta["text"], "hello, please");
+    // What a worker added comes along, still apart, with this computer's path.
+    let f = &brief["worker_files"]["files"][0];
+    assert_eq!(
+        (&f["name"], &f["step"]),
+        (&json!("run.log"), &json!("implement"))
+    );
+    assert_eq!(
+        f["note"],
+        json!(format!("the run in {}", wt.display())),
+        "{f}"
+    );
+    let read = there.attachment_read(&tok, "run.log", None, None).unwrap();
+    assert_eq!(read.meta["text"], "1 failed");
     done(&there, &tok, "Greet people");
     wait_for_step(&there, &key, "review");
     delivery::review(&there, &d, &key);
@@ -960,6 +984,14 @@ fn a_file_that_lies_is_refused_and_leaves_nothing() {
             Box::new(|m| m["attachments"][0]["name"] = json!("../spec.txt")),
         ),
         ("size", Box::new(|m| m["attachments"][0]["blob"] = json!(1))),
+        (
+            "folder",
+            Box::new(|m| m["worker_files"][0]["name"] = json!("../run.log")),
+        ),
+        (
+            "no step or role",
+            Box::new(|m| m["worker_files"][0]["role"] = json!("a\nb")),
+        ),
         (
             "isn't a commit",
             Box::new(|m| m["git"]["tip"] = json!("--upload-pack=x")),

@@ -297,8 +297,11 @@ pub struct Detail {
     /// approved one: that plan, or the driver's update of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<ItemPlan>,
-    /// The files attached to it, without their bytes.
+    /// The files the person attached to it, without their bytes.
     pub attachments: Vec<crate::attachments::AttachmentView>,
+    /// The files its workers added to show results, without their bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worker_files: Vec<crate::worker_files::WorkerFileView>,
 }
 
 /// The plan an item is built to: the one the driver wrote and the person
@@ -445,11 +448,25 @@ impl ItemRules {
 impl Engine {
     /// Opens the project's store. Runs no migrations.
     pub fn open(project: Project, eom_bin: PathBuf) -> Result<Engine> {
+        Engine::open_with(project, eom_bin, Store::open)
+    }
+
+    /// Opens it only to read, for a command that may run inside a host's
+    /// command sandbox.
+    pub fn open_read_only(project: Project, eom_bin: PathBuf) -> Result<Engine> {
+        Engine::open_with(project, eom_bin, Store::open_read_only)
+    }
+
+    fn open_with(
+        project: Project,
+        eom_bin: PathBuf,
+        open: fn(&Path) -> Result<Store>,
+    ) -> Result<Engine> {
         let path = project.store_path()?;
         if !path.exists() {
             bail!("this project has no store yet; run `eom init` in the repository");
         }
-        let store = Store::open(&path)?;
+        let store = open(&path)?;
         store.ensure_usable()?;
         let data_dir = path
             .parent()
@@ -3460,6 +3477,7 @@ impl Engine {
         Ok(Detail {
             waiting_on: self.waiting_on(&item)?,
             attachments: self.attachments(item.id)?,
+            worker_files: self.worker_files(item.id)?,
             item,
             entries,
             decisions,

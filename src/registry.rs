@@ -383,12 +383,8 @@ impl Registry {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("can't open the registry at {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = crate::store::open_to_read(&path)
+            .with_context(|| format!("can't open the registry at {}", path.display()))?;
         let reg = Registry { conn, path };
         let v = reg.version()?;
         if v > REGISTRY_VERSION {
