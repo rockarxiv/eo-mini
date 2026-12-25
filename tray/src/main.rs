@@ -57,6 +57,16 @@ struct State {
     shown: Option<(usize, usize, [u8; 4])>,
 }
 
+pub fn plog(msg: &str) {
+    use std::io::Write;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 10_000_000;
+    if let Ok(p) = std::env::var("EOM_TRAY_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(p) {
+            let _ = f.write_all(format!("{ms} tray  {msg}\n").as_bytes());
+        }
+    }
+}
+
 fn main() {
     let mut windowed = false;
     for arg in std::env::args().skip(1) {
@@ -123,6 +133,8 @@ fn main() {
         build_webview(builder, &window)
     };
 
+    #[cfg(windows)]
+    win::spy(&window);
     let mut state = State {
         theme,
         windowed,
@@ -144,6 +156,11 @@ fn main() {
     event_loop.run(move |event, _, control_flow| {
         if *control_flow != ControlFlow::Exit {
             *control_flow = ControlFlow::Wait;
+        }
+        match &event {
+            Event::WindowEvent { event: WindowEvent::Focused(f), .. } => plog(&format!("EVENT Focused({f}) visible={}", state.visible)),
+            Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click { button_state, .. })) => plog(&format!("EVENT click {button_state:?} visible={}", state.visible)),
+            _ => {}
         }
         match event {
             Event::NewEvents(StartCause::Init) => {
@@ -222,7 +239,9 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Page(Message::Open(item))) => {
                 if let Some(url) = panel::pr_to_open(&state.overview, &item) {
+                    plog("open item");
                     open_in_browser(url, made_x11);
+                    plog("opened");
                     if !state.windowed {
                         hide(&mut state, &window);
                     }
@@ -355,6 +374,12 @@ fn refresh(state: &mut State, webview: &WebView, tray: Option<&TrayIcon>) {
         ..Overview::default()
     });
     state.read_at = Some(Instant::now());
+    {
+        use eom::overview::{Card, ProjectView, pr_page};
+        state.overview.projects = vec![ProjectView { id: "p".into(), name: "demo".into(), needs_you: vec![], running: vec![Card {
+            key: "EOM-1".into(), title: "Demo".into(), step: None, label: "watching".into(), progress: None,
+            pr: pr_page(Some(93), Some("https://github.com/rockarxiv/eo-mini/pull/93")) }] }];
+    }
     if let Some(tray) = tray {
         update_tray(state, tray);
     }
@@ -430,13 +455,18 @@ fn show(state: &mut State, window: &Window, webview: &WebView, tray: Option<&Tra
     }
     resize(state, window);
     position(state, window);
+    plog("show: set_visible");
     window.set_visible(true);
+    plog("show: set_focus");
     window.set_focus();
+    plog("show: done");
     state.visible = true;
 }
 
 fn hide(state: &mut State, window: &Window) {
+    plog("hide");
     window.set_visible(false);
+    plog("hide: done");
     state.visible = false;
 }
 
@@ -484,6 +514,30 @@ fn position(state: &State, window: &Window) {
 
 #[cfg(windows)]
 mod win {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetAncestor, GA_ROOT};
+    fn name(h: HWND) -> String {
+        let mut b = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, b.as_mut_ptr(), 64) };
+        format!("{}@{:x}", String::from_utf16_lossy(&b[..n.max(0) as usize]), h as usize)
+    }
+    unsafe extern "system" fn spy_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        let what = match msg { 6 => "WM_ACTIVATE", 7 => "WM_SETFOCUS", 8 => "WM_KILLFOCUS", 0x86 => "WM_NCACTIVATE", 0x18 => "WM_SHOWWINDOW", 0x1c => "WM_ACTIVATEAPP", _ => return unsafe { DefSubclassProc(hwnd, msg, w, l) } };
+        let other = if msg == 6 { name(l as HWND) } else if msg == 7 || msg == 8 { name(w as HWND) } else { String::new() };
+        unsafe {
+            let fg = GetForegroundWindow();
+            super::plog(&format!("  > {what} w={w:x} other={other} fg_is_panel={} fg={} focus={}", GetAncestor(fg, GA_ROOT) == hwnd, name(fg), name(GetFocus())));
+            let r = DefSubclassProc(hwnd, msg, w, l);
+            super::plog(&format!("  < {what}"));
+            r
+        }
+    }
+    pub fn spy(window: &tao::window::Window) {
+        use tao::platform::windows::WindowExtWindows;
+        unsafe { SetWindowSubclass(window.hwnd() as HWND, Some(spy_proc), 99, 0) };
+    }
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
