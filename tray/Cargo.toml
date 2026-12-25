@@ -34,10 +34,14 @@ tray-icon = { version = "0.28", default-features = false, features = ["ksni"], o
 tao = { version = "0.38", optional = true }
 wry = { version = "0.58", optional = true }
 
-# Windows: whether the taskbar is light, for the icon's colour, and opening
-# a PR in the browser.
+# Windows: whether the taskbar is light, for the icon's colour, opening a PR
+# in the browser, and when the panel stops being the active window.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_System_Registry", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
+windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 # macOS: the count and the accent dot in the menu bar title.
 [target.'cfg(target_os = "macos")'.dependencies]

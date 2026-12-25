@@ -3,12 +3,8 @@ on: push
 permissions:
   contents: read
 jobs:
-  probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
+  old:
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -16,20 +12,36 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: tray-probe
+      - run: cp probe/old-main.rs tray/src/main.rs
+      - run: cargo test --locked -p eom-tray --test windows_panel -- --ignored --nocapture
+  fixed:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: tray-probe
+      - shell: bash
+        run: for i in 1 2 3 4 5; do cargo test --locked -p eom-tray --test windows_panel -- --ignored --nocapture || exit 1; done
+  drive:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: tray-probe
+      - run: cp probe/fake-main.rs tray/src/main.rs
       - run: cargo build --locked -p eom-tray --bins --examples
-      - name: Drive
-        shell: pwsh
+      - shell: pwsh
         run: |
-          $env:EOM_SHOTS = "$PWD\shots"; mkdir shots | Out-Null
           $env:EOM_DATA_DIR = "$PWD\d"; $env:EOM_CONFIG_DIR = "$PWD\c"
-          foreach ($m in 'real','posted') {
-            $env:EOM_TRAY_LOG = "$PWD\shots\$m.log"
-            $env:EOM_SHOTS = "$PWD\shots\$m"; mkdir $env:EOM_SHOTS | Out-Null
+          foreach ($m in 'posted','real') {
+            $env:EOM_TRAY_LOG = "$PWD\$m.log"
+            $env:EOM_SHOTS = "$PWD"
             & target\debug\examples\drive.exe target\debug\eom-tray.exe $m
             echo "######## $m"; Get-Content $env:EOM_TRAY_LOG
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: shots-${{ matrix.os }}
-          path: shots

@@ -87,7 +87,13 @@ fn main() {
     let press = |what: &str| {
         log(&format!("== press icon: {what}"));
         let Some((id, r)) = icon() else { log("no icon"); return; };
-        if real { click((r.left + r.right) / 2, (r.top + r.bottom) / 2); }
+        if real {
+            let mut t: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetWindowRect(find(Some("Shell_TrayWnd"), None), &mut t) };
+            let mut r = r;
+            if r.top >= t.top { log("open the overflow"); click((r.left + r.right) / 2, (r.top + r.bottom) / 2); sleep(700); if let Some((_, n)) = icon() { r = n; } }
+            click((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        }
         else {
             // the taskbar takes the foreground on a real press
             click(30, (r.top + r.bottom) / 2);

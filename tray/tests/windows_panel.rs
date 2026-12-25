@@ -1,0 +1,245 @@
+//! The real tray on a real Windows desktop: the panel opens on a press of
+//! the icon and stays open, also once the person has pressed something in
+//! it, until they go elsewhere or press the icon again. It moves the mouse
+//! and takes the foreground, so it runs only when asked, as CI does:
+//!
+//! ```sh
+//! cargo test -p eom-tray --test windows_panel -- --ignored
+//! ```
+#![cfg(all(windows, feature = "gui"))]
+
+use std::mem::{size_of, zeroed};
+use std::process::{Child, Command};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput,
+};
+use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowExW, GA_ROOT, GetAncestor, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CYSCREEN,
+    SetCursorPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
+};
+
+/// The message tray-icon has the taskbar send for its icon
+/// (`WM_USER_TRAYICON` in tray-icon 0.28).
+const TRAY_MESSAGE: u32 = 6002;
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Waits until `ready` gives something, or fails saying what never came.
+fn wait_for<T>(what: &str, secs: u64, mut ready: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(t) = ready() {
+            return t;
+        }
+        assert!(start.elapsed() < Duration::from_secs(secs), "{what}");
+        pause(20);
+    }
+}
+
+/// `eom-tray`, stopped when the test ends.
+struct Tray {
+    child: Child,
+    panel: HWND,
+    icon: HWND,
+    icon_id: u32,
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// That process's top-level window of that class or title.
+fn window_of(pid: u32, class: Option<&str>, title: Option<&str>) -> Option<HWND> {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (class, title) = (class.map(wide), title.map(wide));
+    let ptr = |s: &Option<Vec<u16>>| s.as_ref().map_or(null(), |s| s.as_ptr());
+    let mut last = null_mut();
+    loop {
+        // SAFETY: the strings end in a nul and outlive the calls.
+        unsafe {
+            last = FindWindowExW(null_mut(), last, ptr(&class), ptr(&title));
+            if last.is_null() {
+                return None;
+            }
+            let mut owner = 0;
+            GetWindowThreadProcessId(last, &mut owner);
+            if owner == pid {
+                return Some(last);
+            }
+        }
+    }
+}
+
+impl Tray {
+    fn start(data: &std::path::Path) -> Tray {
+        let child = Command::new(env!("CARGO_BIN_EXE_eom-tray"))
+            .env("EOM_DATA_DIR", data.join("data"))
+            .env("EOM_CONFIG_DIR", data.join("config"))
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // From here on it's stopped even if a wait fails.
+        let mut tray = Tray {
+            child,
+            panel: null_mut(),
+            icon: null_mut(),
+            icon_id: 0,
+        };
+        tray.icon = wait_for("eom-tray never made its icon", 60, || {
+            window_of(pid, Some("tray_icon_app"), None)
+        });
+        tray.panel = wait_for("eom-tray never made its panel", 10, || {
+            window_of(pid, None, Some("EO Mini"))
+        });
+        let icon = tray.icon;
+        tray.icon_id = wait_for("the taskbar never took the icon", 60, || {
+            (0..10).find(|id| icon_rect(icon, *id).is_some())
+        });
+        // The page's first load.
+        pause(2000);
+        tray
+    }
+
+    fn open(&self) -> bool {
+        // SAFETY: a call that only asks, on a handle that may even be stale.
+        unsafe { IsWindowVisible(self.panel) != 0 }
+    }
+
+    fn rect(&self) -> RECT {
+        // SAFETY: `r` holds a RECT.
+        unsafe {
+            let mut r: RECT = zeroed();
+            GetWindowRect(self.panel, &mut r);
+            r
+        }
+    }
+
+    /// A press of the icon. Windows may keep a new icon in the overflow, so
+    /// the press lands on the taskbar, which takes the foreground as it does
+    /// for a press on the icon, and the icon's messages come from here.
+    fn press_icon(&self) {
+        let r = icon_rect(self.icon, self.icon_id).expect("the icon is in the taskbar");
+        click(30, (r.top + r.bottom) / 2);
+        // SAFETY: plain messages to the icon's window.
+        unsafe {
+            AllowSetForegroundWindow(self.child.id());
+            for button in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                PostMessageW(
+                    self.icon,
+                    TRAY_MESSAGE,
+                    self.icon_id as usize,
+                    button as isize,
+                );
+            }
+        }
+    }
+
+    /// Presses the icon and checks that the panel opens and stays open.
+    fn opens_and_stays(&self, when: &str) {
+        self.press_icon();
+        wait_for(&format!("the panel didn't open {when}"), 5, || {
+            self.open().then_some(())
+        });
+        self.stays_open(when);
+    }
+
+    fn stays_open(&self, when: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            assert!(
+                self.open(),
+                "the panel closed by itself after {} ms, {when}",
+                start.elapsed().as_millis()
+            );
+            pause(2);
+        }
+    }
+
+    fn closes(&self, when: &str) {
+        wait_for(&format!("the panel stayed open {when}"), 5, || {
+            (!self.open()).then_some(())
+        });
+    }
+
+    fn click_elsewhere(&self) {
+        // SAFETY: calls that only ask.
+        let (x, y) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let (x, y) = (x / 5, y / 4);
+        assert!(!self.is_at(x, y), "the panel covers {x},{y}");
+        click(x, y);
+    }
+
+    fn is_at(&self, x: i32, y: i32) -> bool {
+        // SAFETY: calls that only ask.
+        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == self.panel }
+    }
+}
+
+fn icon_rect(window: HWND, id: u32) -> Option<RECT> {
+    // SAFETY: both are plain structs, with the size where Windows wants it.
+    unsafe {
+        let mut which: NOTIFYICONIDENTIFIER = zeroed();
+        which.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        which.hWnd = window;
+        which.uID = id;
+        let mut r: RECT = zeroed();
+        (Shell_NotifyIconGetRect(&which, &mut r) == 0).then_some(r)
+    }
+}
+
+/// A press of the mouse's left button at that place.
+fn click(x: i32, y: i32) {
+    // SAFETY: `i` is a mouse INPUT of the size given.
+    unsafe {
+        SetCursorPos(x, y);
+        pause(50);
+        for button in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+            let mut i: INPUT = zeroed();
+            i.r#type = INPUT_MOUSE;
+            i.Anonymous.mi.dwFlags = button;
+            assert_eq!(SendInput(1, &i, size_of::<INPUT>() as i32), 1);
+            pause(40);
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens the tray on this desktop and moves the mouse"]
+fn the_panel_stays_open_until_the_person_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tray = Tray::start(dir.path());
+    assert!(!tray.open(), "the panel starts closed");
+
+    tray.opens_and_stays("the first time");
+    tray.click_elsewhere();
+    tray.closes("after a click elsewhere");
+
+    for round in 1..=3 {
+        tray.opens_and_stays(&format!("in round {round}"));
+        let r = tray.rect();
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        assert!(tray.is_at(x, y), "something covers the panel");
+        click(x, y);
+        tray.stays_open(&format!("after a press inside it in round {round}"));
+        tray.click_elsewhere();
+        tray.closes(&format!("after a click elsewhere in round {round}"));
+        pause(500);
+    }
+
+    tray.opens_and_stays("before the second press");
+    tray.press_icon();
+    tray.closes("after a second press of the icon");
+    pause(1000);
+    assert!(!tray.open(), "the second press opened the panel again");
+}
