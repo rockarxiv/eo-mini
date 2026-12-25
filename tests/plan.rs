@@ -6,7 +6,8 @@ mod common;
 
 use serde_json::json;
 
-use common::delivery::project;
+use common::client;
+use common::delivery::{project, watching};
 use common::work::*;
 use common::*;
 use eom::engine::{Engine, NewItem};
@@ -256,5 +257,298 @@ fn a_pipeline_without_a_plan_step_gives_no_plan() {
         "{b}"
     );
     assert!(b.get("approved_plan").is_none(), "{b}");
+    assert!(engine.detail(&key).unwrap().plan.is_none());
+}
+
+/// Asks for the item's decision as the driver would, answers it with an
+/// updated plan, and returns the error, or nothing.
+fn decide_updating(
+    engine: &Engine,
+    key: &str,
+    result: &str,
+    answer: Option<&str>,
+    updated_plan: &str,
+) -> String {
+    let d = decision(engine, key);
+    engine
+        .decide_with_plan(
+            &d,
+            result,
+            answer,
+            "mcp",
+            Some("no, do it another way"),
+            None,
+            None,
+            Some(updated_plan),
+        )
+        .map(|_| String::new())
+        .unwrap_or_else(|e| e.to_string())
+}
+
+/// Submits work whose tests fail until the item stops for the person, and
+/// leaves the worktree with the tests as they were.
+fn exhaust_implement(repo: &Repo, engine: &Engine, driver: &Driver, key: &str) {
+    let test = repo.worktree(key).join("test.sh");
+    wait_for_step(engine, key, "implement");
+    let fine = std::fs::read_to_string(&test).unwrap();
+    std::fs::write(&test, "exit 1\n").unwrap();
+    for _ in 0..3 {
+        wait_for_step(engine, key, "implement");
+        let tok = lease(engine, driver, key, "implement");
+        done(engine, &tok, "Break the tests");
+    }
+    wait_for_step(engine, key, "needs-attention");
+    std::fs::write(&test, fine).unwrap();
+}
+
+fn instructions(engine: &Engine, tok: &str) -> String {
+    engine.brief(tok).unwrap()["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn rework_with_another_approach_updates_the_plan_without_asking_again() {
+    let (repo, _gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = new_item(&engine, &driver);
+    let tok = driver_step(&engine, &driver, &key);
+    plan(
+        &engine,
+        &tok,
+        "Write hello.txt in the root.",
+        "A hello file.",
+    );
+
+    // At the plan's own approval, a change goes through `revise`.
+    wait_for_step(&engine, &key, "approve-plan");
+    let v = driver.next(&engine, &key);
+    assert!(!v["rule"].as_str().unwrap().contains("updated_plan"), "{v}");
+    let e = decide_updating(&engine, &key, "approved", Some("Do it."), "Other.");
+    assert!(e.contains("deciding on the plan itself"), "{e}");
+    assert_eq!(decide_with(&engine, &key, "approved", None), "");
+
+    // The item stops for the person, and the driver hears that it may
+    // update the plan from what they say.
+    exhaust_implement(&repo, &engine, &driver, &key);
+    let v = driver.next(&engine, &key);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    let rule = v["rule"].as_str().unwrap();
+    assert!(rule.contains("pass it as updated_plan"), "{rule}");
+    assert!(
+        rule.contains("Don't ask them to approve it again"),
+        "{rule}"
+    );
+
+    // Only from their instructions, and only when a worker follows.
+    let e = decide_updating(&engine, &key, "rework", None, "Other.");
+    assert!(e.contains("give their instructions as the answer"), "{e}");
+    let e = decide_updating(&engine, &key, "abandon", Some("Stop."), "Other.");
+    assert!(e.contains("doesn't send"), "{e}");
+    assert_eq!(
+        decide_updating(
+            &engine,
+            &key,
+            "rework",
+            Some("Print it from a script instead."),
+            "Write hello.sh, which prints hello.",
+        ),
+        ""
+    );
+
+    // Straight to the implementer, with the plan as updated: never as one
+    // the person approved, with their words beside it.
+    wait_for_step(&engine, &key, "implement");
+    let kept = engine.detail(&key).unwrap().plan.unwrap();
+    assert_eq!(kept.text, "Write hello.sh, which prints hello.");
+    assert!(kept.approved_at.is_none() && kept.updated_at.is_some());
+    assert!(kept.summary.is_none());
+    assert_eq!(kept.quote.as_deref(), Some("no, do it another way"));
+    assert!(
+        events(&engine, &key)
+            .iter()
+            .any(|(k, _)| k == "plan_updated")
+    );
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    let why = b["why_here"].as_str().unwrap();
+    assert!(why.contains("Print it from a script instead."), "{why}");
+    assert!(why.contains("updated the item's plan from this"), "{why}");
+    let text = b["instructions"].as_str().unwrap();
+    for has in [
+        "as the main agent updated it",
+        "The person hasn't read this version",
+        "Write hello.sh, which prints hello.",
+        "The person's words: no, do it another way",
+        "Their instructions, as passed on: Print it from a script instead.",
+        // The earlier approval stays in the history, without its plan.
+        "The person approved the plan for this item.",
+    ] {
+        assert!(text.contains(has), "no `{has}` in: {text}");
+    }
+    for gone in [
+        "The plan the person approved",
+        "as the approved plan",
+        "Write hello.txt in the root.",
+    ] {
+        assert!(!text.contains(gone), "`{gone}` in: {text}");
+    }
+    std::fs::write(repo.worktree(&key).join("hello.sh"), "echo hello\n").unwrap();
+    done(&engine, &tok, "Write hello.sh");
+
+    // The reviewer checks against the updated plan, and what it asks to
+    // change leaves the plan as it is.
+    wait_for_step(&engine, &key, "review");
+    let tok = lease(&engine, &driver, &key, "review");
+    let text = instructions(&engine, &tok);
+    assert!(
+        text.contains("Write hello.sh, which prints hello."),
+        "{text}"
+    );
+    assert!(!text.contains("The plan the person approved"), "{text}");
+    engine
+        .submit(
+            &tok,
+            &json!({ "result": "changes_requested", "summary": "Close.", "changes": ["Use printf."] }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "implement");
+    assert_eq!(
+        engine.detail(&key).unwrap().plan.unwrap().text,
+        "Write hello.sh, which prints hello."
+    );
+}
+
+#[test]
+fn rework_that_leaves_the_plan_alone_keeps_it_as_approved() {
+    let (repo, _gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = new_item(&engine, &driver);
+    let tok = driver_step(&engine, &driver, &key);
+    plan(&engine, &tok, "Write hello.txt.", "A hello file.");
+    wait_for_step(&engine, &key, "approve-plan");
+    assert_eq!(decide_with(&engine, &key, "approved", None), "");
+    exhaust_implement(&repo, &engine, &driver, &key);
+    assert_eq!(
+        decide_with(&engine, &key, "rework", Some("Fix the typo.")),
+        ""
+    );
+    wait_for_step(&engine, &key, "implement");
+    let kept = engine.detail(&key).unwrap().plan.unwrap();
+    assert_eq!(kept.text, "Write hello.txt.");
+    assert!(kept.approved_at.is_some() && kept.updated_at.is_none());
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("The plan the person approved"), "{text}");
+    assert!(text.contains("their later words win"), "{text}");
+    assert!(!text.contains("updated the item's plan"), "{text}");
+}
+
+#[test]
+fn an_answer_through_mcp_updates_the_plan_for_an_older_implement_action_too() {
+    let (repo, _gh) = project();
+    let path = repo.dir.join("eom/actions/implement.yaml");
+    let old = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, old.replace("  {{plan}}\n", "")).unwrap();
+    git(
+        &repo.dir,
+        &["commit", "-q", "-am", "an older implement action"],
+    );
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = new_item(&engine, &driver);
+    let tok = driver_step(&engine, &driver, &key);
+    plan(&engine, &tok, "Write hello.txt.", "A hello file.");
+    wait_for_step(&engine, &key, "approve-plan");
+    assert_eq!(decide_with(&engine, &key, "approved", None), "");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    engine.ask(&tok, "A text file or a script?").unwrap();
+    wait_for_step(&engine, &key, "needs-attention");
+
+    let mut c = client::Client::start(&repo.dir);
+    let (v, failed) = c.call(
+        "decide",
+        json!({
+            "decision_id": decision(&engine, &key),
+            "result": "retry",
+            "answer": "A script.",
+            "quote": "make it a script",
+            "updated_plan": "Write hello.sh.",
+        }),
+    );
+    assert!(!failed, "{v}");
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    assert!(b.get("approved_plan").is_none(), "{b}");
+    assert_eq!(b["updated_plan"]["text"], "Write hello.sh.", "{b}");
+    assert_eq!(b["updated_plan"]["person_said"], "make it a script", "{b}");
+    assert_eq!(b["updated_plan"]["answer"], "A script.", "{b}");
+}
+
+#[test]
+fn an_approved_change_from_pr_comments_can_update_the_plan() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh);
+    gh.add_collaborator("rev");
+    gh.comment(1, "comment", "rev", "Make it a script.", json!({}));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_change",
+                "summary": "Make it a script.",
+                "change": "Replace hello.txt with hello.sh.",
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-change");
+    let v = driver.next(&engine, &key);
+    assert!(v["rule"].as_str().unwrap().contains("updated_plan"), "{v}");
+
+    // The approved change is what the plan follows, so no answer is needed.
+    assert_eq!(
+        decide_updating(&engine, &key, "approved", None, "Write hello.sh."),
+        ""
+    );
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let b = engine.brief(&tok).unwrap();
+    let why = b["why_here"].as_str().unwrap();
+    assert!(why.contains("Replace hello.txt with hello.sh."), "{why}");
+    let text = b["instructions"].as_str().unwrap();
+    assert!(text.contains("Write hello.sh."), "{text}");
+    assert!(text.contains("as the main agent updated it"), "{text}");
+}
+
+#[test]
+fn an_item_without_a_plan_has_none_to_update() {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "No plan here");
+    exhaust_implement(&repo, &engine, &driver, &key);
+    let v = driver.next(&engine, &key);
+    assert_eq!(v["kind"], "needs_person", "{v}");
+    assert!(!v["rule"].as_str().unwrap().contains("updated_plan"), "{v}");
+    let e = decide_updating(&engine, &key, "rework", Some("Another way."), "Other.");
+    assert!(e.contains("has no approved plan"), "{e}");
+    assert_eq!(
+        decide_with(&engine, &key, "rework", Some("Another way.")),
+        ""
+    );
+    wait_for_step(&engine, &key, "implement");
     assert!(engine.detail(&key).unwrap().plan.is_none());
 }

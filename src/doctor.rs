@@ -867,6 +867,7 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
     };
     if remote.kind == Kind::Github {
         checks.push(ok(format!("Pull requests go to {}", remote.describe())));
+        pr_template_check(p, remote.kind, checks);
         return;
     }
     let cli = remote.kind.cli();
@@ -888,6 +889,30 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
                 remote.host
             ),
         )),
+    }
+    pr_template_check(p, remote.kind, checks);
+}
+
+/// Which of the repository's own pull request templates the reviewer fills
+/// in, as committed on the base branch; nothing when there is none.
+fn pr_template_check(p: &Project, kind: crate::shipped::forge::Kind, checks: &mut Vec<Check>) {
+    let top = p
+        .repo
+        .main_toplevel
+        .clone()
+        .unwrap_or(p.repo.toplevel.clone());
+    let found = crate::pr_template::find(&top, &p.config.base_branch, kind);
+    let word = kind.pr_word();
+    match found.as_slice() {
+        [] => {}
+        [one] => checks.push(ok(format!(
+            "New {word}s use the repository's template, {}: the reviewer fills it in",
+            one.path
+        ))),
+        several => checks.push(ok(format!(
+            "New {word}s use one of the repository's {} templates: the reviewer picks it and fills it in",
+            several.len()
+        ))),
     }
 }
 

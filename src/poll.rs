@@ -1,7 +1,8 @@
 //! `eom poll` (plan §11): one round of what `eom wait` does every minute,
 //! for while no session is open. Due PR checks and queued jobs start, ended
 //! ones are finished, and items that need an agent or the person are
-//! announced, each again on `eom wait`'s re-announce schedule. With
+//! announced, each again on `eom wait`'s re-announce schedule. An item that
+//! ended is announced once, and says so when its PR merged. With
 //! `--notify` each announcement is a desktop notification; the OS timer
 //! (`eom timer install`) runs `eom poll --all --once --notify` every 10 minutes.
 
@@ -171,11 +172,12 @@ fn round_with_runners(
         notify_error: None,
     };
     if notify {
-        for l in &report.lines {
+        for (i, l) in report.lines.iter().enumerate() {
             match send("EO Mini", &l.text) {
                 Ok(()) => report.notified += 1,
                 Err(e) => {
                     report.notify_error = Some(format!("{e:#}"));
+                    engine.retry_ended(&report.lines[i..])?;
                     break;
                 }
             }

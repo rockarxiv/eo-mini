@@ -1,7 +1,8 @@
 //! The description of the pull request EO Mini opens for an item: what
 //! changed, why, and how it was tested, from what the item's workers and
 //! checks recorded, rather than the item's raw text (which goes last, folded
-//! away). `eom:publish` adds its own footer and marker after it. The PR's
+//! away). A repository with its own pull request template gets that one
+//! instead, filled in by the reviewer (`pr_template`). `eom:publish` adds its own footer and marker after it. The PR's
 //! title starts with the item's reference: its outside ticket when it has
 //! one, else EO Mini's own key.
 
