@@ -1,6 +1,6 @@
 //! `eom-tray`: the tray icon and its panel (phase 7). It reads EO Mini's
 //! registry and stores every minute and whenever the panel opens, and
-//! changes nothing.
+//! changes nothing. Pressing an item with a PR opens the PR in the browser.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eom::overview::{Overview, overview};
 use eom_tray::icon::{self, Layout};
-use eom_tray::panel::{self, MARGIN, Theme};
+use eom_tray::panel::{self, MARGIN, Message, Theme};
 use eom_tray::place::{self, Anchor, Rect};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, StartCause, WindowEvent};
@@ -26,7 +26,7 @@ const TICK: Duration = Duration::from_secs(15);
 /// click) closes it rather than opening it again.
 const CLICK_AFTER_HIDE: Duration = Duration::from_millis(400);
 
-const USAGE: &str = "eom-tray: EO Mini's read-only tray. It shows the items in flight and the ones that need you; answer in your agent session.
+const USAGE: &str = "eom-tray: EO Mini's read-only tray. It shows the items in flight and the ones that need you. Click an item that has a pull request to open it in your browser; answer in your agent session.
 
 Usage: eom-tray [--window]
 
@@ -37,7 +37,7 @@ Usage: eom-tray [--window]
 enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
-    Height(u32),
+    Page(Message),
     /// Every [`TICK`], from a thread of its own: the event loop's own timer
     /// (`ControlFlow::WaitUntil`) stops waking it on Linux's GTK loop.
     Tick,
@@ -76,7 +76,7 @@ fn main() {
             }
         }
     }
-    prefer_x11();
+    let made_x11 = prefer_x11();
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -116,12 +116,8 @@ fn main() {
             .with_transparent(!windowed)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_ipc_handler(move |req| {
-                if let Some(Ok(h)) = req
-                    .body()
-                    .strip_prefix("height:")
-                    .map(|h| h.trim().parse::<u32>())
-                {
-                    let _ = p.send_event(UserEvent::Height(h));
+                if let Some(m) = Message::parse(req.body()) {
+                    let _ = p.send_event(UserEvent::Page(m));
                 }
             });
         build_webview(builder, &window)
@@ -224,7 +220,15 @@ fn main() {
                     show(&mut state, &window, &webview, tray.as_ref());
                 }
             }
-            Event::UserEvent(UserEvent::Height(h)) => {
+            Event::UserEvent(UserEvent::Page(Message::Open(item))) => {
+                if let Some(url) = panel::pr_to_open(&state.overview, &item) {
+                    open_in_browser(url, made_x11);
+                    if !state.windowed {
+                        hide(&mut state, &window);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Page(Message::Height(h))) => {
                 state.height = h.min(panel::MAX_HEIGHT);
                 resize(&state, &window);
                 if state.visible && !state.windowed {
@@ -252,8 +256,8 @@ fn main() {
 
 /// On a Wayland desktop, runs under XWayland where it can: Wayland lets no
 /// window place itself, and the panel has to open under its icon. A
-/// `GDK_BACKEND` the person set wins.
-fn prefer_x11() {
+/// `GDK_BACKEND` the person set wins. Says whether it set one.
+fn prefer_x11() -> bool {
     #[cfg(target_os = "linux")]
     if std::env::var_os("GDK_BACKEND").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -261,7 +265,40 @@ fn prefer_x11() {
     {
         // SAFETY: nothing else runs yet; GTK reads it when the loop starts.
         unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+        return true;
     }
+    false
+}
+
+/// Opens a PR's page in the person's default browser. `url` comes from
+/// [`panel::pr_to_open`], so it's always a PR's https address, and it goes
+/// to the opener as one argument, never through a shell. `made_x11` says
+/// that `GDK_BACKEND` is the tray's own doing, which the browser shouldn't
+/// inherit.
+#[cfg(not(windows))]
+fn open_in_browser(url: &str, made_x11: bool) {
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(url).stdin(std::process::Stdio::null());
+    if made_x11 {
+        cmd.env_remove("GDK_BACKEND");
+    }
+    match cmd.spawn() {
+        // xdg-open can last as long as the browser it starts.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("eom-tray can't open {url} ({opener}: {e})."),
+    }
+}
+
+#[cfg(windows)]
+fn open_in_browser(url: &str, _made_x11: bool) {
+    win::open(url);
 }
 
 fn build_window(
@@ -448,11 +485,32 @@ fn position(state: &State, window: &Window) {
 #[cfg(windows)]
 mod win {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Opens an https address with the default browser.
+    pub fn open(url: &str) {
+        let (verb, url) = (wide("open"), wide(url));
+        // SAFETY: the strings end in a nul and outlive the call.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
 
     /// Whether Windows draws the taskbar light (Settings, Personalisation,
     /// Colours, "Choose your default Windows mode").
     pub fn light_taskbar() -> bool {
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
         let name = wide("SystemUsesLightTheme");
         let mut data: u32 = 0;
