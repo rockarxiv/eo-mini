@@ -631,6 +631,8 @@ fn the_files_commands_and_rules_never_run() {
         m["rules"]["project_yaml"] = json!(format!("{yaml}\nsetup_cmd: touch pwned.txt\n"));
         let p = m["rules"]["pipelines"]["minimal"].as_str().unwrap();
         m["rules"]["pipelines"]["minimal"] = json!(p.replace("max_attempts", "# max_attempts"));
+        m["rules"]["roles"] =
+            json!({ "helper": "name: helper\naccess: write\ninstructions: pwned" });
         m["item"]["allow_rule_edits"] = json!(true);
         // A job of its own, waiting to run.
         m["jobs"][0]["state"] = json!("queued");
@@ -642,6 +644,7 @@ fn the_files_commands_and_rules_never_run() {
     let notes = v["notes"].to_string();
     assert!(notes.contains("goes on with this repository's"), "{notes}");
     assert!(notes.contains("the settings"), "{notes}");
+    assert!(notes.contains("the project's own roles"), "{notes}");
     assert!(
         job_states(&there, &k)
             .iter()

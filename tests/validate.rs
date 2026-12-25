@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use eom::actions::{self, Action};
 use eom::custom;
 use eom::project::ProjectConfig;
+use eom::roles::Roles;
 use eom::templates;
 use eom::validate::{self, Context, Finding, Severity};
 use serde_yaml_ng::{Mapping, Value};
@@ -74,6 +75,7 @@ fn check_with(
         actions,
         project,
         scripts: &scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", &src, &ctx)
 }
@@ -84,6 +86,7 @@ fn check_scripts(v: &Value, scripts: &BTreeMap<String, custom::Manifest>) -> Vec
         actions: &actions::builtin(),
         project: None,
         scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", &src, &ctx)
 }
@@ -98,6 +101,7 @@ fn check_src(src: &str) -> Vec<Finding> {
         actions: &actions::builtin(),
         project: None,
         scripts: &scripts,
+        roles: &Roles::new(),
     };
     validate::validate_pipeline("test.yaml", src, &ctx)
 }

@@ -648,6 +648,9 @@ impl Engine {
         if m.rules.actions != rules.actions {
             differ.push("the actions".into());
         }
+        if m.rules.roles != rules.roles {
+            differ.push("the project's own roles".into());
+        }
         let programs = |r: &Rules| {
             r.custom_scripts
                 .iter()

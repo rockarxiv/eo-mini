@@ -48,7 +48,7 @@ An item can't be exported while a worker or a job is running for it: pause it, l
 
 EO Mini treats the file as untrusted:
 
-- **Its commands never run.** The pipeline, actions, scripts, setup and test commands are the ones in your repository, on the base branch at the commit the item started from (or as it is now, if your base branch doesn't have that commit). The import says when they differ from the ones it ran on before. If your pipeline doesn't have the step the item is on, the import is refused.
+- **Its commands never run.** The pipeline, actions, your own worker roles, scripts, setup and test commands are the ones in your repository, on the base branch at the commit the item started from (or as it is now, if your base branch doesn't have that commit). The import says when they differ from the ones it ran on before. If your pipeline doesn't have the step the item is on, the import is refused.
 - Every size, name and commit in it is checked, git checks each object, and nothing in it chooses a path or moves a branch you have. It's refused when it names a base branch as the item's own. The import says which branch on the remote the item's pushes go to: check that it's one of the item's.
 - **What it says happened can't be checked**: that its tests passed, or that someone approved the plan or the review. Its branch is someone's code, and your setup and tests run it once you resume. Look first (`git diff <base>..<branch>`, as the import prints), and resume it only if you'd run that person's branch anyway. Pushes and replies then go out from your account.
 

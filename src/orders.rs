@@ -315,12 +315,41 @@ const WORKER_BRIEF_RULES: &str = "Use only brief, item_detail, attachment_read, 
 
 const DRIVER_BRIEF_RULES: &str = "This step is yours, the driver's: do it in this session and start no subagent for it. Read the item's worktree, but edit, create and delete nothing there, and run no command that changes it. Use this token only with brief, item_detail, attachment_read, heartbeat, ask and submit. Submit once, when the step is done; then call next.";
 
-/// The approved plan as the `{{plan}}` placeholder gives it: a short
-/// section, or nothing when the item has none.
-fn plan_section(p: &crate::engine::ApprovedPlan) -> String {
+/// What a worker does with an updated plan where it and the person's words
+/// part ways.
+const UPDATED_PLAN_NOTE: &str =
+    "The person hasn't read this version, so where it and their own words differ, their words win.";
+
+/// The rule on the item's plan beside a brief whose action has no `{{plan}}`.
+const PLAN_RULE: &str = "Work to this plan; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.";
+
+/// What the driver may do to the item's plan while the person decides.
+const UPDATE_PLAN_RULE: &str = "This item has a plan (plan in item_detail). If what the person says here, or the change they approve, changes that plan, update it yourself before you call decide: write the whole plan again with their change in it and pass it as updated_plan, with their instructions as answer. Don't ask them to approve it again; tell them in a line what changed in it. Leave updated_plan out when the plan still holds, as for a small fix, and never change the plan on your own idea.";
+
+/// The item's plan as the `{{plan}}` placeholder gives it: a short section,
+/// or nothing when the item has none.
+fn plan_section(p: &crate::engine::ItemPlan) -> String {
+    let follow = "The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:";
+    if let Some(at) = &p.updated_at {
+        let mut out = format!(
+            "The plan for this item, as the main agent updated it ({at}) from what the person said after approving an earlier one. {UPDATED_PLAN_NOTE} {follow}\n\n{}",
+            p.text.trim()
+        );
+        let quote = p.quote.as_deref().map(str::trim).unwrap_or_default();
+        if !quote.is_empty() {
+            out.push_str(&format!("\n\nThe person's words: {quote}"));
+        }
+        if let Some(a) = p.answer.as_deref().map(str::trim)
+            && !quote.contains(a)
+        {
+            out.push_str(&format!("\n\nTheir instructions, as passed on: {a}"));
+        }
+        out.push('\n');
+        return out;
+    }
     let mut out = format!(
-        "The plan the person approved for this item ({}), before anything was built. The change follows it; where it turns out wrong or incomplete, that's said in the notes, or the person is asked, rather than doing something else quietly:\n\n{}",
-        p.approved_at,
+        "The plan the person approved for this item ({}), before anything was built. Where they have said something different since, their later words win. {follow}\n\n{}",
+        p.approved_at.as_deref().unwrap_or_default(),
         p.text.trim()
     );
     if let Some(a) = &p.answer {
@@ -340,8 +369,27 @@ fn driver_step_rule(tok: &str) -> String {
     )
 }
 
-fn worker_prompt(role: &str, tok: &str) -> String {
+fn worker_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str) -> String {
+    use crate::roles::Access;
+    // A role of the project's own: its standing rules are in the brief, and
+    // its limits are those of its access.
+    let own = own.map(|r| {
+        let limits = match r.access {
+            Access::Read => "Only read: edit no file and run no command.",
+            Access::Run => {
+                "Read, and run only commands that change nothing; edit, create and delete no file."
+            }
+            Access::Edit => {
+                "Edit files only in the directory the brief names, by absolute path. Don't commit; EO Mini commits for you."
+            }
+        };
+        format!(
+            "You work as this project's own role {}: the brief's role_rules say what your job is, in place of any other description of it you were given. {limits}",
+            r.name
+        )
+    });
     let work = match role {
+        _ if own.is_some() => own.as_deref().unwrap_or_default(),
         "implementer" => {
             "Edit files only in the directory it names, by absolute path. Don't commit; EO Mini commits for you. Before you submit, run only the tests that cover the code you changed, none if the brief says the item's tests are none: EO Mini's checks run the item's tests after you submit, and CI runs everything. Say in your notes which tests you ran and which you couldn't run."
         }
@@ -356,7 +404,8 @@ fn worker_prompt(role: &str, tok: &str) -> String {
 /// The roles whose worker carries on across an item's laps when the host can
 /// continue it: the implementer keeps what it learned about the change (EO
 /// keeps one implementer thread per item). A reviewer starts fresh each time,
-/// for a fresh read.
+/// for a fresh read. A project's own role follows its access: one that edits
+/// carries on, any other starts fresh.
 pub const CONTINUED_ROLES: &[&str] = &["implementer"];
 
 /// The longest `worker_id` EO Mini keeps.
@@ -394,10 +443,10 @@ pub struct WorkerReport {
     pub continued: Option<bool>,
 }
 
-fn continue_prompt(role: &str, tok: &str, from: &str) -> String {
+fn continue_prompt(role: &str, own: Option<&crate::roles::Role>, tok: &str, from: &str) -> String {
     format!(
         "There's a new EO Mini order for the item you worked on as order {from}: {tok}. That earlier token has ended; use only {tok} from now on. Call the eom MCP server's brief tool with order_token \"{tok}\" first: it says why the item came back to you. {}",
-        worker_prompt(role, tok)
+        worker_prompt(role, own, tok)
             .split_once(" first. ")
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_default()
@@ -1120,6 +1169,15 @@ impl Engine {
                 "{} In decide, pass as shown what you put to the person, in your own words.",
                 v["rule"].as_str().unwrap_or_default()
             ));
+            let choices: Vec<String> = serde_json::from_str(&results).unwrap_or_default();
+            if let Some(step) = &item.step
+                && self.plan_may_change(&item, step, &choices)?
+            {
+                v["rule"] = json!(format!(
+                    "{} {UPDATE_PLAN_RULE}",
+                    v["rule"].as_str().unwrap_or_default()
+                ));
+            }
             // Kept with the decision, so a later look sees what was asked.
             self.conn().execute(
                 "UPDATE decisions SET relayed = ?1 WHERE id = ?2",
@@ -1513,21 +1571,40 @@ impl Engine {
             }
             return Ok(v);
         }
+        // A role of the project's own runs on the shipped agent with the
+        // same access, under the limits that agent has.
+        let own_role = ir.own_role(&role);
+        let shipped = own_role
+            .as_ref()
+            .map_or(role.as_str(), |r| r.access.shipped_role());
         // A role the project gives skills or MCP servers runs on the
         // project's own Claude Code agent (`eom install --agent claude`),
         // with the usual agent as its fallback.
+        let has_extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r).is_some(),
+            None => {
+                crate::agents::ROLES.contains(&role.as_str())
+                    && crate::agents::for_role(&self.project.config, &role).is_some()
+            }
+        };
+        // An agent file written when the role had more access than the item's
+        // rules give it would hand the worker tools it may not have.
+        let too_wide = own_role.as_ref().is_some_and(|r| {
+            crate::agents::claude_file_access(&crate::agents::claude_file(
+                &self.project.repo.toplevel,
+                &role,
+            ))
+            .is_some_and(|a| a > r.access)
+        });
         let own = match host {
-            Host::ClaudeCode | Host::ClaudePlugin
-                if crate::agents::ROLES.contains(&role.as_str())
-                    && crate::agents::for_role(&self.project.config, &role).is_some() =>
-            {
+            Host::ClaudeCode | Host::ClaudePlugin if has_extras && !too_wide => {
                 Some(crate::agents::claude_name(&role))
             }
             _ => None,
         };
         let (agent, fallback, mut rule) = match &own {
             Some(name) => {
-                let fallback = host.agent(&role).to_string();
+                let fallback = host.agent(shipped).to_string();
                 let rule = format!(
                     "{} If the host says there is no {name} agent, spawn {fallback} with the same prompt instead, and tell the person this project's {name} agent wasn't found, so the worker went without the skills and MCP servers eom/ gives the {role} (`eom install --agent claude` in the folder this session started in writes it; then start a new session).",
                     host.spawn_rule_for(name)
@@ -1535,12 +1612,15 @@ impl Engine {
                 (name.clone(), fallback, rule)
             }
             None => {
-                let agent = host.agent(&role);
-                (
-                    agent.to_string(),
-                    host.fallback_agent().to_string(),
-                    host.spawn_rule(agent),
-                )
+                let agent = host.agent(shipped);
+                let mut rule = host.spawn_rule(agent);
+                if has_extras && too_wide && matches!(host, Host::ClaudeCode | Host::ClaudePlugin) {
+                    rule = format!(
+                        "{rule} Tell the person {} lets the {role} do more than its role file allows, so the worker runs without the skills and MCP servers eom/ gives it until `eom install --agent claude` writes that file again and a new session starts.",
+                        crate::agents::claude_name(&role)
+                    );
+                }
+                (agent.to_string(), host.fallback_agent().to_string(), rule)
             }
         };
         let model = host
@@ -1553,7 +1633,10 @@ impl Engine {
             "UPDATE leases SET agent = ?1, model = ?2 WHERE order_id = ?3 AND generation = ?4",
             params![agent, model, order.id, generation],
         )?;
-        let carry_on = CONTINUED_ROLES.contains(&role.as_str());
+        let carry_on = match &own_role {
+            Some(r) => r.access == crate::roles::Access::Edit,
+            None => CONTINUED_ROLES.contains(&role.as_str()),
+        };
         let earlier = if carry_on && !watcher && !self.is_watcher(driver)? {
             self.earlier_worker(
                 &item,
@@ -1585,7 +1668,7 @@ impl Engine {
             json!({
                 "worker_id": worker,
                 "from_order": from,
-                "prompt": continue_prompt(&role, &tok, from),
+                "prompt": continue_prompt(&role, own_role.as_ref(), &tok, from),
             })
         });
         if let Some((worker, from)) = &earlier {
@@ -1608,7 +1691,7 @@ impl Engine {
             "agent": agent,
             "fallback_agent": fallback,
             "order": tok,
-            "prompt": worker_prompt(&role, &tok),
+            "prompt": worker_prompt(&role, own_role.as_ref(), &tok),
             "rule": rule,
         });
         if let Some(m) = model {
@@ -1856,7 +1939,7 @@ impl Engine {
         let history = self.history_text(&item, order.entry_id)?;
         let history_in_brief =
             action.brief.contains("{{history}}") || action.brief.contains("{{ history }}");
-        let plan = self.approved_plan(item.id)?;
+        let plan = self.item_plan(item.id)?;
         let plan_text = plan.as_ref().map(plan_section).unwrap_or_default();
         let plan_in_brief = actions::placeholders(&action.brief)
             .iter()
@@ -1925,14 +2008,26 @@ impl Engine {
             },
         });
         // An action file written before `{{plan}}` existed still gets the
-        // approved plan, beside its instructions.
-        if !plan_in_brief && let Some(p) = &plan {
+        // plan, beside its instructions, under a name that says whether the
+        // person approved it.
+        if !plan_in_brief
+            && let Some(p) = &plan
+            && let Some(at) = &p.updated_at
+        {
+            brief["updated_plan"] = json!({
+                "text": p.text,
+                "updated_at": at,
+                "person_said": p.quote,
+                "answer": p.answer,
+                "rule": format!("The main agent updated the item's plan from what the person said here. {UPDATED_PLAN_NOTE} {PLAN_RULE}"),
+            });
+        } else if !plan_in_brief && let Some(p) = &plan {
             brief["approved_plan"] = json!({
                 "text": p.text,
                 "summary": p.summary,
                 "approved_at": p.approved_at,
                 "added": p.answer,
-                "rule": "The person approved this plan for the item before it was built. Work to it; where it turns out wrong or incomplete, say so in your answer or call ask, rather than quietly doing something else.",
+                "rule": format!("The person approved this plan for the item before it was built. Where they have said something different since, their later words win. {PLAN_RULE}"),
             });
         }
         // An action file written before `{{history}}` existed still gets
@@ -1952,11 +2047,30 @@ impl Engine {
         }
         // The role's extras, as `next` reads them (no role is the implementer).
         let role = step.role.as_deref().unwrap_or("implementer");
-        if let Some(e) = crate::agents::for_role(&self.project.config, role) {
+        let own_role = self.item_rules(&item)?.own_role(role);
+        let extras = match &own_role {
+            Some(r) => crate::agents::for_custom(&self.project.config, r),
+            None => crate::agents::for_role(&self.project.config, role).cloned(),
+        };
+        if let Some(e) = &extras {
             brief["agent_extras"] = crate::agents::brief_part(e);
+        }
+        if let Some(r) = &own_role {
+            brief["role_rules"] = r.brief_part();
         }
         if let Some(files) = self.brief_attachments(item.id)? {
             brief["attachments"] = files;
+        }
+        // The repository's own pull request template, for the reviewer to
+        // fill in with its approval (`pr_template`).
+        if let Some(ask) = self.pr_template_ask(&item, &step, &action)? {
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["instructions"] = json!(format!(
+                "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
+                instructions.trim_end(),
+                ask.kind.pr_word()
+            ));
+            brief["answer_schema"] = ask.answer_schema(&action);
         }
         if !notes.is_empty() {
             brief["person_notes"] = json!({
@@ -2224,7 +2338,25 @@ impl Engine {
         let order = self.tx(|| self.worker_call(tok, now))?;
         let item = self.item_by_id(order.item_id)?;
         let (step, action) = self.step_action(&item, &order.step)?;
-        let errors = schema_errors(&action.schema, answer)?;
+        // The filled pull request template is EO Mini's own field, checked
+        // apart from the action's schema (`pr_template`).
+        let template_ask = self.pr_template_ask(&item, &step, &action)?;
+        let mut own_answer = answer.clone();
+        let filled = match &template_ask {
+            Some(_) => own_answer
+                .as_object_mut()
+                .and_then(|o| o.remove(crate::pr_template::FIELD)),
+            None => None,
+        };
+        let mut errors = schema_errors(&action.schema, &own_answer)?;
+        if let Some(ask) = &template_ask
+            && own_answer[&action.result_field] == crate::pr_template::APPROVED
+        {
+            errors.extend(ask.problems(filled.as_ref())?);
+            if let Some(f) = filled.filter(|f| !f.is_null()) {
+                own_answer[crate::pr_template::FIELD] = f;
+            }
+        }
         if !errors.is_empty() {
             return Ok(json!({
                 "status": "invalid",
@@ -2257,6 +2389,9 @@ impl Engine {
             self.drop_empty_leftovers(&item)?;
         }
         let verify_now = verifies && result != "no_change";
+        let ir = self.item_rules(&item)?;
+        let reviews = ir.reviews(&step);
+        let own_role = step.role.as_deref().and_then(|r| ir.own_role(r));
         let mut verify_job: Option<String> = None;
         self.tx(|| {
             let current = self.order_by_id(order.id)?;
@@ -2286,7 +2421,7 @@ impl Engine {
                 "submitted",
                 json!({ "order": tok, "result": result }),
             )?;
-            if step.role.as_deref() == Some("reviewer") {
+            if reviews {
                 self.conn().execute(
                     "UPDATE items SET last_reviewed_commit = last_verified_commit WHERE id = ?1",
                     [order.item_id],
@@ -2313,8 +2448,13 @@ impl Engine {
             } else {
                 "handoff"
             };
-            let mut payload = answer.clone();
+            let mut payload = own_answer.clone();
             payload["order"] = json!(tok);
+            if let Some(r) = &own_role
+                && payload.get("role").is_none()
+            {
+                payload["role"] = json!(r.name);
+            }
             self.route(order.item_id, &order.step, &result, kind, payload)
         })?;
         let _ = self.tick_at(self.now());
@@ -2667,6 +2807,10 @@ fn history_payload(kind: &str, mut payload: Value) -> Value {
     {
         o.remove("plan");
     }
+    // The plan as it is now has its own place in the brief.
+    if kind == "plan_approved" || payload["updated_plan"].is_string() {
+        payload["earlier"] = json!(true);
+    }
     if kind == "verify_failed"
         && let Some(checks) = payload["verification"]["checks"].as_array_mut()
     {
@@ -2687,6 +2831,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
     let p = &entry["payload"];
     let from = entry["from_step"].as_str();
     let result = entry["result"].as_str().unwrap_or_default();
+    let earlier = p["earlier"].as_bool() == Some(true);
     let mut lines: Vec<String> = Vec::new();
     match entry["kind"].as_str().unwrap_or_default() {
         "first_run" => lines.push(format!("This is the item's first step, {step}.")),
@@ -2979,9 +3124,10 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             }
         }
         "plan_approved" => {
-            lines.push(
-                "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
-            );
+            lines.push(match earlier {
+                true => "The person approved the plan for this item.".to_string(),
+                false => "The person approved the plan for this item; it's in this brief as the approved plan. Build what it says.".to_string(),
+            });
             if let Some(a) = p["answer"].as_str().filter(|a| !a.trim().is_empty()) {
                 lines.push(format!("The person added: {}", a.trim()));
             }
@@ -3043,6 +3189,12 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
         }
+    }
+    if p["updated_plan"].is_string() {
+        lines.push(match earlier {
+            true => "The main agent updated the item's plan from this.".to_string(),
+            false => "The main agent updated the item's plan from this, and the plan in this brief is the updated one. Bring the work in line with it.".to_string(),
+        });
     }
     if attempt > 1 {
         match max {
