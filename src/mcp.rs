@@ -476,6 +476,13 @@ pub struct DecideParams {
     /// the decision for a later look at the run.
     #[serde(default)]
     pub shown: Option<String>,
+    /// Only when the item has a plan and what the person just said changes
+    /// it: the whole plan again, as you updated it with what they said (and
+    /// put their instructions in `answer`). It replaces the plan in every
+    /// later brief, and the person isn't asked to approve it again. Leave it
+    /// out when the plan still holds.
+    #[serde(default)]
+    pub updated_plan: Option<String>,
     /// Only with `allow_finding`, and only when the person separately said
     /// yes to allowing the finding for every later item too: EO Mini adds it
     /// to eom/allowed-findings.yaml, which the person then commits.
@@ -1782,7 +1789,7 @@ impl Server {
                 anyhow::bail!("allow_for_future_items goes with the allow_finding result");
             }
             let driver = me.driver_id(engine).ok();
-            let d = engine.decide_as(
+            let d = engine.decide_with_plan(
                 &p.decision_id,
                 &p.result,
                 p.answer.as_deref(),
@@ -1790,6 +1797,7 @@ impl Server {
                 Some(p.quote.trim()),
                 driver.as_deref(),
                 p.shown.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                p.updated_plan.as_deref(),
             )?;
             let mut v = serde_json::to_value(d)?;
             if future {
