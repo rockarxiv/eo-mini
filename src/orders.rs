@@ -1945,6 +1945,17 @@ impl Engine {
         if let Some(files) = self.brief_attachments(item.id)? {
             brief["attachments"] = files;
         }
+        // The repository's own pull request template, for the reviewer to
+        // fill in with its approval (`pr_template`).
+        if let Some(ask) = self.pr_template_ask(&item, &step, &action)? {
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["instructions"] = json!(format!(
+                "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
+                instructions.trim_end(),
+                ask.kind.pr_word()
+            ));
+            brief["answer_schema"] = ask.answer_schema(&action);
+        }
         if !notes.is_empty() {
             brief["person_notes"] = json!({
                 "notes": notes,
@@ -2211,7 +2222,25 @@ impl Engine {
         let order = self.tx(|| self.worker_call(tok, now))?;
         let item = self.item_by_id(order.item_id)?;
         let (step, action) = self.step_action(&item, &order.step)?;
-        let errors = schema_errors(&action.schema, answer)?;
+        // The filled pull request template is EO Mini's own field, checked
+        // apart from the action's schema (`pr_template`).
+        let template_ask = self.pr_template_ask(&item, &step, &action)?;
+        let mut own_answer = answer.clone();
+        let filled = match &template_ask {
+            Some(_) => own_answer
+                .as_object_mut()
+                .and_then(|o| o.remove(crate::pr_template::FIELD)),
+            None => None,
+        };
+        let mut errors = schema_errors(&action.schema, &own_answer)?;
+        if let Some(ask) = &template_ask
+            && own_answer[&action.result_field] == crate::pr_template::APPROVED
+        {
+            errors.extend(ask.problems(filled.as_ref())?);
+            if let Some(f) = filled.filter(|f| !f.is_null()) {
+                own_answer[crate::pr_template::FIELD] = f;
+            }
+        }
         if !errors.is_empty() {
             return Ok(json!({
                 "status": "invalid",
@@ -2300,7 +2329,7 @@ impl Engine {
             } else {
                 "handoff"
             };
-            let mut payload = answer.clone();
+            let mut payload = own_answer.clone();
             payload["order"] = json!(tok);
             self.route(order.item_id, &order.step, &result, kind, payload)
         })?;
