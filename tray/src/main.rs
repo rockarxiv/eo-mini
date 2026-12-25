@@ -10,6 +10,7 @@ use eom::overview::{Overview, overview};
 use eom_tray::icon::{self, Layout};
 use eom_tray::panel::{self, MARGIN, Message, Theme};
 use eom_tray::place::{self, Anchor, Rect};
+use eom_tray::visibility::{Leaving, Press, Visibility};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -22,9 +23,6 @@ use wry::{NewWindowResponse, WebView, WebViewBuilder};
 const READ_EVERY: Duration = Duration::from_secs(60);
 /// How often the panel's "Checked …" line is brought up to date.
 const TICK: Duration = Duration::from_secs(15);
-/// A click this soon after the panel closed itself (it lost focus to the
-/// click) closes it rather than opening it again.
-const CLICK_AFTER_HIDE: Duration = Duration::from_millis(400);
 
 const USAGE: &str = "eom-tray: EO Mini's read-only tray. It shows the items in flight and the ones that need you. Click an item that has a pull request to open it in your browser; answer in your agent session.
 
@@ -38,6 +36,9 @@ enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Page(Message),
+    /// Windows: the panel's window stopped being the active one.
+    #[cfg(windows)]
+    Inactive,
     /// Every [`TICK`], from a thread of its own: the event loop's own timer
     /// (`ControlFlow::WaitUntil`) stops waking it on Linux's GTK loop.
     Tick,
@@ -48,8 +49,7 @@ struct State {
     windowed: bool,
     overview: Overview,
     read_at: Option<Instant>,
-    visible: bool,
-    hidden_at: Option<Instant>,
+    visibility: Visibility,
     anchor: Anchor,
     /// The panel's height in logical pixels, as the page last reported it.
     height: u32,
@@ -123,13 +123,20 @@ fn main() {
         build_webview(builder, &window)
     };
 
+    #[cfg(windows)]
+    {
+        let p = proxy.clone();
+        win::on_inactive(&window, move || {
+            let _ = p.send_event(UserEvent::Inactive);
+        });
+    }
+
     let mut state = State {
         theme,
         windowed,
         overview: Overview::default(),
         read_at: None,
-        visible: windowed,
-        hidden_at: None,
+        visibility: Visibility::new(Leaving::native(), windowed),
         anchor: Anchor {
             icon: None,
             point: (0, 0),
@@ -178,7 +185,7 @@ fn main() {
             Event::UserEvent(UserEvent::Tick) => {
                 if state.read_at.is_none_or(|t| t.elapsed() >= READ_EVERY) {
                     refresh(&mut state, &webview, tray.as_ref());
-                } else if state.visible {
+                } else if state.visibility.visible() {
                     render(&state, &webview);
                 }
             }
@@ -188,15 +195,10 @@ fn main() {
                 position,
                 rect,
                 ..
-            })) => {
-                if state.visible {
-                    hide(&mut state, &window);
-                } else if state
-                    .hidden_at
-                    .is_some_and(|t| t.elapsed() < CLICK_AFTER_HIDE)
-                {
-                    state.hidden_at = None;
-                } else {
+            })) => match state.visibility.pressed(Instant::now()) {
+                Press::Close => hide(&mut state, &window),
+                Press::Nothing => {}
+                Press::Open => {
                     state.anchor = Anchor {
                         icon: Some(Rect {
                             x: rect.position.x.round() as i32,
@@ -208,11 +210,15 @@ fn main() {
                     };
                     show(&mut state, &window, &webview, tray.as_ref());
                 }
+            },
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Inactive) => {
+                lost(&mut state, &window, Leaving::Activation);
             }
             Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == quit_item.id() {
                     *control_flow = ControlFlow::Exit;
-                } else if e.id == show_item.id() && !state.visible {
+                } else if e.id == show_item.id() && !state.visibility.visible() {
                     state.anchor = Anchor {
                         icon: None,
                         point: (0, 0),
@@ -231,15 +237,12 @@ fn main() {
             Event::UserEvent(UserEvent::Page(Message::Height(h))) => {
                 state.height = h.min(panel::MAX_HEIGHT);
                 resize(&state, &window);
-                if state.visible && !state.windowed {
+                if state.visibility.visible() && !state.windowed {
                     position(&state, &window);
                 }
             }
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::Focused(false) if !state.windowed && state.visible => {
-                    hide(&mut state, &window);
-                    state.hidden_at = Some(Instant::now());
-                }
+                WindowEvent::Focused(false) => lost(&mut state, &window, Leaving::Focus),
                 WindowEvent::CloseRequested => {
                     if state.windowed {
                         *control_flow = ControlFlow::Exit;
@@ -432,12 +435,20 @@ fn show(state: &mut State, window: &Window, webview: &WebView, tray: Option<&Tra
     position(state, window);
     window.set_visible(true);
     window.set_focus();
-    state.visible = true;
+    state.visibility.opened();
+}
+
+/// The panel lost the focus or stopped being active: closes it if that
+/// means the person went elsewhere.
+fn lost(state: &mut State, window: &Window, what: Leaving) {
+    if state.visibility.lost(what, Instant::now()) {
+        hide(state, window);
+    }
 }
 
 fn hide(state: &mut State, window: &Window) {
     window.set_visible(false);
-    state.visible = false;
+    state.visibility.closed();
 }
 
 fn resize(state: &State, window: &Window) {
@@ -484,12 +495,68 @@ fn position(state: &State, window: &Window) {
 
 #[cfg(windows)]
 mod win {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY,
+    };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Which of the window's subclasses is ours; wry has its own.
+    const SUBCLASS: usize = 1;
+
+    type Told = Box<dyn Fn()>;
+
+    /// Calls `told` each time `window` stops being the active window. tao
+    /// only reports the keyboard focus, which the web view inside the window
+    /// takes for itself (see [`eom_tray::visibility::Leaving`]). Call it on
+    /// the window's own thread.
+    pub fn on_inactive(window: &tao::window::Window, told: impl Fn() + 'static) {
+        let told: *mut Told = Box::into_raw(Box::new(Box::new(told)));
+        // SAFETY: the window is alive and this is its thread. `told` lives
+        // until `subclass` takes it back with the window's last message.
+        let set = unsafe {
+            SetWindowSubclass(
+                window.hwnd() as HWND,
+                Some(subclass),
+                SUBCLASS,
+                told as usize,
+            )
+        };
+        assert!(set != 0, "eom-tray can't watch its window");
+    }
+
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        told: usize,
+    ) -> LRESULT {
+        let told = told as *mut Told;
+        // SAFETY: Windows calls this on the window's thread, with the `told`
+        // that `on_inactive` gave, which only WM_NCDESTROY, the window's
+        // last message, takes back.
+        unsafe {
+            match msg {
+                // The low word says how; the high word, whether it's minimised.
+                WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => (*told)(),
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS);
+                    drop(Box::from_raw(told));
+                }
+                _ => {}
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
     }
 
     /// Opens an https address with the default browser.

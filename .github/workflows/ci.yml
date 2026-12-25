@@ -90,6 +90,9 @@ jobs:
         run: cargo clippy --locked -p eom-tray --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked -p eom-tray --no-fail-fast
+      - name: The panel on a real desktop
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p eom-tray --test windows_panel -- --ignored
       - name: Tests without the window libraries
         run: cargo test --locked -p eom-tray --no-default-features
       - name: Build

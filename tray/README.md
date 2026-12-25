@@ -1,6 +1,6 @@
 # eom-tray
 
-EO Mini's read-only tray (phase 7). An icon in the menu bar, the system tray or the top bar, the robot head logo, shows how many items are open, with an orange dot when one needs you. Click it and a small panel lists them: **Needs you** (each item's key, title and what it waits on) and **Running** (key, title, the step it's on, such as `implement · try 2 of 3` or `watching PR #93`, and a bar with a segment per step of its pipeline's main line). The footer says when it last looked. Click an item that has a pull request (a merge request on GitLab) to open it in your browser.
+EO Mini's read-only tray (phase 7). An icon in the menu bar, the system tray or the top bar, the robot head logo, shows how many items are open, with an orange dot when one needs you. Click it and a small panel lists them: **Needs you** (each item's key, title and what it waits on) and **Running** (key, title, the step it's on, such as `implement · try 2 of 3` or `watching PR #93`, and a bar with a segment per step of its pipeline's main line). The footer says when it last looked. The panel stays open until you click elsewhere, click the icon again or open an item. Click an item that has a pull request (a merge request on GitLab) to open it in your browser.
 
 It only reads. It reads the same registry and stores as `eom status`, every minute and whenever the panel opens, and changes nothing: you answer in your agent session, as before. The one thing to press is an item with a pull request. What opens is the `https` address EO Mini recorded when it opened that pull request, looked up in its store; the panel's page only says which item you pressed, so nothing in an item's text can open anything. An item with no pull request yet does nothing. It needs no daemon.
 
@@ -28,7 +28,8 @@ CI builds it on Linux, macOS and Windows and keeps the binaries as artifacts (`e
 - `src/panel.rs`: the panel's page with the three looks from the mocks (macOS light, Windows light, GNOME dark), the HTML drawn from an overview, and which PR a pressed item opens. Item text is escaped; the page allows no network and no scripts but its own.
 - `src/icon.rs`: the icon's pixels, the robot head drawn in code (no image files), and the tooltip.
 - `src/place.rs`: where the panel opens: under an icon at the top of the screen, above one at the bottom, in the top right corner when the tray doesn't say.
+- `src/visibility.rs`: what opens and closes the panel. On Windows it closes when its window stops being the active one, not when it loses the keyboard focus: the web view inside it takes that for itself.
 - `src/main.rs` (the `gui` feature): the window (`tao`), the web view (`wry`), the tray icon (`tray-icon`), and opening the browser (`xdg-open`, macOS's `open` or Windows' own call).
 - The data comes from `eom::overview` in the main crate.
 
-`cargo test -p eom-tray --no-default-features` tests the panel, the icon and the placement on any machine without the window libraries.
+`cargo test -p eom-tray --no-default-features` tests the panel, the icon, the placement and what opens and closes the panel on any machine without the window libraries. `tests/windows_panel.rs` presses the real tray's icon on a Windows desktop and checks that the panel stays open; it moves the mouse, so it's ignored unless you ask for it (`cargo test -p eom-tray --test windows_panel -- --ignored`), as CI does.

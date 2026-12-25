@@ -969,6 +969,7 @@ dependencies = [
  "objc2-foundation",
  "serde_json",
  "tao",
+ "tempfile",
  "tray-icon",
  "windows-sys 0.101.0",
  "wry",
