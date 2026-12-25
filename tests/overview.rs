@@ -59,6 +59,7 @@ fn the_overview_splits_items_into_needs_you_and_running() {
     let r = &p.running[0];
     assert_eq!(r.label, "review");
     assert_eq!(r.progress, Some(Progress { done: 1, of: 2 }));
+    assert_eq!(r.pr, None, "no PR yet, so nothing to open");
     let w = &p.running[1];
     assert_eq!(w.label, "implement");
     assert_eq!(w.progress, Some(Progress { done: 0, of: 2 }));
@@ -79,6 +80,36 @@ fn the_overview_splits_items_into_needs_you_and_running() {
     assert_eq!(card.label, "question for you");
     assert_eq!(card.step.as_deref(), Some("needs-attention"));
     assert!(p.running.iter().all(|c| c.key != reviewing));
+}
+
+#[test]
+fn an_item_with_a_pr_carries_its_page() {
+    let (repo, gh) = common::delivery::project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = common::delivery::watching(&engine, &driver, &repo, &gh);
+    let me = engine.project.info().unwrap();
+    let card = || {
+        let o = overview(eom::ids::now_ms()).unwrap();
+        let p = o.projects.into_iter().find(|p| p.id == me.id).unwrap();
+        p.running.into_iter().find(|c| c.key == key).unwrap()
+    };
+    let c = card();
+    assert_eq!(c.label, "watching PR #1");
+    let pr = c.pr.expect("the PR's page");
+    assert_eq!(pr.number, 1);
+    assert_eq!(Some(pr.url), engine.item(&key).unwrap().pr_url);
+
+    // An address that isn't this PR's page is never offered.
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET pr_url = 'https://evil.example/' WHERE key = ?1",
+            [key.as_str()],
+        )
+        .unwrap();
+    assert_eq!(card().pr, None);
 }
 
 #[test]
