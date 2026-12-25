@@ -1303,7 +1303,10 @@ fn run() -> ExitCode {
                 validate::validate_builtin()
             } else if files.is_empty() {
                 match commands::require_project(&cwd) {
-                    Ok(p) => validate::validate_project_dir(&p.eom_dir, &p.repo.toplevel),
+                    Ok(p) => match validate::validate_project(&p) {
+                        Ok(r) => r,
+                        Err(e) => return fail(e),
+                    },
                     Err(e) => return fail(e),
                 }
             } else {
@@ -2622,6 +2625,9 @@ fn project_actions(eom_dir: &std::path::Path) -> Vec<(String, actions::Action)> 
 }
 
 fn print_validation(report: &validate::Report) {
+    if let Some(note) = &report.note {
+        println!("{note}");
+    }
     for f in &report.findings {
         println!("{f}");
     }
