@@ -1285,6 +1285,13 @@ pub fn validate_settings(
             );
         }
     }
+    if let Some(why) = c
+        .pr_title
+        .as_deref()
+        .and_then(crate::pr_description::format_problem)
+    {
+        out.error(None, "pr-title", why);
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

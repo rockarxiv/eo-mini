@@ -4,7 +4,8 @@
 //! away). A repository with its own pull request template gets that one
 //! instead, filled in by the reviewer (`pr_template`). `eom:publish` adds its own footer and marker after it. The PR's
 //! title starts with the item's reference: its outside ticket when it has
-//! one, else EO Mini's own key.
+//! one, else EO Mini's own key. A repository whose CI checks titles sets its
+//! own format instead (`pr_title`, see [`title_as`]).
 
 use serde_json::Value;
 
@@ -21,18 +22,130 @@ pub fn reference<'a>(ticket: Option<&'a str>, key: &'a str) -> &'a str {
 /// starts with the reference.
 pub fn title(title: &str, reference: &str) -> String {
     let title = title.trim();
-    let starts = title
-        .get(..reference.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(reference))
-        && !title[reference.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric());
-    if starts || reference.is_empty() {
+    if reference.is_empty() || after_start(title, reference).is_some() {
         title.to_string()
     } else {
         format!("{reference}: {title}")
     }
+}
+
+/// What follows `start` in `text`, when `text` starts with it (case
+/// ignored) and it doesn't end in the middle of a word or number there:
+/// `APP-1` doesn't start `APP-12`.
+fn after_start<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let head = text.get(..start.len())?;
+    let rest = &text[start.len()..];
+    let mid_word =
+        start.ends_with(char::is_alphanumeric) && rest.starts_with(char::is_alphanumeric);
+    (head.eq_ignore_ascii_case(start) && !mid_word).then_some(rest)
+}
+
+/// What comes before `end` in `text`, as [`after_start`] from the other side.
+fn before_end<'a>(text: &'a str, end: &str) -> Option<&'a str> {
+    let at = text.len().checked_sub(end.len())?;
+    let tail = text.get(at..)?;
+    let rest = &text[..at];
+    let mid_word = end.starts_with(char::is_alphanumeric) && rest.ends_with(char::is_alphanumeric);
+    (tail.eq_ignore_ascii_case(end) && !mid_word).then_some(rest)
+}
+
+/// In a `pr_title` format, the item's own title.
+const TITLE: &str = "{title}";
+/// In a `pr_title` format, the item's reference (see [`reference`]).
+const TICKET: &str = "{ticket}";
+/// The longest `pr_title` format.
+const FORMAT_LIMIT: usize = 100;
+/// The longest title a format makes: GitLab takes 255 characters, with the
+/// `Draft: ` it puts in front of a draft's, and GitHub 256.
+const TITLE_LIMIT: usize = 248;
+
+/// Why `format` can't be a repository's `pr_title`, for the person, or
+/// `None` when it can.
+pub fn format_problem(format: &str) -> Option<String> {
+    let bad = |why: &str| {
+        Some(format!(
+            "`{}` can't be the pull request title format (pr_title): {why}. Write it like \"feat: {{title}} ({{ticket}})\", where {{title}} is the item's title and {{ticket}} its outside ticket or else its key",
+            format.escape_debug()
+        ))
+    };
+    if format.chars().any(char::is_control) {
+        return bad("it must be one line of plain text");
+    }
+    if format.chars().count() > FORMAT_LIMIT {
+        return bad(&format!("it's longer than {FORMAT_LIMIT} characters"));
+    }
+    if format
+        .replace(TITLE, "")
+        .replace(TICKET, "")
+        .contains(['{', '}'])
+    {
+        return bad("the only placeholders are {title} and {ticket}, in single braces");
+    }
+    match format.matches(TITLE).count() {
+        0 => return bad("it leaves out {title}, so every pull request would be called the same"),
+        1 => {}
+        _ => return bad("it has {title} more than once"),
+    }
+    if crate::shipped::forge::gitlab::undraft(format) != format.trim_start() {
+        return bad(
+            "it starts with a draft mark, which would make every GitLab merge request a draft",
+        );
+    }
+    None
+}
+
+/// The item's PR title in the repository's own format (`pr_title`):
+/// `feat: {title} ({ticket})` gives `feat: Add a greeting (APP-1)`. Without
+/// a format, or with one that has a problem, it's [`title`].
+///
+/// What the item's title already says isn't said twice: the words the format
+/// puts before or after it, or its reference in front, where the format has
+/// a place for that. A long title is cut to what the forges take.
+pub fn title_as(format: Option<&str>, item_title: &str, reference: &str) -> String {
+    let Some((before, after)) = format
+        .map(str::trim)
+        .filter(|f| format_problem(f).is_none())
+        .and_then(|f| f.split_once(TITLE))
+    else {
+        return title(item_title, reference);
+    };
+    let names_ticket = before.contains(TICKET) || after.contains(TICKET);
+    let (before, after) = (
+        before.replace(TICKET, reference),
+        after.replace(TICKET, reference),
+    );
+    let words = |s: &str| s.contains(char::is_alphanumeric);
+
+    let mut own = item_title.trim();
+    if words(&before)
+        && let Some(rest) = after_start(own, before.trim())
+    {
+        own = rest.trim_start();
+    }
+    if words(&after)
+        && let Some(rest) = before_end(own, after.trim())
+    {
+        own = rest.trim_end();
+    }
+    if names_ticket
+        && !reference.is_empty()
+        && let Some(rest) = after_start(own, reference)
+    {
+        let rest = rest.trim_start();
+        own = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    }
+    if own.is_empty() {
+        own = item_title.trim();
+    }
+
+    let room = TITLE_LIMIT.saturating_sub(before.chars().count() + after.chars().count());
+    let own = if own.chars().count() <= room {
+        own.to_string()
+    } else {
+        let cut: String = own.chars().take(room.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    };
+    format!("{before}{own}{after}").trim().to_string()
 }
 
 /// The most of one piece (a commit message, the notes, a summary, the
@@ -236,6 +349,111 @@ mod tests {
             v["notes"] = json!(n);
         }
         v
+    }
+
+    #[test]
+    fn a_format_puts_the_items_title_and_reference_where_it_says() {
+        let f = Some("feat: {title} ({ticket})");
+        for (format, item, want) in [
+            (f, "Add a greeting", "feat: Add a greeting (APP-1)"),
+            (Some("{title}"), " Add a greeting ", "Add a greeting"),
+            (
+                Some("[{ticket}] {title}"),
+                "Add a greeting",
+                "[APP-1] Add a greeting",
+            ),
+            (
+                Some("feat({ticket}): {title}"),
+                "Add a greeting",
+                "feat(APP-1): Add a greeting",
+            ),
+            // The type comes from the item's own title.
+            (
+                Some("{title} ({ticket})"),
+                "fix: Greet by name",
+                "fix: Greet by name (APP-1)",
+            ),
+            // Braces in an item's title are only text.
+            (f, "Use {ticket} here", "feat: Use {ticket} here (APP-1)"),
+            // No format, or one that can't be used: as without the setting.
+            (None, "Add a greeting", "APP-1: Add a greeting"),
+            (
+                Some("feat: {ticket}"),
+                "Add a greeting",
+                "APP-1: Add a greeting",
+            ),
+        ] {
+            assert_eq!(title_as(format, item, "APP-1"), want, "{format:?} {item}");
+        }
+    }
+
+    #[test]
+    fn a_format_says_nothing_twice() {
+        let f = Some("feat: {title} ({ticket})");
+        for (format, item, want) in [
+            (f, "feat: Add a greeting", "feat: Add a greeting (APP-1)"),
+            (f, "Feat:add it (app-1)", "feat: add it (APP-1)"),
+            (f, "APP-1: Add a greeting", "feat: Add a greeting (APP-1)"),
+            (f, "app-1 Add a greeting", "feat: Add a greeting (APP-1)"),
+            (
+                f,
+                "APP-12: Add a greeting",
+                "feat: APP-12: Add a greeting (APP-1)",
+            ),
+            (f, "Feature flags", "feat: Feature flags (APP-1)"),
+            (f, "APP-1", "feat: APP-1 (APP-1)"),
+            // The format has no place for the reference, so it stays.
+            (
+                Some("feat: {title}"),
+                "APP-1: Add a greeting",
+                "feat: APP-1: Add a greeting",
+            ),
+            // Punctuation alone isn't something said already.
+            (Some("[{title}]"), "[api] Greet", "[[api] Greet]"),
+            (Some("web {title}"), "Webhooks", "web Webhooks"),
+            (Some("{title} é"), "Café", "Café é"),
+        ] {
+            assert_eq!(title_as(format, item, "APP-1"), want, "{format:?} {item}");
+        }
+    }
+
+    #[test]
+    fn a_long_title_is_cut_and_keeps_what_the_format_adds() {
+        let item = "ü".repeat(200);
+        let ticket = "T".repeat(60);
+        let t = title_as(Some("feat: {title} ({ticket})"), &item, &ticket);
+        assert_eq!(t.chars().count(), TITLE_LIMIT, "{t}");
+        assert!(
+            t.starts_with("feat: ü") && t.ends_with(&format!("… ({ticket})")),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_format_that_cant_be_used_says_why() {
+        for ok in [
+            "{title}",
+            "feat: {title} ({ticket})",
+            "[{ticket}] {title}",
+            "Drafting: {title}",
+        ] {
+            assert_eq!(format_problem(ok), None, "{ok}");
+        }
+        for (bad, why) in [
+            ("", "leaves out {title}"),
+            ("feat: {ticket}", "leaves out {title}"),
+            ("{title} {title}", "more than once"),
+            ("{type}: {title}", "only placeholders"),
+            ("feat: {{title}}", "only placeholders"),
+            ("feat: {title", "only placeholders"),
+            ("feat:\n{title}", "one line"),
+            ("Draft: {title}", "draft mark"),
+            ("[draft] {title}", "draft mark"),
+        ] {
+            let p = format_problem(bad).unwrap_or_default();
+            assert!(p.contains(why), "{bad}: {p}");
+        }
+        assert!(format_problem(&format!("{}{{title}}", "x".repeat(100))).is_some());
     }
 
     #[test]

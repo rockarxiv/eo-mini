@@ -285,6 +285,7 @@ default_pipeline: {pipeline}   # the pipeline in eom/pipelines/ that new items u
 github_repo: {github}   # owner/name on GitHub, for pull requests; read from origin's URL when null
 forge: {forge}   # where pull requests go when origin's URL doesn't say, like {{kind: gitlab, host: gitlab.example.com}}; kind is github or gitlab, host and repo come from origin when left out; github.com, gitlab.com and hosts named gitlab need nothing here
 regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: where GitHub doesn't allow draft PRs, open a regular one without asking you first
+pr_title: {pr_title}   # the format of pull request titles, in quotes, like \"feat: {{title}} ({{ticket}})\"; {{title}} is the item's title and {{ticket}} its outside ticket or else its key; \"{{ticket}}: {{title}}\" when null
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
 test_profiles: {profiles}   # named test commands an item can pick in place of the whole suite, like {{core: cargo test -p core}}; `all` (test_cmd) and `none` are built in
@@ -317,6 +318,11 @@ commits:
             .and_then(|f| serde_json::to_string(f).ok())
             .unwrap_or_else(|| "null".into()),
         regular = c.regular_pr_without_drafts,
+        pr_title = c
+            .pr_title
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok())
+            .unwrap_or_else(|| "null".into()),
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
         profiles = serde_json::to_string(&c.test_profiles).unwrap_or_else(|_| "{}".into()),
@@ -521,6 +527,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             github_repo: None,
             forge: None,
             regular_pr_without_drafts: false,
+            pr_title: None,
         };
         fs::create_dir_all(&eom_dir)
             .with_context(|| format!("can't create {}", eom_dir.display()))?;

@@ -621,6 +621,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         github_repo: None,
         forge: None,
         regular_pr_without_drafts: false,
+        pr_title: None,
         agents: Default::default(),
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
@@ -888,6 +889,30 @@ fn more_project_settings() {
     );
     assert!(f.is_empty(), "{f:?}");
     assert_eq!(c.unwrap().test_profiles.len(), 2);
+}
+
+#[test]
+fn a_pull_request_title_format_has_the_items_title_and_known_placeholders() {
+    let check = |format: &str| {
+        validate::validate_project_config(
+            "repo.yaml",
+            &format!("base_branch: main\npr_title: {format}\n"),
+        )
+    };
+    let (c, f) = check("\"feat: {title} ({ticket})\"");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        c.unwrap().pr_title.as_deref(),
+        Some("feat: {title} ({ticket})")
+    );
+    // `eom init` writes null: today's titles.
+    let (c, f) = check("null");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(c.unwrap().pr_title, None);
+    has_message(&check("\"{type}: {title}\"").1, "pr-title", "{ticket}");
+    has_message(&check("'feat: add'").1, "pr-title", "leaves out {title}");
+    // Without quotes, the colon makes it no YAML text.
+    has(&check("feat: {title}").1, "project-parse", None);
 }
 
 #[test]

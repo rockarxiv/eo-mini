@@ -365,6 +365,54 @@ fn an_items_outside_ticket_starts_its_pr_title() {
 }
 
 #[test]
+fn a_repositorys_own_format_makes_its_pr_titles() {
+    let (repo, gh) = project();
+    let file = repo.dir.join("eom/project.yaml");
+    let set = |from: &str, to: &str| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (from, to) = (format!("pr_title: {from} "), format!("pr_title: {to} "));
+        assert!(text.contains(&from), "{text}");
+        std::fs::write(&file, text.replacen(&from, &to, 1)).unwrap();
+        git(&repo.dir, &["commit", "-q", "-am", "PR titles"]);
+        git(&repo.dir, &["push", "-q", "origin", "HEAD:main"]);
+    };
+    let format = "\"feat: {title} ({ticket})\"";
+    set("null", format);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let v = engine.item_preview(&NewItem::default()).unwrap();
+    assert_eq!(v["pr_title"]["format"], "feat: {title} ({ticket})", "{v}");
+
+    let first = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    // The item keeps the format it was filed with.
+    set(format, "\"{type}: {title}\"");
+    let title_of = |key: &str, file: &str, number: i64| {
+        wait_for_step(&engine, key, "implement");
+        implement_and_approve(&engine, &driver, &repo, key, &[(file, "hello\n")], "Greet");
+        wait_for_step(&engine, key, "look");
+        gh.pr(number)["title"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        title_of(&first, "hello.txt", 1),
+        format!("feat: Add a greeting ({first})")
+    );
+
+    // A format that can't be used is a warning, and changes nothing.
+    let engine = repo.engine();
+    let v = engine.item_preview(&NewItem::default()).unwrap();
+    assert!(v["pr_title"].is_null(), "{v}");
+    assert!(
+        v["warnings"].to_string().contains("only placeholders"),
+        "{v}"
+    );
+    let second = create_pr_item(&engine, &driver, "Say goodbye", &[]);
+    assert_eq!(
+        title_of(&second, "bye.txt", 2),
+        format!("{second}: Say goodbye")
+    );
+}
+
+#[test]
 fn a_collaborators_push_and_the_base_branch_are_merged_in_first() {
     let (repo, gh) = project();
     let engine = repo.engine();
