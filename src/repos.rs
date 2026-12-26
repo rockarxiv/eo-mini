@@ -214,6 +214,7 @@ pub fn settings_config(row: &RepoRow) -> Result<ProjectConfig> {
     c.setup_cmd = row.settings.setup_cmd.clone();
     c.test_profiles = row.settings.test_profiles.clone();
     c.github_repo = row.github_repo.clone();
+    c.pr_title = row.settings.pr_title.clone();
     c.verify.sandbox = !row.settings.no_sandbox;
     Ok(c)
 }

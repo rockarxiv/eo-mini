@@ -321,6 +321,47 @@ fn a_project_with_no_repositories_yet_says_to_add_one() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_its_pr_title_format_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Titles", "description": "PR titles", "key_prefix": "TIT", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |format: &str| {
+        json!({
+            "project": "Titles", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "titles start with feat", "pr_title": format
+        })
+    };
+    let e = refused(&mut c, "repo_add", add("{type}: {title}"));
+    assert!(e.contains("only placeholders"), "{e}");
+    ok(&mut c, "repo_add", add("feat: {title}"));
+    ok(&mut c, "project_use", json!({ "project": "Titles" }));
+    let v = ok(&mut c, "item_preview", json!({ "repo": "web" }));
+    assert_eq!(v["pr_title"]["format"], "feat: {title}", "{v}");
+
+    // Changed on the command line, where "" clears it.
+    let change = |format: &str| eom(&web.dir, &["repo", "update", "web", "--pr-title", format]);
+    let out = change("no placeholder");
+    assert!(!out.status.success());
+    assert!(text(&out).contains("leaves out {title}"), "{}", text(&out));
+    let mut shown = |format: &str| {
+        let out = change(format);
+        assert!(out.status.success(), "{}", text(&out));
+        ok(&mut c, "project_read", json!({}))["repos"][0]["pr_title"].clone()
+    };
+    assert_eq!(
+        shown("{title} ({ticket})"),
+        json!({ "value": "{title} ({ticket})", "from": "registry" })
+    );
+    assert_eq!(shown(""), json!({ "value": null, "from": "registry" }));
+}
+
+#[test]
 fn a_setting_the_repositorys_file_keeps_is_refused() {
     let repo = Repo::new(&[]);
     let mut c = Client::start(&repo.dir);

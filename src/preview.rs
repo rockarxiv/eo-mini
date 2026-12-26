@@ -53,6 +53,7 @@ impl Engine {
         let file = format!("{EOM_DIR}/pipelines/{}.yaml", new.name);
         out["base_commit"] = json!(new.base_commit);
         out["rules_from"] = json!(rules_from(&new.rules));
+        let mut title_warning = None;
         // The test profiles item_create can pick, and what the asked ones run.
         if let Ok(config) = new.rules.config() {
             let mut available = serde_json::Map::new();
@@ -84,6 +85,21 @@ impl Engine {
                 Err(e) => return Ok(refused(format!("{e:#}"), out)),
             }
             out["test_profiles"] = tests;
+            if let Some(format) = &config.pr_title {
+                match crate::pr_description::format_problem(format) {
+                    None => {
+                        out["pr_title"] = json!({
+                            "format": format,
+                            "rule": "This repository's pull requests are titled this way: {title} is the item's title and {ticket} its outside ticket or else its key. Its CI may check titles, so give the item a title that fits: where the format has no type like `feat:` in front and the repository's titles have one, start the item's title with it.",
+                        });
+                    }
+                    Some(why) => {
+                        title_warning = Some(format!(
+                            "{why}. Until it's fixed, pull requests are titled {{ticket}}: {{title}}."
+                        ))
+                    }
+                }
+            }
         }
         out["pipeline"] = json!(new.name);
 
@@ -96,6 +112,7 @@ impl Engine {
             .iter()
             .filter(|f| f.severity == Severity::Warning)
             .map(|f| f.to_string())
+            .chain(title_warning)
             .collect();
         problems.extend(
             new.findings

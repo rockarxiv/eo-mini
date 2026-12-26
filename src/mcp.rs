@@ -785,6 +785,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: named test commands an item can pick in place of the whole suite, like {"core": "cargo test -p core", "web": ["npm test", "npm run lint"]}. all and none are built in.
     #[serde(default)]
     pub test_profiles: Option<crate::profiles::Profiles>,
+    /// For a repository without eom/: the format of its pull request titles, when its CI checks them, like "feat: {title} ({ticket})": {title} is the item's title, {ticket} its outside ticket or else its key. "{title} ({ticket})" leaves the type to each item's title. Unset, it's "{ticket}: {title}".
+    #[serde(default)]
+    pub pr_title: Option<String>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -826,6 +829,9 @@ pub struct RepoUpdateParams {
     /// Test profiles to add or change, by name: a command, or a list run in turn; "" removes that profile. Others stay as they are. all and none are built in.
     #[serde(default)]
     pub test_profiles: Option<std::collections::BTreeMap<String, crate::profiles::Commands>>,
+    /// The format of its pull request titles, as in repo_add. An empty string clears it.
+    #[serde(default)]
+    pub pr_title: Option<String>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -2198,6 +2204,7 @@ impl Server {
                         test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
                         test_profiles: p.test_profiles.unwrap_or_default(),
+                        pr_title: p.pr_title.filter(|v| !v.trim().is_empty()),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2250,6 +2257,7 @@ impl Server {
                             })
                             .collect()
                     }),
+                    pr_title: p.pr_title,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {

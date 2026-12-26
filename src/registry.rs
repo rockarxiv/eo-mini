@@ -156,6 +156,10 @@ pub struct RepoSettings {
     /// suite (`crate::profiles`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub test_profiles: crate::profiles::Profiles,
+    /// The format of new pull requests' titles
+    /// (`crate::pr_description::title_as`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -645,6 +649,7 @@ impl Registry {
             );
         }
         crate::profiles::check_defined(&new.settings.test_profiles)?;
+        check_pr_title(new.settings.pr_title.as_deref())?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             if self.project(project_id)?.is_none() {
@@ -799,6 +804,8 @@ pub struct RepoChanges {
     pub test_profiles:
         Option<std::collections::BTreeMap<String, Option<crate::profiles::Commands>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_sandbox: Option<bool>,
@@ -830,6 +837,9 @@ impl RepoChanges {
         if self.test_profiles.is_some() {
             v.push("test_profiles");
         }
+        if self.pr_title.is_some() {
+            v.push("pr_title");
+        }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
         }
@@ -837,6 +847,14 @@ impl RepoChanges {
             v.push("ask_before_push");
         }
         v
+    }
+}
+
+/// Refuses a `pr_title` that can't be used.
+fn check_pr_title(format: Option<&str>) -> Result<()> {
+    match format.and_then(crate::pr_description::format_problem) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
     }
 }
 
@@ -1033,6 +1051,11 @@ impl Registry {
             }
             crate::profiles::check_defined(&profiles)?;
             row.settings.test_profiles = profiles;
+        }
+        if let Some(v) = &c.pr_title {
+            let v = opt(v);
+            check_pr_title(v.as_deref())?;
+            row.settings.pr_title = v;
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

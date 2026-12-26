@@ -59,6 +59,11 @@ pub struct ProjectConfig {
     /// regular one without asking. Off unless set: the person decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regular_pr_without_drafts: bool,
+    /// The format of new pull requests' titles, like
+    /// `feat: {title} ({ticket})` (`crate::pr_description::title_as`);
+    /// `<ticket or key>: <title>` when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
     /// Extra skills and MCP servers each role's worker agent gets
     /// (`crate::agents`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

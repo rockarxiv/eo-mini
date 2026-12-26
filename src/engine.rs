@@ -1920,7 +1920,11 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
-            title: crate::pr_description::title(&item.title, Self::reference(item)),
+            title: crate::pr_description::title_as(
+                config.pr_title.as_deref(),
+                &item.title,
+                Self::reference(item),
+            ),
             body: self.pr_description(item)?,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.

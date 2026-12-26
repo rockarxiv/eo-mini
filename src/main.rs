@@ -612,6 +612,11 @@ enum RepoCommand {
         /// given twice runs both commands in turn.
         #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
         test_profile: Vec<String>,
+        /// The format of its pull request titles, for a repository without
+        /// eom/, like "feat: {title} ({ticket})": the item's title, and its
+        /// outside ticket or else its key.
+        #[arg(long, value_name = "FORMAT")]
+        pr_title: Option<String>,
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
@@ -662,6 +667,10 @@ enum RepoCommand {
         /// Repeatable; a name given twice runs both commands in turn.
         #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
         test_profile: Vec<String>,
+        /// The format of its pull request titles, like
+        /// "feat: {title} ({ticket})"; "" clears it.
+        #[arg(long, value_name = "FORMAT")]
+        pr_title: Option<String>,
         /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
         ask_before_push: Option<bool>,
@@ -1900,6 +1909,7 @@ fn run() -> ExitCode {
                     test_cmd,
                     setup_cmd,
                     test_profile,
+                    pr_title,
                     default_pipeline,
                     ask_before_push,
                     reviewers,
@@ -1930,6 +1940,7 @@ fn run() -> ExitCode {
                     test_cmd,
                     setup_cmd,
                     test_profiles,
+                    pr_title: pr_title.filter(|f| !f.trim().is_empty()),
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -1967,6 +1978,7 @@ fn run() -> ExitCode {
                     test_cmd,
                     setup_cmd,
                     test_profile,
+                    pr_title,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -1997,6 +2009,7 @@ fn run() -> ExitCode {
                 test_cmd,
                 setup_cmd,
                 test_profiles,
+                pr_title,
                 ask_before_push,
                 no_sandbox,
                 reviewers,
