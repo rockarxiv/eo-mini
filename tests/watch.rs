@@ -654,3 +654,141 @@ fn watch_pr_2_takes_two_looks_to_say_a_pr_without_checks_passed() {
     let (_, result, payload) = latest(&engine, &key);
     assert_eq!(result, "checks_passed", "{payload}");
 }
+
+#[test]
+fn a_failed_commit_status_brings_the_item_back() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh, "Add a greeting");
+
+    // GitHub Actions passes, and Jenkins, which reports the older way, fails.
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    gh.check(&pushed, "build", "success");
+    gh.status(&pushed, "ci/jenkins", "pending");
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+    gh.status(&pushed, "ci/jenkins", "failure");
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "implement");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "checks_failed", "{payload}");
+    let checks = payload["entry"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1, "{payload}");
+    assert_eq!(checks[0]["name"], "ci/jenkins");
+    assert_eq!(checks[0]["url"], "https://ci.example.com/2");
+    assert_eq!(payload["entry"]["ci"]["total"], 2, "{payload}");
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("```untrusted"), "{why}");
+    assert!(why.contains("ci/jenkins said: failure"), "{why}");
+}
+
+#[test]
+fn watch_pr_2_waits_for_commit_statuses_too() {
+    let (repo, gh) = project();
+    told_when_checks_pass(&repo);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    // No look counts until the checks below are in place.
+    gh.set("statuses_forbidden", json!(true));
+    let key = to_told_watch(&engine, &driver, &repo, "Add a greeting");
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    // GitHub Actions has passed; Jenkins failed once and is building again.
+    gh.check(&pushed, "build", "success");
+    gh.status(&pushed, "ci/jenkins", "failure");
+    gh.status(&pushed, "ci/jenkins", "pending");
+    gh.set("statuses_forbidden", json!(false));
+    run_now(&engine, &key, "watch");
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+
+    // The re-run passes; the failure it replaced no longer counts.
+    gh.status(&pushed, "ci/jenkins", "success");
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "told");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "checks_passed", "{payload}");
+}
+
+#[test]
+fn a_ci_error_in_a_commit_status_is_a_failure() {
+    let (repo, gh) = project();
+    told_when_checks_pass(&repo);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    gh.set("statuses_forbidden", json!(true));
+    let key = to_told_watch(&engine, &driver, &repo, "Add a greeting");
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    gh.status(&pushed, "ci/jenkins", "error");
+    gh.set("statuses_forbidden", json!(false));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "implement");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "checks_failed", "{payload}");
+}
+
+#[test]
+fn unreadable_commit_statuses_never_look_like_passing_checks() {
+    let (repo, gh) = project();
+    told_when_checks_pass(&repo);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    gh.set("statuses_forbidden", json!(true));
+    let key = to_told_watch(&engine, &driver, &repo, "Add a greeting");
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    gh.check(&pushed, "build", "success");
+
+    // Three looks that can't read them, and the person is told why.
+    for _ in 0..3 {
+        if step(&engine, &key).as_deref() == Some("watch") {
+            run_now(&engine, &key, "watch");
+        }
+    }
+    assert_at(&engine, &key, "needs-attention");
+    let (_, result, payload) = latest(&engine, &key);
+    assert_eq!(result, "failed", "{payload}");
+    let said = payload.to_string();
+    assert!(
+        said.contains("needs read access to commit statuses"),
+        "{payload}"
+    );
+    assert!(said.contains("HTTP 403"), "{payload}");
+}
+
+#[test]
+fn a_failure_past_the_first_page_of_checks_is_seen() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh, "Add a greeting");
+
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    let many = |failing: &str| -> Vec<Value> {
+        (0..100)
+            .map(|i| (format!("{failing}-{i}"), "success"))
+            .chain([(failing.to_string(), "failure")])
+            .enumerate()
+            .map(|(i, (name, how))| {
+                json!({ "id": i + 1, "name": name, "status": "completed", "conclusion": how,
+                        "context": name, "state": how })
+            })
+            .collect()
+    };
+    gh.set("checks", json!({ pushed.as_str(): many("last-run") }));
+    gh.set("statuses", json!({ pushed.as_str(): many("last-status") }));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "implement");
+    let (_, _, payload) = latest(&engine, &key);
+    let names: Vec<&str> = payload["entry"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["last-run", "last-status"], "{payload}");
+    assert_eq!(payload["entry"]["ci"]["total"], 202, "{payload}");
+}

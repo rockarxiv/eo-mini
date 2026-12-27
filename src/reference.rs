@@ -206,7 +206,7 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "watch-pr",
         0,
         "checks_failed",
-        "a check run on the PR's head commit failed (reported once per head commit, and again after the person decides)",
+        "a check on the PR's head commit failed (on GitHub a check run or a commit status, on GitLab a job or a commit status; reported once per head commit, and again after the person decides)",
     ),
     (
         "watch-pr",
@@ -230,7 +230,7 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "watch-pr",
         2,
         "checks_passed",
-        "every check on the PR's head commit finished and none failed (or the repository has no checks, seen on two looks); reported once per PR, so reviewers can be asked once CI is in",
+        "every check on the PR's head commit finished and none failed; a commit status still pending counts as not finished (or the repository has no checks, seen on two looks); reported once per PR, so reviewers can be asked once CI is in",
     ),
 ];
 
