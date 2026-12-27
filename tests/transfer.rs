@@ -12,6 +12,7 @@ use common::delivery;
 use common::work::*;
 use common::*;
 use eom::attachments::NewAttachment;
+use eom::edit::ItemEdit;
 use eom::engine::{Engine, NewItem};
 use eom::transfer::file::{Blob, Reader, write};
 use eom::worker_files::Given;
@@ -372,6 +373,14 @@ fn an_item_watching_its_pull_request_moves() {
     let engine = repo.engine();
     let driver = Driver::start(&engine);
     let key = delivery::watching(&engine, &driver, &repo, &gh);
+    let ignore = ItemEdit {
+        ignore_checks: Some(vec!["lint".into()]),
+        ..ItemEdit::default()
+    };
+    engine
+        .edit_item(&key, &ignore, "ignore lint on this one", "cli")
+        .unwrap();
+    run_now(&engine, &key, "watch");
     let file = export(&repo, &engine, &key);
     // The remote has the base branch, so only the item's own commits go.
     let m = manifest(&file);
@@ -392,6 +401,12 @@ fn an_item_watching_its_pull_request_moves() {
     );
     let item = there.item(&k).unwrap();
     assert_eq!(item.pr_number, Some(1));
+    // The checks it ignores come along, and the person is told.
+    assert_eq!(item.ignore_checks, ["lint"]);
+    assert!(
+        v["notes"].to_string().contains("ignores the check `lint`"),
+        "{v}"
+    );
     assert_eq!(item.pushed_commit, engine.item(&key).unwrap().pushed_commit);
     // The plan the person approved there, in their words.
     assert!(there.detail(&k).unwrap().plan.is_some());

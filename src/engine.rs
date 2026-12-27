@@ -127,13 +127,17 @@ pub struct Item {
     /// suite.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_profiles: Option<Vec<String>>,
+    /// The PR's checks whose failure doesn't send it back, by name
+    /// (`crate::ignore_checks`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignore_checks: Vec<String>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
     allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at,
-    base_branch, ticket, stacked_on, test_profiles";
+    base_branch, ticket, stacked_on, test_profiles, ignore_checks";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -174,6 +178,10 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         test_profiles: r
             .get::<_, Option<String>>(34)?
             .and_then(|t| serde_json::from_str(&t).ok()),
+        ignore_checks: r
+            .get::<_, Option<String>>(35)?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -203,6 +211,9 @@ pub struct NewItem {
     /// The test profiles its checks and its implementer run, picked by the
     /// agent filing it; none for the whole suite (`crate::profiles`).
     pub test_profiles: Vec<String>,
+    /// The PR's checks it ignores, by name, on the person's words
+    /// (`crate::ignore_checks`).
+    pub ignore_checks: Vec<String>,
     /// Files to attach (`crate::attachments`), already read.
     pub attachments: Vec<crate::attachments::NewAttachment>,
 }
@@ -226,6 +237,9 @@ pub struct Created {
     /// The test profiles it runs, when it picked any; else the whole suite.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_profiles: Option<Vec<String>>,
+    /// The PR's checks it ignores, when it ignores any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignore_checks: Vec<String>,
     /// The files attached to it, without their bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::AttachmentView>,
@@ -794,6 +808,7 @@ impl Engine {
             branch_prefix: None,
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
+            ignore_checks: item.ignore_checks.clone(),
             attachments: self.attachments(item.id)?,
             key: key.to_string(),
             created: false,
@@ -920,6 +935,10 @@ impl Engine {
                 )
             });
         }
+        let ignore_checks = crate::ignore_checks::choose(&new.ignore_checks)?;
+        if !ignore_checks.is_empty() {
+            notes.push(crate::ignore_checks::meaning(&ignore_checks));
+        }
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
         let branch_prefix = self.branch_prefix(&ctx)?;
@@ -1002,8 +1021,8 @@ impl Engine {
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
                     request_id, branch, worktree_path, base_commit, created_at, updated_at, repo,
-                    base_branch, ticket, stacked_on, test_profiles)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    base_branch, ticket, stacked_on, test_profiles, ignore_checks)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     key,
                     title,
@@ -1020,7 +1039,8 @@ impl Engine {
                     own_base,
                     wanted.ticket(),
                     stacked_on,
-                    test_profiles.as_ref().map(|p| json!(p).to_string())
+                    test_profiles.as_ref().map(|p| json!(p).to_string()),
+                    crate::ignore_checks::column(&ignore_checks)
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
@@ -1049,6 +1069,7 @@ impl Engine {
                     "ticket": wanted.ticket(),
                     "base_branch": own_base,
                     "test_profiles": test_profiles,
+                    "ignore_checks": ignore_checks,
                     "stacked_on": stack.as_ref().filter(|_| stacked_on.is_some()).map(|b| b.key.clone()),
                     "base_commit": base_commit,
                     "rules_from": rules_from,
@@ -1087,6 +1108,7 @@ impl Engine {
             branch_prefix: Some(branch_prefix),
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
+            ignore_checks: item.ignore_checks.clone(),
             attachments: self.attachments(item.id)?,
             key,
             created: true,
@@ -1539,7 +1561,7 @@ impl Engine {
     }
 
     /// Puts an item on step `to` and starts what that step does.
-    fn enter(
+    pub(crate) fn enter(
         &self,
         item_id: i64,
         from: Option<&str>,
@@ -1652,6 +1674,10 @@ impl Engine {
                 if let Some(plan) = plan_text(&payload) {
                     question.push_str("\n\n");
                     question.push_str(&plan);
+                }
+                if let Some(ignored) = self.ignored_failing_note(&item)? {
+                    question.push_str("\n\n");
+                    question.push_str(&ignored);
                 }
                 // A failed job the driver may judge first (plan §12).
                 let offer = if result == pipeline::FAILED {
@@ -1920,6 +1946,7 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
+            act_on_comments_from: config.act_on_comments_from.clone(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
@@ -1938,6 +1965,7 @@ impl Engine {
             pr_branch: item.pr_branch.clone(),
             watch_state: Value::Null,
             last_decision_at: self.last_decision_at(item.id)?,
+            ignore_checks: item.ignore_checks.clone(),
             replies: self.pending_replies(item.id)?,
         })
     }
@@ -4171,6 +4199,14 @@ impl Engine {
                 "UPDATE items SET pr_state = 'merged' WHERE id = ?1",
                 params![item_id],
             )?;
+        }
+        // The person said to ignore these while the check ran: look again
+        // with the item's list as it is now.
+        if result == "checks_failed" {
+            let failed = crate::ignore_checks::failed_names(entry);
+            if !failed.is_empty() && failed.iter().all(|c| item.ignore_checks.contains(c)) {
+                return self.queue_watch(&item, &ir.rules, &s, Some(now));
+            }
         }
         let kind = match result {
             "checks_failed" => "checks_failed",

@@ -644,6 +644,7 @@ impl Engine {
                 pr_state: item.pr_state.clone(),
                 pr_branch: item.pr_branch.clone(),
                 test_profiles: item.test_profiles.clone(),
+                ignore_checks: item.ignore_checks.clone(),
                 created_at,
             },
             rules: ir.rules,

@@ -155,6 +155,8 @@ struct ItemData {
     pr_branch: Option<String>,
     #[serde(default)]
     test_profiles: Option<Vec<String>>,
+    #[serde(default)]
+    ignore_checks: Vec<String>,
     created_at: i64,
 }
 

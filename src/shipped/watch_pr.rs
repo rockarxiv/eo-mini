@@ -7,10 +7,13 @@
 //! `others_commented`. Only what the reported result covers is marked as
 //! reported; anything else new comes back on the next check, and meanwhile
 //! goes into the entry as news. Comments from people who can't push to the
-//! repository are recorded as news and never turn into work, and EO Mini's
-//! own posts (its marker, from the signed-in account) are skipped. A failing
+//! repository are recorded as news and never turn into work, unless the
+//! repository's `act_on_comments_from` names them (`crate::commenters`), and
+//! EO Mini's own posts (its marker, from the signed-in account) are skipped. A failing
 //! check is reported once per head commit, and once more after each person
-//! decision while it still fails.
+//! decision while it still fails. A check the item ignores
+//! (`crate::ignore_checks`) never reports: its failure is news, and nothing
+//! waits for it to finish.
 //!
 //! `eom:watch-pr@2` adds `checks_passed`, the lowest of its results: the
 //! PR's checks have all finished on its head commit and none failed. It is
@@ -26,6 +29,7 @@ use serde_json::{Map, Value, json};
 use super::forge::{Check, Comment, Forge};
 use super::pr::state_of;
 use super::{Input, Output};
+use crate::commenters;
 use crate::git::Safe;
 
 /// The most text of one comment or check output passed on.
@@ -113,7 +117,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     let runs: Result<Vec<Check>> = gh.checks(&pr.head_sha);
     let mut base = json!({ "pr_number": n, "pr_url": pr.url, "pr_state": state_of(&pr), "pr_head": pr.head_sha });
     if let Ok(runs) = &runs {
-        base["ci"] = crate::shipped::forge::ci_summary(runs);
+        base["ci"] = crate::shipped::forge::ci_summary(runs, &remote.ignore_checks);
     }
     let mut news: Vec<String> = Vec::new();
     let mut active = false;
@@ -197,6 +201,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
             .entry(who.to_string())
             .or_insert_with(|| who == me || gh.is_collaborator(who))
     };
+    let named = &remote.act_on_comments_from;
     let mut changes: Vec<Comment> = Vec::new();
     let mut mine: Vec<Comment> = Vec::new();
     let mut others: Vec<Comment> = Vec::new();
@@ -209,9 +214,17 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
             } else {
                 mine.push(c);
             }
-        } else if !is_collab(&c.author) {
+        } else if !commenters::names(named, &c.author) && !is_collab(&c.author) {
+            let hint = commenters::near_miss(named, &c.author)
+                .map(|n| {
+                    format!(
+                        " (`act_on_comments_from` has `{n}`, which is an account's name; this app's is `{}`)",
+                        c.author
+                    )
+                })
+                .unwrap_or_default();
             news.push(format!(
-                "{} commented on the PR; they can't push to the repository, so EO Mini only records it: {}",
+                "{} commented on the PR; they can't push to the repository and its `act_on_comments_from` doesn't name them{hint}, so EO Mini only records it: {}",
                 c.author, c.url
             ));
             newly_seen.push(c.id.clone());
@@ -228,8 +241,24 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     }
 
     // Checks on the head commit.
-    let runs = runs?;
-    let reported_checks = ids(&state["checks"], &pr.head_sha);
+    let (ignored, runs): (Vec<Check>, Vec<Check>) = runs?
+        .into_iter()
+        .partition(|r| remote.ignore_checks.contains(&r.name));
+    news.extend(ignored_news(
+        &mut state,
+        &remote.ignore_checks,
+        &pr.head_sha,
+        n,
+        &ignored,
+        &runs,
+    ));
+    let mut reported_checks = ids(&state["checks"], &pr.head_sha);
+    // One the item stops ignoring later is reported as if it were new.
+    let before = reported_checks.len();
+    reported_checks.retain(|id| !ignored.iter().any(|r| &r.id == id));
+    if reported_checks.len() < before {
+        state["checks"][&pr.head_sha] = json!(reported_checks);
+    }
     let failing: Vec<&Check> = runs.iter().filter(|r| r.failing()).collect();
     let new_failures = failing.iter().any(|r| !reported_checks.contains(&r.id));
     let reported_at = state["failed_reported_at"][&pr.head_sha]
@@ -333,7 +362,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     state["seen"] = json!(seen_all.iter().collect::<Vec<_>>());
     news.extend(describe(&changes, "change request(s) are"));
     news.extend(describe(&mine, "comment(s) of yours are"));
-    news.extend(describe(&others, "collaborator comment(s) are"));
+    news.extend(describe(&others, "comment(s) from other people are"));
     if result != "waiting" || active {
         state["last_activity"] = json!(now);
     }
@@ -341,6 +370,49 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     let mut out = Output::ok(result, entry);
     out.state = state;
     Ok(out)
+}
+
+/// What there is to say of the checks the item ignores: each failure once
+/// per head commit, and once per PR a name that none of its finished checks
+/// has.
+fn ignored_news(
+    state: &mut Value,
+    names: &[String],
+    head: &str,
+    pr: i64,
+    ignored: &[Check],
+    counted: &[Check],
+) -> Vec<String> {
+    let mut news = Vec::new();
+    let mut told = ids(&state["ignored_failures"], head);
+    let before = told.len();
+    for r in ignored.iter().filter(|r| r.failing()) {
+        if told.insert(r.id.clone()) {
+            news.push(format!(
+                "The check `{}` failed on the PR's head commit {}. This item ignores it, so it isn't sent back for it.",
+                r.name,
+                short(head)
+            ));
+        }
+    }
+    if told.len() > before {
+        state["ignored_failures"] = json!({ head: told });
+    }
+    if !names.is_empty() && ignored.iter().chain(counted).all(Check::completed) {
+        let has: Vec<&str> = ignored
+            .iter()
+            .chain(counted)
+            .map(|r| r.name.as_str())
+            .collect();
+        let asked = json!({ "pr": pr, "names": names });
+        if state["ignored_unmatched"] != asked
+            && let Some(note) = crate::ignore_checks::unmatched(names, &has)
+        {
+            news.push(note);
+            state["ignored_unmatched"] = asked;
+        }
+    }
+    news
 }
 
 fn with_news(mut entry: Value, news: &[String]) -> Value {

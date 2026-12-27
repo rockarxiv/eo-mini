@@ -1,6 +1,10 @@
 //! GitHub, as the shipped scripts see it: pull requests through `gh api`,
 //! on github.com or a GitHub Enterprise host.
 //!
+//! CI reports on a commit in two ways there, and a repository can use both:
+//! check runs (GitHub Actions and other GitHub Apps) and the older commit
+//! statuses (many Jenkins setups). `checks` answers both as one list.
+//!
 //! Every value from EO Mini (a branch name, a title, a body) goes to `gh` as
 //! its own argument, never through a shell.
 
@@ -150,6 +154,25 @@ impl Gh {
             let v = self.api(&[&format!("{path}{sep}per_page=100&page={page}")])?;
             let Value::Array(items) = v else {
                 bail!("GitHub's answer for {path} wasn't a list");
+            };
+            let n = items.len();
+            all.extend(items);
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Every page of a list that comes inside an object, under `key`. There
+    /// is no limit on the pages: a list cut short could hide a failed check.
+    fn list_in(&self, path: &str, key: &str) -> Result<Vec<Value>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for page in 1.. {
+            let mut v = self.api(&[&format!("{path}{sep}per_page=100&page={page}")])?;
+            let Value::Array(items) = v[key].take() else {
+                bail!("GitHub's answer for {path} had no list of {key}");
             };
             let n = items.len();
             all.extend(items);
@@ -402,16 +425,27 @@ impl Forge for Gh {
         Ok(v["html_url"].as_str().unwrap_or_default().to_string())
     }
 
+    /// The commit's check runs and its commit statuses. Both have to be
+    /// read: with one of them missing, a failed build could go unseen, so
+    /// that is an error rather than a shorter list.
     fn checks(&self, sha: &str) -> Result<Vec<Check>> {
-        let v = self.api(&[&self.path(&format!(
-            "commits/{sha}/check-runs?filter=latest&per_page=100"
-        ))])?;
-        Ok(
-            latest_runs(v["check_runs"].as_array().cloned().unwrap_or_default())
-                .iter()
-                .map(check_of)
-                .collect(),
-        )
+        let runs = self
+            .list_in(
+                &self.path(&format!("commits/{sha}/check-runs?filter=latest")),
+                "check_runs",
+            )
+            .context("can't read the commit's check runs on GitHub")?;
+        // The combined status holds only the newest status of each context.
+        let statuses = self
+            .list_in(&self.path(&format!("commits/{sha}/status")), "statuses")
+            .context(
+                "can't read the commit's statuses on GitHub, where some CI reports its results (a fine-grained token needs read access to commit statuses)",
+            )?;
+        Ok(latest_runs(runs)
+            .iter()
+            .map(check_of)
+            .chain(statuses.iter().map(check_of_status))
+            .collect())
     }
 }
 
@@ -437,6 +471,29 @@ fn check_of(r: &Value) -> Check {
     }
 }
 
+/// A commit status as a [`Check`]. Its id starts with `s`, so it can't be
+/// taken for a check run's.
+fn check_of_status(s: &Value) -> Check {
+    let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+    let (status, conclusion) = match s["state"].as_str().unwrap_or_default() {
+        "success" => ("completed", Some("success")),
+        // `error` is the CI itself breaking: no result, so not a pass.
+        "failure" | "error" => ("completed", Some("failure")),
+        // `pending`, or a word EO Mini doesn't know: not finished.
+        _ => ("pending", None),
+    };
+    Check {
+        id: format!("s{}", s["id"]),
+        name: text("context"),
+        status: status.to_string(),
+        conclusion: conclusion.map(str::to_string),
+        title: s["description"].as_str().map(str::to_string),
+        summary: String::new(),
+        text: String::new(),
+        url: text("target_url"),
+    }
+}
+
 /// Keeps the newest run of each check (by name, and by the app that ran it
 /// when GitHub says), as GitHub's `filter=latest` does.
 fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
@@ -457,8 +514,8 @@ fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod latest_tests {
-    use super::latest_runs;
+mod tests {
+    use super::{check_of, check_of_status, latest_runs};
     use serde_json::json;
 
     #[test]
@@ -472,5 +529,37 @@ mod latest_tests {
         assert_eq!(latest.len(), 2);
         assert_eq!(latest[0]["id"], 3);
         assert_eq!(latest[1]["id"], 2);
+    }
+
+    #[test]
+    fn commit_statuses_read_as_checks() {
+        let status = |state: &str| {
+            check_of_status(&json!({
+                "id": 7, "context": "ci/jenkins", "state": state,
+                "description": "Build #12", "target_url": "https://ci.example.com/12",
+            }))
+        };
+        let c = status("success");
+        assert!(c.completed() && !c.failing());
+        assert_eq!(c.name, "ci/jenkins");
+        assert_eq!(c.title.as_deref(), Some("Build #12"));
+        assert_eq!(c.url, "https://ci.example.com/12");
+        assert!(status("failure").failing());
+        assert!(status("error").failing());
+        assert!(!status("pending").completed());
+        assert!(!status("something new").completed());
+        // GitHub sends null for a description or an address nobody gave.
+        let c = check_of_status(&json!({
+            "id": 7, "context": "ci", "state": "success", "description": null, "target_url": null,
+        }));
+        assert_eq!((c.title, c.url.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn a_status_and_a_check_run_never_share_an_id() {
+        let run = check_of(&json!({ "id": 7, "name": "test", "status": "completed" }));
+        let status = check_of_status(&json!({ "id": 7, "context": "test", "state": "success" }));
+        assert_eq!(run.id, "7", "what the state of items already watched holds");
+        assert_ne!(run.id, status.id);
     }
 }

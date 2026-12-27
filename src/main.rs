@@ -617,6 +617,12 @@ enum RepoCommand {
         /// outside ticket or else its key.
         #[arg(long, value_name = "FORMAT")]
         pr_title: Option<String>,
+        /// People or bots whose pull request comments and reviews EO Mini
+        /// acts on, besides everyone who can push, for a repository without
+        /// eom/: GitHub or GitLab usernames, separated by commas, a GitHub
+        /// app as "name[bot]".
+        #[arg(long, value_name = "USERNAMES")]
+        act_on_comments_from: Option<String>,
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
@@ -671,6 +677,12 @@ enum RepoCommand {
         /// "feat: {title} ({ticket})"; "" clears it.
         #[arg(long, value_name = "FORMAT")]
         pr_title: Option<String>,
+        /// People or bots whose pull request comments and reviews EO Mini
+        /// acts on, besides everyone who can push: GitHub or GitLab
+        /// usernames, separated by commas, a GitHub app as "name[bot]". Give
+        /// the whole list; "" clears it.
+        #[arg(long, value_name = "USERNAMES")]
+        act_on_comments_from: Option<String>,
         /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
         ask_before_push: Option<bool>,
@@ -1924,6 +1936,7 @@ fn run() -> ExitCode {
                     setup_cmd,
                     test_profile,
                     pr_title,
+                    act_on_comments_from,
                     default_pipeline,
                     ask_before_push,
                     reviewers,
@@ -1943,6 +1956,14 @@ fn run() -> ExitCode {
                 Some(Ok(r)) => Some(r),
                 None => None,
             };
+            let act_on_comments_from = match act_on_comments_from
+                .as_deref()
+                .map(eom::commenters::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let new = eom::registry::NewRepo {
                 name,
                 path: cwd.join(path),
@@ -1955,6 +1976,7 @@ fn run() -> ExitCode {
                     setup_cmd,
                     test_profiles,
                     pr_title: pr_title.filter(|f| !f.trim().is_empty()),
+                    act_on_comments_from: act_on_comments_from.unwrap_or_default(),
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -1993,6 +2015,7 @@ fn run() -> ExitCode {
                     setup_cmd,
                     test_profile,
                     pr_title,
+                    act_on_comments_from,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -2014,6 +2037,14 @@ fn run() -> ExitCode {
                     None => None,
                 }
             };
+            let act_on_comments_from = match act_on_comments_from
+                .as_deref()
+                .map(eom::commenters::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let c = eom::registry::RepoChanges {
                 description,
                 path: path.map(|p| cwd.join(p)),
@@ -2024,6 +2055,7 @@ fn run() -> ExitCode {
                 setup_cmd,
                 test_profiles,
                 pr_title,
+                act_on_comments_from,
                 ask_before_push,
                 no_sandbox,
                 reviewers,

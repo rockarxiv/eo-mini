@@ -2138,6 +2138,12 @@ impl Engine {
                 "rule": "The person changed this item's title, body or files after it was filed, in their own words below. The title and body in these instructions are the current ones, and attachments lists every file: work to them, not to an earlier version you may see in the item's history.",
             });
         }
+        if !item.ignore_checks.is_empty() {
+            brief["ignored_checks"] = json!({
+                "names": item.ignore_checks,
+                "rule": "The person said to ignore these checks of the pull request on this item: change nothing to make them pass, whatever they report here. If one of them is the only reason you're on this item, submit no_change and say so.",
+            });
+        }
         // The role's extras, as `next` reads them (no role is the implementer).
         let role = step.role.as_deref().unwrap_or("implementer");
         let own_role = self.item_rules(&item)?.own_role(role);
@@ -2235,7 +2241,7 @@ impl Engine {
     }
 
     /// Why a `no_change` answer can't be taken now, if it can't (plan §7).
-    fn no_change_refusal(&self, item: &Item) -> Result<Option<String>> {
+    pub(crate) fn no_change_refusal(&self, item: &Item) -> Result<Option<String>> {
         let Some(w) = self.worktree_state(item)? else {
             return Ok(None);
         };
@@ -2275,7 +2281,7 @@ impl Engine {
     /// add up to no change (a worker put the files back by hand, since workers
     /// don't run `git reset`) are dropped, so the worktree sits at the last
     /// verified commit again. Nothing in the files is lost.
-    fn drop_empty_leftovers(&self, item: &Item) -> Result<()> {
+    pub(crate) fn drop_empty_leftovers(&self, item: &Item) -> Result<()> {
         let Some(w) = self.worktree_state(item)? else {
             return Ok(());
         };
@@ -3218,7 +3224,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             let what = match result {
                 "changes_requested" => "A reviewer asked for changes on the PR",
                 "author_commented" => "The person commented on the PR",
-                _ => "A collaborator commented on the PR",
+                _ => "Someone whose comments EO Mini acts on commented on the PR",
             };
             lines.push(format!("{what}. Their words are below."));
             lines.push(UNTRUSTED_NOTE.to_string());

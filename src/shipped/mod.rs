@@ -148,6 +148,10 @@ pub struct RemoteInput {
     /// haven't said yet; empty when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// For `watch-pr`: usernames whose comments and reviews turn into work
+    /// besides those of everyone who can push (`crate::commenters`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub act_on_comments_from: Vec<String>,
     /// The title for a new pull request: the item's outside ticket, or else
     /// its key, then its title (`pr_description::title`). Empty from an
     /// older `eom`: the item's title alone.
@@ -191,6 +195,9 @@ pub struct RemoteInput {
     pub watch_state: serde_json::Value,
     #[serde(default)]
     pub last_decision_at: Option<i64>,
+    /// The PR's checks this item ignores, by name (`crate::ignore_checks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_checks: Vec<String>,
     /// Further branches the PR may target, in order, when the remote
     /// doesn't have `base_branch`: an item stacked on another targets that
     /// item's branch, then its own base branch, then the repository's.
