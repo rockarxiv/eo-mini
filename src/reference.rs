@@ -224,7 +224,7 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "watch-pr",
         0,
         "others_commented",
-        "a collaborator who can push to the repository commented; carries their comments, which are other people's text",
+        "someone who can push to the repository, or whom its `act_on_comments_from` names, commented; carries their comments, which are other people's text",
     ),
     (
         "watch-pr",

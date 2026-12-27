@@ -622,6 +622,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         forge: None,
         regular_pr_without_drafts: false,
         pr_title: None,
+        act_on_comments_from: Vec::new(),
         agents: Default::default(),
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
@@ -889,6 +890,25 @@ fn more_project_settings() {
     );
     assert!(f.is_empty(), "{f:?}");
     assert_eq!(c.unwrap().test_profiles.len(), 2);
+}
+
+#[test]
+fn whose_comments_count_is_a_list_of_usernames() {
+    let check = |list: &str| {
+        validate::validate_project_config(
+            "repo.yaml",
+            &format!("base_branch: main\nact_on_comments_from: {list}\n"),
+        )
+    };
+    let (c, f) = check("[jane.doe, \"review-app[bot]\"]");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        c.unwrap().act_on_comments_from,
+        ["jane.doe", "review-app[bot]"]
+    );
+    let f = check("[jane, acme/web-team]").1;
+    has_message(&f, "act-on-comments-from", "acme/web-team");
+    assert_eq!(f.len(), 1, "{f:?}");
 }
 
 #[test]

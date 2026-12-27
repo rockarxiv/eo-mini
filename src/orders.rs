@@ -3218,7 +3218,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
             let what = match result {
                 "changes_requested" => "A reviewer asked for changes on the PR",
                 "author_commented" => "The person commented on the PR",
-                _ => "A collaborator commented on the PR",
+                _ => "Someone whose comments EO Mini acts on commented on the PR",
             };
             lines.push(format!("{what}. Their words are below."));
             lines.push(UNTRUSTED_NOTE.to_string());
