@@ -131,6 +131,10 @@ A person or a bot can also be named in the repository's `act_on_comments_from` s
 
 `reply-pr` posts only replies the person approved, after the push when the plan also changed code. `eom log <KEY>` shows each one and where it went. A reply that looks like it holds a secret is never posted: the item waits at `approve-reply` with the finding (never the value), and the person can send their own text with `edited` (`eom decide <id> edited --answer "…"`), say the finding isn't a secret with `allow_finding`, or drop the reply with `rejected`. A retry never posts a reply twice: each carries EO Mini's marker, and `reply-pr` looks for it on the PR first.
 
+## A broken check keeps sending the item back
+
+If a check that fails isn't the item's fault (it's broken until another change is merged), tell the agent to ignore it on this item: "ignore `lint` on EOM-12". The item goes back to watching its pull request, and every other check still counts.
+
 ## No notification came while no session was open
 
 The global OS timer runs `eom poll --all --once --notify` every 10 minutes. It can run queued jobs and scripts in every enabled project, including newly registered projects.

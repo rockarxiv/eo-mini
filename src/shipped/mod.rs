@@ -195,6 +195,9 @@ pub struct RemoteInput {
     pub watch_state: serde_json::Value,
     #[serde(default)]
     pub last_decision_at: Option<i64>,
+    /// The PR's checks this item ignores, by name (`crate::ignore_checks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_checks: Vec<String>,
     /// Further branches the PR may target, in order, when the remote
     /// doesn't have `base_branch`: an item stacked on another targets that
     /// item's branch, then its own base branch, then the repository's.

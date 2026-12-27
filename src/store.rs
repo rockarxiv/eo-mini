@@ -133,6 +133,12 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V21,
     },
+    // The PR checks an item ignores. An older binary ignores the list, so
+    // those checks send the item back, as every check always did.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V22,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -366,6 +372,12 @@ CREATE TABLE attachments (
     added_with TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
+"#;
+
+/// The PR's checks an item ignores (`crate::ignore_checks`), as a JSON list;
+/// none for the usual, where every check counts.
+const SCHEMA_V22: &str = r#"
+ALTER TABLE items ADD COLUMN ignore_checks TEXT;
 "#;
 
 /// Files an item's workers added (`crate::worker_files`): results and

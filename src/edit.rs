@@ -19,6 +19,10 @@
 //! - Its **test profiles**, the tests its checks and its implementer run,
 //!   until it ends: the next check and the next brief use them.
 //!
+//! - The **checks it ignores** on its pull request (`crate::ignore_checks`),
+//!   until it ends: an item one of them already sent back goes back to its
+//!   PR watch, unless a worker is on it.
+//!
 //! The whole change is checked before anything is written: an item that
 //! isn't there, the item itself as its own blocker, a blocker to remove that
 //! isn't one, a loop of items waiting on each other, a step the blocker's
@@ -35,6 +39,7 @@ use serde_json::{Value, json};
 
 use crate::branches::{Wanted, branch_commit, check_name, clash};
 use crate::engine::{Engine, Item};
+use crate::ignore_checks::Moved;
 use crate::pipeline::Kind;
 
 /// How many of an item's edits a brief shows.
@@ -62,6 +67,8 @@ pub struct ItemEdit {
     /// The test profiles its checks and implementer run; empty goes back
     /// to the whole suite.
     pub test_profiles: Option<Vec<String>>,
+    /// The PR's checks it ignores, by name, in full; empty ignores none.
+    pub ignore_checks: Option<Vec<String>>,
     /// Files to attach (`crate::attachments`), already read. Like the title
     /// and body, they are what the item asks for.
     pub add_attachments: Vec<crate::attachments::NewAttachment>,
@@ -117,9 +124,10 @@ impl Engine {
             && !edit.branch_name()
             && edit.base_branch.is_none()
             && edit.test_profiles.is_none()
+            && edit.ignore_checks.is_none()
         {
             bail!(
-                "say what to change: title, body, add_attachments, add_blocked_by, remove_blocked_by, branch, ticket, base_branch or test_profiles"
+                "say what to change: title, body, add_attachments, add_blocked_by, remove_blocked_by, branch, ticket, base_branch, test_profiles or ignore_checks"
             );
         }
         let item = self.item(key)?;
@@ -260,6 +268,21 @@ impl Engine {
             None => None,
         };
 
+        // The checks it ignores: any time before it ends.
+        let ignored = match &edit.ignore_checks {
+            Some(asked) => {
+                let names = crate::ignore_checks::choose(asked)?;
+                (names != item.ignore_checks).then_some(names)
+            }
+            None => None,
+        };
+        // Whether its worktree holds nothing beyond the last verified
+        // commit, so it can leave a worker's step without one.
+        let clean = ignored.is_none()
+            || self
+                .no_change_refusal(&item)
+                .is_ok_and(|refusal| refusal.is_none());
+
         // An item starts from one branch: at most one blocker it waits on
         // for a step can be the one it stacks on.
         if gates != before || base.is_some() {
@@ -336,6 +359,12 @@ impl Engine {
                 json!({ "from": text(&item.test_profiles), "to": text(p) }),
             );
         }
+        if let Some(names) = &ignored {
+            changes.insert(
+                "ignore_checks".into(),
+                json!({ "from": item.ignore_checks, "to": names }),
+            );
+        }
         if changes.is_empty() {
             return Ok(json!({
                 "status": "unchanged",
@@ -346,7 +375,7 @@ impl Engine {
         }
         let changed_fields: Vec<String> = changes.keys().cloned().collect();
 
-        self.tx(|| {
+        let moved = self.tx(|| {
             // Checked again under the write lock: a worker may have taken
             // an order, or the item may have started, since the checks above.
             let now_item = self.item_by_id(item.id)?;
@@ -392,6 +421,12 @@ impl Engine {
                     params![p.as_ref().map(|p| json!(p).to_string()), item.id],
                 )?;
             }
+            if let Some(names) = &ignored {
+                self.conn().execute(
+                    "UPDATE items SET ignore_checks = ?1 WHERE id = ?2",
+                    params![crate::ignore_checks::column(names), item.id],
+                )?;
+            }
             if gates != before {
                 self.conn()
                     .execute("DELETE FROM item_blockers WHERE item_id = ?1", [item.id])?;
@@ -421,12 +456,21 @@ impl Engine {
                 Some(item.id),
                 "item_edited",
                 json!({ "changes": changes, "quote": quote, "channel": channel }),
-            )
+            )?;
+            match &ignored {
+                Some(_) => self.heed_ignored(item.id, clean),
+                None => Ok(Moved::No),
+            }
         })?;
 
+        if matches!(moved, Moved::Back(_)) {
+            // As a worker's `no_change` does.
+            self.drop_empty_leftovers(&item)?;
+        }
         let mut notes: Vec<String> = Vec::new();
-        if gates != before {
-            // A blocked item that no longer waits for anything starts now.
+        if gates != before || matches!(moved, Moved::LooksNow | Moved::Back(_)) {
+            // A blocked item that no longer waits for anything starts now,
+            // and so does a look at the PR that's due.
             if let Err(e) = self.tick() {
                 notes.push(format!("It couldn't start yet: {e:#}"));
             }
@@ -496,6 +540,32 @@ impl Engine {
                     "Its next check and its implementer's next brief use the new test profiles; checks that already ran stay as they were."
                         .into(),
                 );
+            }
+        }
+        if ignored.is_some() {
+            out["ignore_checks"] = json!(after.ignore_checks);
+            notes.push(if after.ignore_checks.is_empty() {
+                "It ignores no check any more: every check on its pull request counts.".into()
+            } else {
+                crate::ignore_checks::meaning(&after.ignore_checks)
+            });
+            notes.extend(self.unmatched_note(&after)?);
+            match &moved {
+                Moved::No => {}
+                Moved::LooksNow => {
+                    notes.push("EO Mini is looking at its pull request again now.".into())
+                }
+                Moved::Back(watch) => notes.push(format!(
+                    "Only checks it now ignores had sent it back, so it's back at {watch}, watching its pull request, and no worker or answer is needed for that failure."
+                )),
+                Moved::Held => notes.push(
+                    "A worker is already on it because of that failure. Tell the worker, if you can, that the person said to ignore the check: with nothing else to change, it submits no_change."
+                        .into(),
+                ),
+                Moved::Unsaved => notes.push(
+                    "It stays where it is, because its worktree holds work that isn't committed yet. The next worker's brief says which checks to ignore."
+                        .into(),
+                ),
             }
         }
         if !notes.is_empty() {
