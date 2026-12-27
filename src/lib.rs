@@ -14,6 +14,7 @@ pub mod calls;
 pub mod claude;
 pub mod codex;
 pub mod commands;
+pub mod commenters;
 pub mod contract;
 pub mod custom;
 pub mod doctor;

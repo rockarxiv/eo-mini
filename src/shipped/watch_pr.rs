@@ -7,8 +7,9 @@
 //! `others_commented`. Only what the reported result covers is marked as
 //! reported; anything else new comes back on the next check, and meanwhile
 //! goes into the entry as news. Comments from people who can't push to the
-//! repository are recorded as news and never turn into work, and EO Mini's
-//! own posts (its marker, from the signed-in account) are skipped. A failing
+//! repository are recorded as news and never turn into work, unless the
+//! repository's `act_on_comments_from` names them (`crate::commenters`), and
+//! EO Mini's own posts (its marker, from the signed-in account) are skipped. A failing
 //! check is reported once per head commit, and once more after each person
 //! decision while it still fails. A check the item ignores
 //! (`crate::ignore_checks`) never reports: its failure is news, and nothing
@@ -28,6 +29,7 @@ use serde_json::{Map, Value, json};
 use super::forge::{Check, Comment, Forge};
 use super::pr::state_of;
 use super::{Input, Output};
+use crate::commenters;
 use crate::git::Safe;
 
 /// The most text of one comment or check output passed on.
@@ -199,6 +201,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
             .entry(who.to_string())
             .or_insert_with(|| who == me || gh.is_collaborator(who))
     };
+    let named = &remote.act_on_comments_from;
     let mut changes: Vec<Comment> = Vec::new();
     let mut mine: Vec<Comment> = Vec::new();
     let mut others: Vec<Comment> = Vec::new();
@@ -211,9 +214,17 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
             } else {
                 mine.push(c);
             }
-        } else if !is_collab(&c.author) {
+        } else if !commenters::names(named, &c.author) && !is_collab(&c.author) {
+            let hint = commenters::near_miss(named, &c.author)
+                .map(|n| {
+                    format!(
+                        " (`act_on_comments_from` has `{n}`, which is an account's name; this app's is `{}`)",
+                        c.author
+                    )
+                })
+                .unwrap_or_default();
             news.push(format!(
-                "{} commented on the PR; they can't push to the repository, so EO Mini only records it: {}",
+                "{} commented on the PR; they can't push to the repository and its `act_on_comments_from` doesn't name them{hint}, so EO Mini only records it: {}",
                 c.author, c.url
             ));
             newly_seen.push(c.id.clone());
@@ -351,7 +362,7 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
     state["seen"] = json!(seen_all.iter().collect::<Vec<_>>());
     news.extend(describe(&changes, "change request(s) are"));
     news.extend(describe(&mine, "comment(s) of yours are"));
-    news.extend(describe(&others, "collaborator comment(s) are"));
+    news.extend(describe(&others, "comment(s) from other people are"));
     if result != "waiting" || active {
         state["last_activity"] = json!(now);
     }

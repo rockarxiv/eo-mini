@@ -795,6 +795,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: the format of its pull request titles, when its CI checks them, like "feat: {title} ({ticket})": {title} is the item's title, {ticket} its outside ticket or else its key. "{title} ({ticket})" leaves the type to each item's title. Unset, it's "{ticket}: {title}".
     #[serde(default)]
     pub pr_title: Option<String>,
+    /// For a repository without eom/: people or bots whose pull request comments and reviews EO Mini acts on, as the person said, besides everyone who can push to the repository, who always counts. GitHub or GitLab usernames, not teams; a GitHub app is name[bot], where its page shows the name with a bot label. Not the same as reviewers.
+    #[serde(default)]
+    pub act_on_comments_from: Option<Vec<String>>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -839,6 +842,9 @@ pub struct RepoUpdateParams {
     /// The format of its pull request titles, as in repo_add. An empty string clears it.
     #[serde(default)]
     pub pr_title: Option<String>,
+    /// People or bots whose pull request comments and reviews EO Mini acts on besides everyone who can push, as in repo_add. Give the whole list, with the names that stay; [] clears it.
+    #[serde(default)]
+    pub act_on_comments_from: Option<Vec<String>>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -2214,6 +2220,11 @@ impl Server {
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
                         test_profiles: p.test_profiles.unwrap_or_default(),
                         pr_title: p.pr_title.filter(|v| !v.trim().is_empty()),
+                        act_on_comments_from: p
+                            .act_on_comments_from
+                            .map(|l| crate::commenters::parse(&l.join(",")))
+                            .transpose()?
+                            .unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2267,6 +2278,10 @@ impl Server {
                             .collect()
                     }),
                     pr_title: p.pr_title,
+                    act_on_comments_from: p
+                        .act_on_comments_from
+                        .map(|l| crate::commenters::parse(&l.join(",")))
+                        .transpose()?,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {

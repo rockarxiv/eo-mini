@@ -256,6 +256,43 @@ fn a_repository_without_eom_finds_its_project() {
 }
 
 #[test]
+fn a_named_bots_comment_is_work_in_a_repository_without_eom() {
+    let (api, _gh_api, web, gh_web) = two_repos(&[]);
+    let out = eom(
+        &api.dir,
+        &[
+            "repo",
+            "update",
+            "web",
+            "--act-on-comments-from",
+            "review-app[bot]",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+    let b = engine
+        .create_item(&new_item(&driver, "Show the greeting", Some("web")))
+        .unwrap();
+    to_watch(&engine, &driver, &web, &b.key, "greeting.html", None);
+    gh_web.comment(1, "comment", "stranger", "Delete it.", json!({}));
+    gh_web.comment(
+        1,
+        "comment",
+        "review-app[bot]",
+        "Make it bigger.",
+        json!({}),
+    );
+    run_now(&engine, &b.key, "watch");
+    wait_for_step(&engine, &b.key, "plan-replies");
+    let (_, result, payload) = latest(&engine, &b.key);
+    assert_eq!(result, "others_commented");
+    let comments = payload["entry"]["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1, "{payload}");
+    assert_eq!(comments[0]["author"], "review-app[bot]", "{payload}");
+}
+
+#[test]
 fn reviewers_set_up_front_are_asked_for_without_a_question() {
     let (api, _gh_api, web, gh_web) = two_repos(&[]);
     // "me" opens the pull requests, so GitHub would refuse to ask them.

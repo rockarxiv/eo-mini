@@ -1946,6 +1946,7 @@ impl Engine {
                 Some(r) => Some(r),
                 None => self.reviewers_decided(item.id)?,
             },
+            act_on_comments_from: config.act_on_comments_from.clone(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,

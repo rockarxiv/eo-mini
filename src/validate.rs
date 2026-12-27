@@ -1292,6 +1292,11 @@ pub fn validate_settings(
     {
         out.error(None, "pr-title", why);
     }
+    for name in &c.act_on_comments_from {
+        if let Some(why) = crate::commenters::problem(name) {
+            out.error(None, "act-on-comments-from", why);
+        }
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

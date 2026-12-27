@@ -362,6 +362,67 @@ fn a_repository_without_eom_keeps_its_pr_title_format_in_the_registry() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_whose_comments_count_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Bots", "description": "Review bots", "key_prefix": "BOT", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |names: Value| {
+        json!({
+            "project": "Bots", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "act on the review bot", "act_on_comments_from": names
+        })
+    };
+    let e = refused(&mut c, "repo_add", add(json!(["acme/web-team"])));
+    assert!(e.contains("act_on_comments_from"), "{e}");
+    ok(
+        &mut c,
+        "repo_add",
+        add(json!(["@review-app[bot]", "jane.doe"])),
+    );
+    ok(&mut c, "project_use", json!({ "project": "Bots" }));
+    let mut shown = || ok(&mut c, "project_read", json!({}))["repos"][0].clone();
+    let v = shown();
+    assert_eq!(
+        v["act_on_comments_from"],
+        json!({ "value": ["review-app[bot]", "jane.doe"], "from": "registry" })
+    );
+    assert_eq!(v["reviewers"], json!(null), "another list: {v}");
+
+    // On the command line it's the whole list; "" clears it, and a change
+    // to something else leaves it.
+    let change = |args: &[&str]| {
+        let out = eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+    };
+    change(&["--act-on-comments-from", "sam, review-app[bot]"]);
+    change(&["--reviewers", "none"]);
+    assert_eq!(
+        shown()["act_on_comments_from"]["value"],
+        json!(["sam", "review-app[bot]"])
+    );
+    change(&["--act-on-comments-from", ""]);
+    assert_eq!(shown()["act_on_comments_from"]["value"], json!([]));
+    let out = eom(
+        &web.dir,
+        &[
+            "repo",
+            "update",
+            "web",
+            "--act-on-comments-from",
+            "review-app [bot]",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(text(&out).contains("name[bot]"), "{}", text(&out));
+}
+
+#[test]
 fn a_setting_the_repositorys_file_keeps_is_refused() {
     let repo = Repo::new(&[]);
     let mut c = Client::start(&repo.dir);

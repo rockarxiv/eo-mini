@@ -119,7 +119,7 @@ steps:
       checks_failed: implement
       changes_requested: plan-replies
       author_commented: plan-replies     # the person's own comments, not EO Mini's
-      others_commented: plan-replies     # collaborators only; anyone else's comments are noted, never turned into work
+      others_commented: plan-replies     # from people who can push, or named in act_on_comments_from; anyone else's are noted, never turned into work
       checks_passed: request-reviewers   # once per PR, when CI is in and nothing failed
       timed_out: needs-attention
       failed: needs-attention
