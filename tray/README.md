@@ -2,7 +2,7 @@
 
 EO Mini's read-only tray (phase 7). An icon in the menu bar, the system tray or the top bar, the robot head logo, shows how many items are open, with an orange dot when one needs you. Click it and a small panel lists them: **Needs you** (each item's key, title and what it waits on) and **Running** (key, title, the step it's on, such as `implement · try 2 of 3` or `watching PR #93`, and a bar with a segment per step of its pipeline's main line). The footer says when it last looked. The panel stays open until you click elsewhere, click the icon again or open an item. Click an item that has a pull request (a merge request on GitLab) to open it in your browser.
 
-Only one runs at a time for each person signed in. Starting it again opens the panel of the one that runs, and `eom-tray --window` closes the tray and shows the panel in an ordinary window in its place (starting `eom-tray` again does the reverse). A tray that crashed or was stopped never blocks the next one.
+Only one runs at a time for each person signed in. Starting it again opens the panel of the one that runs, and `eom-tray --window` closes the tray and shows the panel in an ordinary window in its place (starting `eom-tray` again does the reverse). `eom-tray --close` closes the one that runs and says which it was. A tray that crashed or was stopped never blocks the next one.
 
 It only reads. It reads the same registry and stores as `eom status`, every minute and whenever the panel opens, and changes nothing there (it keeps a few small `tray.*` files of its own in EO Mini's data folder, so that only one runs): you answer in your agent session, as before. The one thing to press is an item with a pull request. What opens is the `https` address EO Mini recorded when it opened that pull request, looked up in its store; the panel's page only says which item you pressed, so nothing in an item's text can open anything. An item with no pull request yet does nothing. It needs no daemon.
 
@@ -15,9 +15,9 @@ cargo build --release --locked -p eom-tray
 target/release/eom-tray            # eom-tray.exe on Windows
 ```
 
-CI builds it on Linux, macOS and Windows and keeps the binaries as artifacts (`eom-tray-<os>`). It isn't in the release archives yet.
+The release archives carry it beside `eom`, and CI keeps its builds as artifacts (`eom-tray-<os>`). The release's Linux build is made on Ubuntu 24.04, so it needs glibc 2.39 or later; on an older system, build it there.
 
-[`INSTALL.md`](../INSTALL.md#3c-install-the-tray-app) installs it next to `eom` and starts it when you log in: an XDG autostart entry (`~/.config/autostart/eom-tray.desktop`) on Linux, a launchd user agent (`com.eo-mini.tray`) on macOS, and a value named `EO Mini tray` under the `Run` key of your own registry on Windows. An agent that installs or updates EO Mini does this too; on an update it stops the running tray, replaces it and starts it again.
+[`INSTALL.md`](../INSTALL.md#3c-install-the-tray-app) installs it next to `eom` and starts it when you log in: an XDG autostart entry (`~/.config/autostart/eom-tray.desktop`) on Linux, a launchd user agent (`com.eo-mini.tray`) on macOS, and a value named `EO Mini tray` under the `Run` key of your own registry on Windows. An agent that installs EO Mini does this too. From then on `eom self-update` has the running tray close, replaces it and starts it again (`src/tray.rs` in the main crate).
 
 ## Per platform
 
@@ -31,7 +31,7 @@ CI builds it on Linux, macOS and Windows and keeps the binaries as artifacts (`e
 - `src/icon.rs`: the icon's pixels, the robot head drawn in code (no image files), and the tooltip.
 - `src/place.rs`: where the panel opens: under an icon at the top of the screen, above one at the bottom, in the top right corner when the tray doesn't say.
 - `src/visibility.rs`: what opens and closes the panel. On Windows it closes when its window stops being the active one, not when it loses the keyboard focus: the web view inside it takes that for itself. On Linux it waits until the desktop has settled after an opening, since a window manager can pass the focus on and some desktops report one click as two.
-- `src/single.rs`: only one tray runs: a lock in the data folder, and how a second start tells the first.
+- `src/single.rs`: only one tray runs: a lock in the data folder, how a second start tells the first, and how an update closes it (`--close`).
 - `src/main.rs` (the `gui` feature): the window (`tao`), the web view (`wry`), the tray icon (`tray-icon`), and opening the browser (`xdg-open`, macOS's `open` or Windows' own call).
 - The data comes from `eom::overview` in the main crate.
 

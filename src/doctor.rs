@@ -91,6 +91,7 @@ pub fn run(dir: &Path) -> Vec<Check> {
         )),
     }
 
+    tray_check(&mut checks);
     plugin_checks(&mut checks);
     claude_version_checks(&mut checks);
 
@@ -126,6 +127,31 @@ pub fn run(dir: &Path) -> Vec<Check> {
         Found::Project(p) => project_checks(&p, &mut checks),
     }
     checks
+}
+
+/// Whether the tray beside eom, if there is one, is of eom's own version: it
+/// reads the same stores, and an older one can misread a newer store.
+fn tray_check(checks: &mut Vec<Check>) {
+    let Some(tray) = crate::update::installed_binary()
+        .ok()
+        .and_then(|eom| crate::tray::beside(&eom))
+    else {
+        return;
+    };
+    let at = tray.display();
+    let said = quick_output(&tray.to_string_lossy(), &["--version"]);
+    let version = said.as_deref().and_then(|v| v.trim().split(' ').nth(1));
+    checks.push(match version {
+        Some(v) if v == crate::VERSION => ok(format!("the tray ({at}) is this eom's version")),
+        Some(v) => warn(
+            format!("the tray ({at}) is {v}, and this eom is {}", crate::VERSION),
+            "Run `eom self-update`, which updates the tray too, or build it at eom's version (INSTALL.md, step 3c).",
+        ),
+        None => warn(
+            format!("the tray ({at}) doesn't run"),
+            "Run it with `--version` to see why.",
+        ),
+    });
 }
 
 /// Whether every registered repository is still where the registry says,

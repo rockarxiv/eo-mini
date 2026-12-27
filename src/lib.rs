@@ -63,6 +63,7 @@ pub mod store;
 pub mod templates;
 pub mod timer;
 pub mod transfer;
+pub mod tray;
 pub mod unblock;
 pub mod update;
 pub mod validate;
