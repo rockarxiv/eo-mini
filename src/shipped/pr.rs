@@ -84,13 +84,13 @@ pub fn reopen(input: &Input) -> Output {
 
 pub fn state(input: &Input) -> Output {
     let go = || -> Result<Output> {
-        let (gh, n, _) = forge_and_number(input)?;
+        let (gh, n, remote) = forge_and_number(input)?;
         let pr = gh.pr(n)?;
         let mut e = entry(&pr);
         // How CI stands on the head, for the item's log; a check read that
         // fails leaves it out rather than failing the look.
         if let Ok(checks) = gh.checks(&pr.head_sha) {
-            e["ci"] = crate::shipped::forge::ci_summary(&checks);
+            e["ci"] = crate::shipped::forge::ci_summary(&checks, &remote.ignore_checks);
         }
         Ok(Output::ok("checked", e))
     };

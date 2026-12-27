@@ -134,6 +134,12 @@ test_profiles:
 
 Two profiles are built in: `all` is `test_cmd`, the whole suite, and `none` runs nothing (a change to docs or comments). The agent filing an item picks one or more profiles in `item_create`'s `test_profiles`, from the ones `item_preview` lists; `item_update` changes them until the item ends, and `[]` goes back to the whole suite. Leaving it out, or picking `all`, runs the whole suite. An unknown name is refused with the names there are, and `none` can't be picked with another. The item's `tests` check then runs only those commands (several profiles run one after another, each once), and its implementer runs only the tests near its change: CI still runs everything on the pull request, and a failure there comes back as usual. A profile the item picked that its rules no longer define runs the whole suite instead. A binary older than these profiles runs the whole suite, but refuses an `eom/` file that sets `test_profiles`.
 
+### Ignoring a check on one item
+
+A check on an item's pull request can fail for a reason that isn't the item's: it's broken until another change fixes it. The person can have that one item ignore it, by the check's exact name as GitHub or GitLab shows it: `item_create`'s `ignore_checks`, or `item_update`'s any time before the item ends, also after the check failed. There is nothing to define in the repository and no setting for every item. The agent names a check only when the person says so.
+
+`watch-pr` then leaves the ignored checks out: a failure there isn't `checks_failed`, and `checks_passed` doesn't wait for them. Every other check still counts. The item's log keeps how they stood, marked `ignored`, and a question for the person says when one is failing. When only checks the item now ignores had sent it back, it returns to its watch step at once, unless a worker is already on it or its worktree holds work that isn't committed; the worker's brief lists them under `ignored_checks`. A name that none of the pull request's checks has ignores nothing, and the answer and the log say so with the names there are. If GitHub or GitLab requires an ignored check, it can still block the merge there. A binary older than this ignores the list, so the check sends the item back as usual.
+
 #### Skills and MCP servers for the workers
 
 A repository can give each worker role more than EO Mini's own tools, under `agents` in `eom/repo.yaml` or `eom/project.yaml`: for each role, the skills its agent gets and the MCP servers whose tools it may use, each by the name the agent host already knows it by.

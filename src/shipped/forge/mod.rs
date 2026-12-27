@@ -344,12 +344,13 @@ impl Check {
     }
 
     pub fn failing(&self) -> bool {
-        self.completed()
-            && self
-                .conclusion
-                .as_deref()
-                .is_some_and(|c| FAILING.contains(&c))
+        self.completed() && self.conclusion.as_deref().is_some_and(is_failure)
     }
+}
+
+/// Whether a finished check's conclusion is a failure.
+pub fn is_failure(conclusion: &str) -> bool {
+    FAILING.contains(&conclusion)
 }
 
 /// A forge, as the shipped scripts use it. Every method is one thing a
@@ -431,10 +432,12 @@ pub const FAILING: &[&str] = &["failure", "timed_out", "action_required", "start
 /// The CI on a commit in short, for an entry: `passing`, `failing`,
 /// `pending` or `none`, the counts, and each check's name, status and
 /// conclusion (no output: that is untrusted text, reported only on failure).
-pub fn ci_summary(checks: &[Check]) -> Value {
-    let failing = checks.iter().filter(|c| c.failing()).count();
-    let pending = checks.iter().filter(|c| !c.completed()).count();
-    let state = if checks.is_empty() {
+pub fn ci_summary(checks: &[Check], ignored: &[String]) -> Value {
+    let skip = |c: &Check| ignored.contains(&c.name);
+    let counted: Vec<&Check> = checks.iter().filter(|c| !skip(c)).collect();
+    let failing = counted.iter().filter(|c| c.failing()).count();
+    let pending = counted.iter().filter(|c| !c.completed()).count();
+    let state = if counted.is_empty() {
         "none"
     } else if failing > 0 {
         "failing"
@@ -443,20 +446,30 @@ pub fn ci_summary(checks: &[Check]) -> Value {
     } else {
         "passing"
     };
-    json!({
+    let mut out = json!({
         "state": state,
         "total": checks.len(),
         "failing": failing,
         "pending": pending,
         "checks": checks
             .iter()
-            .map(|c| json!({
-                "name": c.name,
-                "status": c.status,
-                "conclusion": c.conclusion,
-            }))
+            .map(|c| {
+                let mut v = json!({
+                    "name": c.name,
+                    "status": c.status,
+                    "conclusion": c.conclusion,
+                });
+                if skip(c) {
+                    v["ignored"] = json!(true);
+                }
+                v
+            })
             .collect::<Vec<_>>(),
-    })
+    });
+    if counted.len() < checks.len() {
+        out["ignored"] = json!(checks.len() - counted.len());
+    }
+    out
 }
 
 /// Fails when the forge can't do something EO Mini asked of it.
@@ -495,12 +508,12 @@ mod tests {
 
     #[test]
     fn the_ci_summary_says_how_the_checks_stand() {
-        assert_eq!(ci_summary(&[])["state"], "none");
+        assert_eq!(ci_summary(&[], &[])["state"], "none");
         let checks = vec![
             check("test", "completed", Some("success")),
             check("lint", "in_progress", None),
         ];
-        let s = ci_summary(&checks);
+        let s = ci_summary(&checks, &[]);
         assert_eq!(s["state"], "pending");
         assert_eq!(s["pending"], 1);
         assert_eq!(s["checks"][1]["name"], "lint");
@@ -508,9 +521,28 @@ mod tests {
             check("test", "completed", Some("failure")),
             check("lint", "in_progress", None),
         ];
-        assert_eq!(ci_summary(&checks)["state"], "failing");
+        assert_eq!(ci_summary(&checks, &[])["state"], "failing");
         let checks = vec![check("test", "completed", Some("skipped"))];
-        assert_eq!(ci_summary(&checks)["state"], "passing");
+        assert_eq!(ci_summary(&checks, &[])["state"], "passing");
+    }
+
+    #[test]
+    fn the_ci_summary_marks_ignored_checks_and_leaves_them_out_of_the_state() {
+        let ignored = vec!["lint".to_string(), "e2e".to_string()];
+        let checks = vec![
+            check("test", "completed", Some("success")),
+            check("lint", "completed", Some("failure")),
+            check("e2e", "in_progress", None),
+        ];
+        let s = ci_summary(&checks, &ignored);
+        assert_eq!(s["state"], "passing", "{s}");
+        assert_eq!((&s["failing"], &s["pending"]), (&json!(0), &json!(0)));
+        assert_eq!((&s["total"], &s["ignored"]), (&json!(3), &json!(2)));
+        assert_eq!(s["checks"][0].get("ignored"), None, "{s}");
+        assert_eq!(s["checks"][1]["ignored"], true, "{s}");
+        assert_eq!(s["checks"][1]["conclusion"], "failure", "{s}");
+        // With nothing left that counts, it doesn't claim they pass.
+        assert_eq!(ci_summary(&checks[1..], &ignored)["state"], "none");
     }
 
     #[test]

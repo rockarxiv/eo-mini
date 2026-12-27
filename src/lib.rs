@@ -25,6 +25,7 @@ pub mod github;
 pub mod groups;
 pub mod hosts;
 pub mod ids;
+pub mod ignore_checks;
 pub mod init;
 pub mod jobs;
 pub mod listen;
