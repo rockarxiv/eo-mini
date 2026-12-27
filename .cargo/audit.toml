@@ -1,0 +1,10 @@
+# What `cargo audit` lets pass, one advisory at a time. Anything not named
+# here still fails the `audit` job.
+[advisories]
+ignore = [
+    # zbus before 6.9.0: another program on the same Linux computer can cut
+    # `eom` or the tray off from D-Bus. The newest stable `keyring` (4.2) and
+    # `tray-icon` (0.29, through `ksni` 0.3) still need zbus 5. Remove this
+    # line once both have a stable release on zbus 6.9.0 or newer.
+    "RUSTSEC-2026-0724",
+]

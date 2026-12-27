@@ -187,6 +187,33 @@ impl Github {
         })
     }
 
+    /// Posts a commit status on `sha`, the older way CI reports a result:
+    /// `state` is `pending`, `success`, `failure` or `error`. A later one
+    /// for the same `context` replaces it.
+    pub fn status(&self, sha: &str, context: &str, state: &str) {
+        self.change(|st| {
+            let id = st["next_status"].as_i64().unwrap_or(1);
+            st["next_status"] = json!(id + 1);
+            if !st["statuses"].is_object() {
+                st["statuses"] = json!({});
+            }
+            st["statuses"]
+                .as_object_mut()
+                .unwrap()
+                .entry(sha.to_string())
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": id,
+                    "context": context,
+                    "state": state,
+                    "description": format!("{context} said: {state}"),
+                    "target_url": format!("https://ci.example.com/{id}"),
+                }));
+        })
+    }
+
     /// Merges PR `n` on GitHub.
     pub fn merge(&self, n: i64) {
         self.set_pr(n, |p| {

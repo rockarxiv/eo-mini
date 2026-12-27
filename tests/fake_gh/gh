@@ -237,7 +237,19 @@ def repo_api(st, method, rest, query, fields):
         return view(st, pr)
     if len(rest) == 3 and rest[0] == "commits" and rest[2] == "check-runs":
         runs = st.get("checks", {}).get(rest[1], [])
-        return {"total_count": len(runs), "check_runs": runs}
+        return {"total_count": len(runs), "check_runs": on_page(runs, query)}
+    if len(rest) == 3 and rest[0] == "commits" and rest[2] == "status":
+        if st.get("statuses_forbidden"):
+            save(st)
+            fail("Resource not accessible by personal access token (HTTP 403)")
+        newest = {}
+        for s in st.get("statuses", {}).get(rest[1], []):
+            newest[s["context"].lower()] = s
+        found = list(newest.values())
+        states = {s["state"] for s in found}
+        state = ("failure" if states & {"failure", "error"}
+                 else "success" if states == {"success"} else "pending")
+        return {"state": state, "total_count": len(found), "statuses": on_page(found, query)}
     if len(rest) == 2 and rest[0] == "pulls":
         pr = find(st, rest[1])
         if method == "PATCH":
@@ -247,6 +259,12 @@ def repo_api(st, method, rest, query, fields):
         return view(st, pr)
     save(st)
     fail(f"Not Found (HTTP 404): {'/'.join(rest)}")
+
+
+def on_page(items, query):
+    size = min(int(query.get("per_page", ["30"])[0]), 100)
+    page = int(query.get("page", ["1"])[0])
+    return items[(page - 1) * size:page * size]
 
 
 def comment_view(st, c):
