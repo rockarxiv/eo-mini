@@ -319,7 +319,8 @@ pub struct Comment {
     pub url: String,
 }
 
-/// One check on a commit: a GitHub check run, a GitLab job or commit status.
+/// One check on a commit: a check run or commit status on GitHub, a job or
+/// commit status on GitLab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     /// Stable for this run of the check; a re-run gets a new one.
@@ -410,7 +411,9 @@ pub trait Forge {
     fn reply_inline(&self, number: i64, comment_id: &str, body: &str) -> Result<String>;
 
     /// The checks on a commit: the latest run of each, so a check that
-    /// failed and then passed on a re-run counts as passing.
+    /// failed and then passed on a re-run counts as passing. A forge that
+    /// keeps them in more than one place answers all of them, or an error
+    /// when it can't read one: never a part that looks complete.
     fn checks(&self, sha: &str) -> Result<Vec<Check>>;
 }
 
