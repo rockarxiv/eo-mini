@@ -65,7 +65,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Download the newest release, check its checksum, replace this eom and migrate the stores.
+    /// Download the newest release, check its checksum, replace this eom and the tray beside it, and migrate the stores.
     #[command(name = "self-update")]
     SelfUpdate {
         /// A release tag, like v0.2.0 (default: the newest release).
@@ -1294,6 +1294,15 @@ fn run() -> ExitCode {
                                     r.running.join(", ")
                                 );
                             }
+                        }
+                        if let Some(t) = &r.tray {
+                            println!("{}", t.message);
+                        } else if r.updated {
+                            println!(
+                                "There's no tray beside it to update; INSTALL.md, step 3c, installs one."
+                            );
+                        }
+                        if r.updated {
                             println!(
                                 "Then update the Claude Code plugin: `claude plugin marketplace update {m}`, then `claude plugin update {p}@{m}`, and restart Claude Code.",
                                 m = claude::MARKETPLACE,
@@ -1306,7 +1315,12 @@ fn run() -> ExitCode {
                             );
                         }
                     }
-                    ExitCode::SUCCESS
+                    // eom is updated, but the tray needs the person.
+                    if r.tray.is_some_and(|t| t.unfinished) {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 Err(e) => fail(e),
             }

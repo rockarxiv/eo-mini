@@ -27,10 +27,12 @@ const TICK: Duration = Duration::from_secs(15);
 
 const USAGE: &str = "eom-tray: EO Mini's read-only tray. It shows the items in flight and the ones that need you. Click an item that has a pull request to open it in your browser; answer in your agent session.
 
-Usage: eom-tray [--window]
+Usage: eom-tray [--window | --close]
 
   --window   Show the panel in an ordinary window instead of the tray, for a
              desktop with no tray (GNOME without the AppIndicator extension).
+  --close    Close the one that runs, and say which it was: tray, window or
+             none. `eom self-update` does this before it replaces eom-tray.
 
 Only one runs at a time. Starting it again opens the panel of the one that runs. Starting the other kind, the window or the tray, closes the one that runs and takes its place.
 ";
@@ -69,6 +71,7 @@ fn main() {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--window" => windowed = true,
+            "--close" => std::process::exit(close()),
             "--version" | "-V" => {
                 println!("eom-tray {}", eom::VERSION);
                 return;
@@ -330,6 +333,23 @@ fn claim(kind: Kind) -> Result<Option<Only>, i32> {
         Err(e) => {
             eprintln!("eom-tray can't tell whether another one is running ({e:#}).");
             Ok(None)
+        }
+    }
+}
+
+/// Closes the one that runs, for `--close`, and gives the code to exit with.
+fn close() -> i32 {
+    let closed = eom::paths::data_dir()
+        .map_err(std::io::Error::other)
+        .and_then(|dir| single::close(&dir));
+    match closed {
+        Ok(kind) => {
+            println!("{}", kind.map_or("none", Kind::name));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
         }
     }
 }

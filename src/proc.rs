@@ -292,6 +292,24 @@ pub fn other_eom_processes() -> Vec<u32> {
     }
 }
 
+/// Whether this person runs a program called `name`.
+pub fn mine_named(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        !crate::win::processes_named(name).is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        // macOS gives the program's whole path.
+        let Ok(out) = Command::new("ps").args(["x", "-o", "comm="]).output() else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim().rsplit('/').next() == Some(name))
+    }
+}
+
 /// The names of the agent hosts EO Mini knows, as their processes call themselves.
 pub const HOST_NAMES: &[&str] = &["claude", "codex"];
 

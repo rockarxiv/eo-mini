@@ -131,7 +131,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04   # as in release.yml
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
@@ -147,29 +147,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-      - name: musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Package
+      - name: musl tools, GTK and WebKitGTK for the tray, and a display to try it on
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-bin dbus-daemon
+      - name: Build and package eom and the tray, as a release does
         shell: bash
+        run: .github/scripts/build-release.sh ${{ matrix.target }}
+      - name: The archive updates an installed eom and the tray that runs
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        timeout-minutes: 5
         run: |
-          set -euo pipefail
-          dir="eom-${{ matrix.target }}"
-          mkdir "$dir"
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/${{ matrix.target }}/release/eom.exe" "$dir/"
-            cp LICENSE README.md "$dir/"
-            # Windows' own tar (bsdtar) writes the zip that eom self-update unpacks with it.
-            /c/Windows/System32/tar.exe -a -cf "$dir.zip" "$dir"
-            sha256sum "$dir.zip" > "$dir.zip.sha256"
-          else
-            cp "target/${{ matrix.target }}/release/eom" "$dir/"
-            cp LICENSE README.md "$dir/"
-            tar -czf "$dir.tar.gz" "$dir"
-            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          try=(.github/scripts/try-release.sh ${{ matrix.target }})
+          if [ "$RUNNER_OS" = Linux ]; then
+            try=(xvfb-run -s "-screen 0 1280x800x24" dbus-run-session -- "${try[@]}")
           fi
+          "${try[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eom-${{ matrix.target }}

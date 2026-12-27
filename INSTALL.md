@@ -70,6 +70,8 @@ cp "eom-$T/eom.exe" ~/.local/bin/eom.exe
 
 The builds aren't signed. If macOS refuses to run `eom` because it can't check the developer, run `xattr -d com.apple.quarantine ~/.local/bin/eom` and try again.
 
+Keep the unpacked folder until step 3c: the tray, `eom-tray`, is in it too.
+
 ### 2b. From source (no release yet, any other machine, or if the person prefers)
 
 Local builds, including `cargo build --release`, report `0.0.0-dev`. The release workflow sets the binary version from the tag, so `v0.1.0` produces `0.1.0`.
@@ -148,17 +150,30 @@ In the Codex app, a scheduled task can check the repository every 10 minutes and
 
 ## 3c. Install the tray app
 
-`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. Clicking an item that has a pull request opens it in the browser. It only reads EO Mini's stores and changes nothing, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. Do the same on every update (see [Updating](#updating)).
+`eom-tray` is EO Mini's read-only tray: an icon in the menu bar on macOS, the notification area on Windows or the top bar on Linux, with the count of open items and an orange dot when one needs the person. Click it for a panel that lists them. Clicking an item that has a pull request opens it in the browser. It only reads EO Mini's stores and changes nothing, so it needs no settings and no yes: install it with `eom` every time, set it to start when the person logs in, start it now, and tell the person in step 7 where to find the icon. From then on `eom self-update` updates it with `eom` (see [Updating](#updating)).
 
-### Build it
+### Get it
 
-The release archives don't carry the tray yet, so build it from source, at the same version as `eom`: it reads the same stores, and an older tray can misread a newer store.
+The tray has to be the same version as `eom`: it reads the same stores, and an older tray can misread a newer store.
+
+**From the release (after 2a).** It's in the folder step 2a unpacked, `eom-$T`. In that shell, see that it runs here and name it for the blocks below:
+
+```sh
+TRAY_BIN="$PWD/eom-$T/eom-tray"      # eom-tray.exe on Windows
+"$TRAY_BIN" --version
+```
+
+If the folder is gone, download and unpack the archive again as step 2a says, but of the release `eom` came from (`gh release download "v$(~/.local/bin/eom --version | awk '{print $2}')" …`), and leave `eom` as it is. Releases up to v0.4.2 have no tray in them; build it from source for those.
+
+On Linux it needs GTK 3 and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora, `webkit2gtk-4.1` on Arch) and glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 and newer, and Arch). If `--version` says that a library is missing, ask the person to install it; don't install it for them. If it says `GLIBC_2.39' not found`, this system is older than that: build the tray from source.
+
+**From source (after 2b, or where the release's tray doesn't run).**
 
 ```sh
 cargo --version
 ```
 
-If Rust is missing, ask the person whether to install it (rustup.rs) or leave the tray for now. Don't install it for them. On Linux the build also needs GTK 3 and WebKitGTK 4.1 with their headers: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` on Debian and Ubuntu, `gtk3-devel` and `webkit2gtk4.1-devel` on Fedora, `gtk3` and `webkit2gtk-4.1` on Arch. If the build says one is missing, ask the person to install it; don't install it for them.
+If Rust is missing, ask the person whether to install it (rustup.rs) or leave the tray for now. Don't install it for them. On Linux the build needs GTK 3 and WebKitGTK 4.1 with their headers: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` on Debian and Ubuntu, `gtk3-devel` and `webkit2gtk4.1-devel` on Fedora, `gtk3` and `webkit2gtk-4.1` on Arch. If the build says one is missing, ask the person to install it; don't install it for them.
 
 With a source build (2b), build in the same checkout. With a release (2a), clone the repository and check out the release's tag first:
 
@@ -166,17 +181,18 @@ With a source build (2b), build in the same checkout. With a release (2a), clone
 gh repo clone rockarxiv/eo-mini && cd eo-mini      # skip if 2b already cloned it
 git checkout "v$(~/.local/bin/eom --version | awk '{print $2}')"   # only after 2a: the tag eom came from
 cargo build --release --locked -p eom-tray
+TRAY_BIN="$PWD/target/release/eom-tray"      # eom-tray.exe on Windows
 ```
 
 ### Install it and start it at login
 
-Each block stops a tray that is already running (an update replaces it, and Windows can't replace a running `.exe`), puts the binary next to `eom` in `~/.local/bin`, adds the entry that starts it when the person logs in, and starts it now. Running a block again changes nothing else, so it's the same for an install and an update.
+Each block stops a tray that is already running (Windows can't replace a running `.exe`), puts the binary from `$TRAY_BIN` next to `eom` in `~/.local/bin`, adds the entry that starts it when the person logs in, and starts it now. Running a block again changes nothing else, so it's the same for a first install and for putting another build in its place.
 
 **Linux.** An XDG autostart entry, which GNOME, KDE Plasma, Xfce, Cinnamon and most other desktops read:
 
 ```sh
 pkill -x eom-tray || true
-install -m 755 target/release/eom-tray ~/.local/bin/eom-tray
+install -m 755 "$TRAY_BIN" ~/.local/bin/eom-tray
 AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 mkdir -p "$AUTOSTART"
 cat > "$AUTOSTART/eom-tray.desktop" <<EOF
@@ -200,7 +216,7 @@ GNOME shows no tray icons without the "AppIndicator and KStatusNotifierItem Supp
 ```sh
 launchctl bootout "gui/$(id -u)/com.eo-mini.tray" 2>/dev/null || true
 pkill -x eom-tray || true
-install -m 755 target/release/eom-tray ~/.local/bin/eom-tray
+install -m 755 "$TRAY_BIN" ~/.local/bin/eom-tray
 mkdir -p ~/Library/LaunchAgents
 cat > ~/Library/LaunchAgents/com.eo-mini.tray.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -225,7 +241,7 @@ Check: `launchctl print "gui/$(id -u)/com.eo-mini.tray"` says `state = running`.
 ```sh
 export MSYS_NO_PATHCONV=1     # keep Git Bash from rewriting /IM, /v and the other switches as paths
 taskkill /IM eom-tray.exe /F 2>/dev/null && sleep 1 || true
-cp target/release/eom-tray.exe ~/.local/bin/eom-tray.exe
+cp "$TRAY_BIN" ~/.local/bin/eom-tray.exe
 TRAY="$(cygpath -w ~/.local/bin/eom-tray.exe)"
 reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v 'EO Mini tray' /t REG_SZ /d "\"$TRAY\"" /f
 powershell -NoProfile -Command "Start-Process -FilePath '$TRAY'"
@@ -290,9 +306,14 @@ claude plugin update eom@eo-mini
 
 To keep running a source build, use `git pull` and repeat step 2b. Running `eom self-update` on a dev build switches to the latest release without `--force`.
 
-Then update the tray, which `eom self-update` doesn't touch: build it again at the new version and run its block in step 3c, which stops the running tray, replaces it, keeps the start-at-login entry and starts it again. If the tray isn't installed yet, install it now the same way. Its build must match the new `eom`: after `git pull` for a source build, or, after `eom self-update`, `git fetch --tags` and `git checkout` of the tag `eom --version` now names.
+`eom self-update` also updates the tray beside `eom`: it closes the one that runs, puts the release's in its place and starts it again, as a tray or as a window, as it was. One that isn't running stays closed, and the start-at-login entry goes on as it is. If the release's tray can't run on this computer, or the running one doesn't close, it leaves the tray alone, says why and exits with 1; `eom` itself is updated all the same. Run `eom self-update` again once that's fixed: with `eom` up to date it updates only a tray of another version. `eom doctor` says when the two differ. If the tray isn't installed yet, install it now as step 3c says.
 
-`eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing), checks its checksum, replaces the binary, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
+Two cases need a step more:
+
+- **Coming from 0.4.2 or older.** That version's `self-update` knows nothing of the tray, so run `eom self-update` a second time, which brings the tray along. A tray older than 0.4.2 can't be told to close: quit it from its menu first, and start the new one after.
+- **A tray built from source**, because the release's doesn't run here or `eom` is a source build: build it again at the new version and run its block in step 3c. That's after `git pull` for a source build, or, after `eom self-update`, `git fetch --tags` and `git checkout` of the tag `eom --version` now names.
+
+`eom self-update` downloads the newest release with `gh` (with no release published, it says so and changes nothing), checks its checksum, replaces the binary and the tray, and migrates every project's store, so items in flight carry on. `eom self-update --check` only says whether there is a newer release. It refuses a release that drops a script version an item in flight still uses; finish those items first. Then restart Claude Code sessions, which keep running the old binary until they do. With the Codex plugin, run `codex plugin marketplace upgrade eo-mini`, `codex plugin add eom@eo-mini` and `eom install --agent codex --user`, which update the skills and the agents. In each repository set up for Codex on its own, run `eom install --agent codex` again. Then start a new Codex chat.
 
 ## Background polling
 

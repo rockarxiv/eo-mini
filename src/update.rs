@@ -3,7 +3,8 @@
 //! A release is a tarball per target, `eom-<target>.tar.gz` (a zip,
 //! `eom-<target>.zip`, for Windows), with a `.sha256` file beside it, attached
 //! to a GitHub release. `gh release download` fetches them, which works while
-//! the repository is private.
+//! the repository is private. Each holds `eom` and the tray, `eom-tray`,
+//! which `crate::tray` puts in place of the one beside `eom`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,6 +19,7 @@ use crate::commands::MigrateLine;
 use crate::paths;
 use crate::proc;
 use crate::store::{self, Store};
+use crate::tray::{self, TrayReport};
 
 /// Where releases come from. `EOM_RELEASE_REPO` overrides it, for forks.
 pub const REPO: &str = "rockarxiv/eo-mini";
@@ -306,6 +308,9 @@ pub struct UpdateReport {
     /// Items whose script versions the new binary lacks (installed with --force).
     pub items_at_risk: Vec<String>,
     pub running: Vec<String>,
+    /// What happened to the tray beside eom. None when there is none, or it
+    /// had nothing to do.
+    pub tray: Option<TrayReport>,
 }
 
 // Explicit tags can also select an older release. Only an exact match skips
@@ -327,7 +332,9 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         migrated: Vec::new(),
         items_at_risk: Vec::new(),
         running: Vec::new(),
+        tray: None,
     };
+    let tray = tray::beside(&binary);
     // The download folder goes when this returns, whether the update
     // worked or not.
     let work_dir = TempDir(tempfile_dir()?);
@@ -356,10 +363,20 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         };
         report.release = tag.clone();
         let newer = update_available(&current, &tag);
+        // An eom from before the releases carried the tray leaves it as it
+        // was, and so does an update that couldn't finish it. Running the
+        // update again then brings the tray up to eom's version.
+        let behind = tray
+            .as_ref()
+            .filter(|t| !newer && tray::version_of(t).ok().as_ref() != Some(&current));
         if opts.check {
             report.message = if newer {
                 format!(
                     "{tag} is available; this is {current}. Run `eom self-update` to install it."
+                )
+            } else if behind.is_some() {
+                format!(
+                    "eom {current} is the newest release, but the tray is another version. Run `eom self-update` to update it."
                 )
             } else {
                 format!("eom {current} is the newest release.")
@@ -368,39 +385,16 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         }
         if !newer && !opts.force {
             report.message = format!("eom {current} is already the newest release.");
+            if let Some(t) = behind {
+                let (tarball, sums) = download(target, &tag, work)?;
+                report.tray = Some(tray::update(t, &unpack(&tarball, &sums, work)?));
+            }
             return Ok(report);
         }
-        let name = asset_name(target);
-        gh(&[
-            "release",
-            "download",
-            &tag,
-            "--repo",
-            &repo(),
-            "--pattern",
-            &name,
-            "--pattern",
-            &format!("{name}.sha256"),
-            "--dir",
-            &work.to_string_lossy(),
-        ])?;
-        (work.join(&name), work.join(format!("{name}.sha256")))
+        download(target, &tag, work)?
     };
-    verify_checksum(&tarball, &sums)?;
-
-    let unpacked = work.join("unpacked");
-    fs::create_dir_all(&unpacked)?;
-    let status = Command::new(tar())
-        .arg("-xzf")
-        .arg(&tarball)
-        .arg("-C")
-        .arg(&unpacked)
-        .status()
-        .context("can't run tar")?;
-    if !status.success() {
-        bail!("can't unpack {}", tarball.display());
-    }
-    let new = find_binary(&unpacked)
+    let unpacked = unpack(&tarball, &sums, work)?;
+    let new = find_file(&unpacked, BINARY_NAME)
         .ok_or_else(|| anyhow!("{} has no eom binary in it", tarball.display()))?;
     paths::make_private(&new, 0o755)?;
     let to = version_of(&new)?;
@@ -433,34 +427,7 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
         );
     }
 
-    // Swap the binary in one rename, so nothing ever sees half a file.
-    let dir = binary
-        .parent()
-        .ok_or_else(|| anyhow!("{} has no folder", binary.display()))?;
-    let staged = dir.join(format!(".eom-new-{}", proc::me()));
-    fs::copy(&new, &staged).with_context(|| format!("can't write {}", staged.display()))?;
-    paths::make_private(&staged, 0o755)?;
-    // Windows won't replace a program that is running, but it lets one be
-    // renamed: the old binary moves aside first, and is deleted by a later
-    // update or install once nothing runs it.
-    #[cfg(windows)]
-    let aside = {
-        remove_old_binaries(dir);
-        let aside = dir.join(format!(".eom-old-{}", proc::me()));
-        if binary.exists() {
-            fs::rename(&binary, &aside)
-                .with_context(|| format!("can't move {} aside to replace it", binary.display()))?;
-        }
-        aside
-    };
-    if let Err(e) = fs::rename(&staged, &binary) {
-        let _ = fs::remove_file(&staged);
-        #[cfg(windows)]
-        let _ = fs::rename(&aside, &binary);
-        return Err(e).with_context(|| format!("can't replace {}", binary.display()));
-    }
-    #[cfg(windows)]
-    let _ = fs::remove_file(&aside);
+    swap(&stage(&new, &binary)?, &binary)?;
 
     // The new binary records itself and migrates every store.
     let out = Command::new(&binary)
@@ -480,7 +447,98 @@ pub fn self_update(opts: &UpdateOpts) -> Result<UpdateReport> {
     report.updated = true;
     report.message = format!("Updated eom {current} to {}.", to.version);
     report.to = Some(to);
+    // Last, so that whatever happens to the tray, eom itself is updated.
+    report.tray = tray.map(|t| tray::update(&t, &unpacked));
     Ok(report)
+}
+
+/// Downloads a release's archive for `target` and its checksum file.
+fn download(target: &str, tag: &str, work: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = asset_name(target);
+    let sums = format!("{name}.sha256");
+    gh(&[
+        "release",
+        "download",
+        tag,
+        "--repo",
+        &repo(),
+        "--pattern",
+        &name,
+        "--pattern",
+        &sums,
+        "--dir",
+        &work.to_string_lossy(),
+    ])?;
+    Ok((work.join(&name), work.join(&sums)))
+}
+
+/// Checks a release's archive against its checksum and unpacks it in `work`.
+fn unpack(tarball: &Path, sums: &Path, work: &Path) -> Result<PathBuf> {
+    verify_checksum(tarball, sums)?;
+    let unpacked = work.join("unpacked");
+    fs::create_dir_all(&unpacked)?;
+    let status = Command::new(tar())
+        .arg("-xzf")
+        .arg(tarball)
+        .arg("-C")
+        .arg(&unpacked)
+        .status()
+        .context("can't run tar")?;
+    if !status.success() {
+        bail!("can't unpack {}", tarball.display());
+    }
+    Ok(unpacked)
+}
+
+/// Copies `new` into the folder of `installed`, for [`swap`].
+pub(crate) fn stage(new: &Path, installed: &Path) -> Result<PathBuf> {
+    let staged = own_name(installed, "new")?;
+    fs::copy(new, &staged).with_context(|| format!("can't write {}", staged.display()))?;
+    paths::make_private(&staged, 0o755)?;
+    Ok(staged)
+}
+
+/// Puts the `staged` binary in place of the `installed` one in one rename, so
+/// nothing ever sees half a file.
+pub(crate) fn swap(staged: &Path, installed: &Path) -> Result<()> {
+    // Windows won't replace a program that is running, but it lets one be
+    // renamed: the old binary moves aside first, and is deleted by a later
+    // update or install once nothing runs it.
+    #[cfg(windows)]
+    let aside = {
+        if let Some(dir) = installed.parent() {
+            remove_old_binaries(dir);
+        }
+        let aside = own_name(installed, "old")?;
+        if installed.exists()
+            && let Err(e) = fs::rename(installed, &aside)
+        {
+            let _ = fs::remove_file(staged);
+            return Err(e).with_context(|| {
+                format!("can't move {} aside to replace it", installed.display())
+            });
+        }
+        aside
+    };
+    if let Err(e) = fs::rename(staged, installed) {
+        let _ = fs::remove_file(staged);
+        #[cfg(windows)]
+        let _ = fs::rename(&aside, installed);
+        return Err(e).with_context(|| format!("can't replace {}", installed.display()));
+    }
+    #[cfg(windows)]
+    let _ = fs::remove_file(&aside);
+    Ok(())
+}
+
+/// A name of this update's own in the folder of `installed`, like
+/// `.eom-old-eom-tray-812` ([`remove_old_binaries`] knows its start).
+fn own_name(installed: &Path, what: &str) -> Result<PathBuf> {
+    let name = installed.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = installed
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no folder", installed.display()))?;
+    Ok(dir.join(format!(".eom-{what}-{name}-{}", proc::me())))
 }
 
 /// A folder of EO Mini's own that is removed, with everything in it, when
@@ -529,14 +587,15 @@ fn tempfile_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn find_binary(dir: &Path) -> Option<PathBuf> {
+/// The first file called `name` in a folder or the folders in it.
+pub(crate) fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            if let Some(b) = find_binary(&p) {
+            if let Some(b) = find_file(&p, name) {
                 return Some(b);
             }
-        } else if p.file_name().is_some_and(|n| n == BINARY_NAME) {
+        } else if p.file_name().is_some_and(|n| n == name) {
             return Some(p);
         }
     }

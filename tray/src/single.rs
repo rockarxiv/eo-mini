@@ -34,10 +34,17 @@ pub enum Kind {
 impl Kind {
     const ALL: [Kind; 2] = [Kind::Tray, Kind::Window];
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Tray => "tray",
             Kind::Window => "window",
+        }
+    }
+
+    fn other(self) -> Kind {
+        match self {
+            Kind::Tray => Kind::Window,
+            Kind::Window => Kind::Tray,
         }
     }
 
@@ -104,9 +111,7 @@ fn start_within(dir: &Path, kind: Kind, patience: Duration) -> io::Result<Start>
         let late = begun.elapsed() >= patience;
         // Until the other one wrote it, or from one that ended since: read
         // it again each time round.
-        let running = std::fs::read_to_string(dir.join(RUNNING))
-            .ok()
-            .and_then(|s| Kind::parse(&s));
+        let running = running(dir);
         // One that has only just started doesn't listen yet.
         let told = running.is_some() && tell(dir, kind);
         if running == Some(kind) && (told || late) {
@@ -120,6 +125,41 @@ fn start_within(dir: &Path, kind: Kind, patience: Duration) -> io::Result<Start>
         }
         std::thread::sleep(RETRY);
     }
+}
+
+/// Closes the one that runs, if any, and says which kind it was. An update
+/// does this before it replaces the program.
+pub fn close(dir: &Path) -> io::Result<Option<Kind>> {
+    let lock = match OpenOptions::new().write(true).open(dir.join(LOCK)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        opened => opened?,
+    };
+    let begun = Instant::now();
+    let mut closed = None;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(closed),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        if begun.elapsed() >= PATIENCE {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the one that runs didn't close",
+            ));
+        }
+        if let Some(kind) = running(dir) {
+            closed = Some(kind);
+            // It closes for the other kind, which any tray with a lock does.
+            tell(dir, kind.other());
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+/// What the one that runs, or the last one that ran, is.
+fn running(dir: &Path) -> Option<Kind> {
+    Kind::parse(&std::fs::read_to_string(dir.join(RUNNING)).ok()?)
 }
 
 impl Only {
@@ -338,6 +378,29 @@ mod tests {
                     Start::Already { told: true }
                 ));
                 assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Show));
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_closes_the_one_that_runs_and_learns_which_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(close(dir.path()).unwrap(), None, "none ever ran");
+        for kind in Kind::ALL {
+            let running = only(dir.path(), kind);
+            let asks = asked(&running);
+            let closing = std::thread::spawn(move || {
+                assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Close));
+                std::thread::sleep(Duration::from_millis(200));
+                drop(running);
+            });
+            assert_eq!(close(dir.path()).unwrap(), Some(kind));
+            closing.join().unwrap();
+            assert_eq!(close(dir.path()).unwrap(), None, "it closed");
+            // Windows: the first one's thread, which ends with its process,
+            // still waits here and would take the next one's events.
+            if cfg!(windows) {
+                break;
             }
         }
     }

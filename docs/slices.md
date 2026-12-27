@@ -216,3 +216,5 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.
+
+**The tray in the releases (December 27, 2026).** Each release archive carries `eom-tray` beside `eom`, and `eom self-update` replaces the tray beside the installed `eom` and starts it again if it was running (plan §14). The new tray asks the one that runs to close (`eom-tray --close`), over the lock that keeps two from running. A tray that can't be updated is left as it is and said, and `eom` is updated all the same; with `eom` up to date, `self-update` brings along a tray of another version, which is also what the first update from 0.4.2 needs. The Linux tray is built for glibc on Ubuntu 24.04, since it uses the desktop's GTK and WebKitGTK. `src/tray.rs`, `.github/scripts/`; tests in `tests/release.rs`, and CI's `build` job tries each archive on a real desktop.
