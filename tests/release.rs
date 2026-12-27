@@ -538,8 +538,14 @@ fn self_update_brings_a_tray_that_was_left_behind_up_to_date() {
         text(&out)
     };
 
+    let doctor = || {
+        let out = trays.command(&install.bin).arg("doctor").output().unwrap();
+        text(&out)
+    };
+
     trays.put("0.4.2");
     let _old = trays.start(&[]);
+    assert!(doctor().contains("is 0.4.2, and this eom is"));
     let before = update::sha256_file(&install.bin).unwrap();
     let said = run(&["--check"]);
     assert!(said.contains("tray is another version"), "{said}");
@@ -549,6 +555,7 @@ fn self_update_brings_a_tray_that_was_left_behind_up_to_date() {
         "{said}"
     );
     assert_eq!(trays.installed(), eom::VERSION);
+    assert!(doctor().contains("is this eom's version"));
     trays.wait_until_runs();
     assert_eq!(trays.running(), Some(format!("tray {}", eom::VERSION)));
     assert_eq!(update::sha256_file(&install.bin).unwrap(), before);
