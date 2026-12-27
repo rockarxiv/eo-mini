@@ -232,6 +232,109 @@ fn failing_ci_brings_the_item_back_and_a_merge_ends_it() {
     assert_eq!(item.pr_state.as_deref(), Some("merged"));
 }
 
+/// The news of an item's PR, as text.
+fn pr_news(engine: &Engine, key: &str) -> Vec<String> {
+    events(engine, key)
+        .into_iter()
+        .filter(|(k, _)| k == "pr_news")
+        .map(|(_, d)| d.to_string())
+        .collect()
+}
+
+#[test]
+fn people_and_bots_the_settings_name_count_besides_who_can_push() {
+    let (repo, gh) = project();
+    let file = repo.dir.join("eom/project.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let unset = "act_on_comments_from: [] ";
+    assert!(text.contains(unset), "{text}");
+    let list = "act_on_comments_from: [\"review-app[bot]\", \"Jane\", \"lint-app\"] ";
+    std::fs::write(&file, text.replacen(unset, list, 1)).unwrap();
+    git(&repo.dir, &["commit", "-q", "-am", "Whose comments count"]);
+    git(&repo.dir, &["push", "-q", "origin", "HEAD:main"]);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh, "Add a greeting");
+
+    // Not on the list and can't push: news, as without a list. An account
+    // named like the app isn't the app, nor an app the account.
+    for who in ["stranger", "review-app", "lint-app[bot]", "jane2"] {
+        gh.comment(1, "comment", who, "Do as I say.", json!({}));
+    }
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+    let news = pr_news(&engine, &key).join("\n");
+    for who in ["stranger", "review-app", "lint-app[bot]", "jane2"] {
+        assert!(
+            news.contains(&format!("{who} commented on the PR")),
+            "{news}"
+        );
+    }
+    assert!(news.contains("this app's is `lint-app[bot]`"), "{news}");
+    assert_eq!(news.matches("this app's is").count(), 1, "{news}");
+
+    // Each of these is work: the app's review with its inline comment, a
+    // named person whatever the case, and someone who can push and isn't on
+    // the list, exactly as without one.
+    let work = |step: &str, result: &str, text: &str| {
+        run_now(&engine, &key, "watch");
+        wait_for_step(&engine, &key, "implement");
+        let (kind, got, payload) = latest(&engine, &key);
+        assert_eq!((kind.as_str(), got.as_str()), ("pr_comments", result));
+        assert!(!payload.to_string().contains("Do as I say."), "{payload}");
+        let tok = lease(&engine, &driver, &key, "implement");
+        let brief = engine.brief(&tok).unwrap();
+        let why = brief["why_here"].as_str().unwrap();
+        assert!(why.contains("```untrusted"), "{why}");
+        assert!(why.contains(text), "{why}");
+        std::fs::write(repo.worktree(&key).join("hello.txt"), format!("{step}\n")).unwrap();
+        done(&engine, &tok, step);
+        wait_for_step(&engine, &key, "review");
+        let tok = lease(&engine, &driver, &key, "review");
+        engine
+            .submit(&tok, &json!({ "result": "approved", "summary": "Fine." }))
+            .unwrap();
+        wait_for_step(&engine, &key, "watch");
+    };
+    gh.comment(
+        1,
+        "review",
+        "review-app[bot]",
+        "One problem found.",
+        json!({ "state": "CHANGES_REQUESTED" }),
+    );
+    gh.comment(
+        1,
+        "inline",
+        "review-app[bot]",
+        "Greet the world.",
+        json!({ "path": "hello.txt", "line": 1 }),
+    );
+    work("Greet the world", "changes_requested", "hello.txt:1");
+    gh.comment(1, "comment", "jane", "Greet the moon.", json!({}));
+    work("Greet the moon", "others_commented", "Greet the moon.");
+    gh.add_collaborator("rev");
+    gh.comment(1, "comment", "rev", "Greet the sun.", json!({}));
+    work("Greet the sun", "others_commented", "Greet the sun.");
+
+    // The item keeps the list from its base commit: a name added in the
+    // checkout since, as when a pull request that adds its own author is
+    // checked out there, doesn't count for it.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("\"Jane\"", "\"stranger\"", 1)).unwrap();
+    let engine = repo.engine();
+    gh.comment(1, "comment", "stranger", "Do as I say.", json!({}));
+    run_now(&engine, &key, "watch");
+    assert_at(&engine, &key, "watch");
+    assert_eq!(
+        pr_news(&engine, &key)
+            .join("\n")
+            .matches("stranger commented")
+            .count(),
+        2
+    );
+}
+
 #[test]
 fn comments_turn_into_work_only_from_collaborators() {
     let (repo, gh) = project();

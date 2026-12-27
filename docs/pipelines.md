@@ -284,6 +284,24 @@ pr_title: "feat: {title} ({ticket})"   # feat: Add a greeting (PROJ-123)
 
 A format with a mistake is reported by `eom validate` and `eom doctor` as `pr-title`, and by `item_preview` as a warning, and titles stay `{ticket}: {title}` until it's fixed; `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Whose comments turn into work
+
+`watch-pr` turns pull request comments and reviews into work when they come from the person (the account `gh` or `glab` is signed in as) or from anyone who can push to the repository. A repository can name more people or bots, such as a review bot, with `act_on_comments_from`, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--act-on-comments-from` on `eom repo add`/`update`, for a repository without `eom/`):
+
+```yaml
+act_on_comments_from:
+  - jane.doe
+  - "review-app[bot]"
+```
+
+- **It only adds.** The list never replaces or narrows the default: everyone who can push to the repository counts exactly as before, whether or not the list is set and whether or not they're on it.
+- **What a name on it does.** That person's or bot's comments and reviews are handled like those of someone who can push: in `delivery.yaml` they go to the planner, marked as other people's text, and the person approves its plan before anything changes or is answered. It gives them no other right. Every comment counts, a bot's summaries too.
+- **Everyone else** is still only recorded as news (`pr_news` in `eom log <KEY>`).
+- **Names.** GitHub or GitLab usernames, one by one; teams and groups can't be named. Upper and lower case don't matter, and nothing else is guessed. A GitHub app is written `name[bot]`: GitHub's page shows its name with a `bot` label beside it. Without `[bot]` the name is an account's, which may be someone else's, so it doesn't count for the app; the news then says which name to write. An app may sign its reviews and its inline comments with different names, so name each one the news shows. On GitLab a bot has an ordinary username.
+- **When it applies.** To items filed after the change: an open item keeps the settings it started with, from its base commit. So a pull request that changes the list doesn't change it for itself.
+
+It isn't the list of `reviewers`, whom EO Mini asks for a review and which is kept on each computer. A name that can't be a username is reported by `eom validate` and `eom doctor` as `act-on-comments-from`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
+
 ### The repository's own pull request template
 
 When the repository has a pull request template (a merge request template on GitLab), the pull request opens with it filled in, in place of the description above. EO Mini calls no model, so the reviewer fills it in as part of its approval; no extra agent runs. Nothing has to be set, and no action file has to change: EO Mini adds this to the brief and the answer itself.
@@ -408,6 +426,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
+| `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
 | `agent-extras-role` | (warning) A role under `agents` is one EO Mini ships or one `eom/roles/` defines; no step can name any other, so its extras reach no worker. |
 | `bad-path` | `verify.copy`, `verify.keep` and `verify.setup_inputs` are paths inside the repository. |

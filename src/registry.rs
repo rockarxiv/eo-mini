@@ -160,6 +160,10 @@ pub struct RepoSettings {
     /// (`crate::pr_description::title_as`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_title: Option<String>,
+    /// Usernames whose pull request comments and reviews turn into work
+    /// besides those of everyone who can push (`crate::commenters`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub act_on_comments_from: Vec<String>,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -224,7 +228,7 @@ pub fn parse_reviewers(text: &str) -> Result<Vec<String>> {
 
 /// A GitHub login (or organization): letters, digits and hyphens,
 /// not at either end, up to 39 characters.
-fn github_login(s: &str) -> bool {
+pub(crate) fn github_login(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 39
         && !s.starts_with('-')
@@ -236,7 +240,7 @@ fn github_login(s: &str) -> bool {
 /// and `.`, up to 255 characters, not starting with `-`, not ending with
 /// `.`, and not ending in `.git` or `.atom`. Two dots in a row are refused
 /// too, though GitLab never hands those out anyway.
-fn gitlab_username(s: &str) -> bool {
+pub(crate) fn gitlab_username(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     !s.is_empty()
         && s.len() <= 255
@@ -805,6 +809,9 @@ pub struct RepoChanges {
         Option<std::collections::BTreeMap<String, Option<crate::profiles::Commands>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_title: Option<String>,
+    /// The whole list; an empty one clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act_on_comments_from: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -839,6 +846,9 @@ impl RepoChanges {
         }
         if self.pr_title.is_some() {
             v.push("pr_title");
+        }
+        if self.act_on_comments_from.is_some() {
+            v.push("act_on_comments_from");
         }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
@@ -1056,6 +1066,9 @@ impl Registry {
             let v = opt(v);
             check_pr_title(v.as_deref())?;
             row.settings.pr_title = v;
+        }
+        if let Some(v) = &c.act_on_comments_from {
+            row.settings.act_on_comments_from = v.clone();
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

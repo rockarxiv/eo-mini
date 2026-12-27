@@ -199,7 +199,7 @@ fn read_repo(row: &RepoRow) -> Value {
             .and_then(|s| crate::project::ProjectConfig::parse(&s).ok())
     });
     let s = &row.settings;
-    let (github, base, pipeline, test, setup, profiles, pr_title) = match &config {
+    let (github, base, pipeline, test, setup, profiles, pr_title, act_on) = match &config {
         Some(c) => (
             json!(c.github_repo.clone().or(row.github_repo.clone())),
             json!(c.base_branch),
@@ -208,6 +208,7 @@ fn read_repo(row: &RepoRow) -> Value {
             json!(c.setup_cmd),
             json!(c.test_profiles),
             json!(c.pr_title),
+            json!(c.act_on_comments_from),
         ),
         None => (
             json!(row.github_repo),
@@ -221,6 +222,7 @@ fn read_repo(row: &RepoRow) -> Value {
             json!(s.setup_cmd),
             json!(s.test_profiles),
             json!(s.pr_title),
+            json!(s.act_on_comments_from),
         ),
     };
     let f = config.is_some();
@@ -250,6 +252,7 @@ fn read_repo(row: &RepoRow) -> Value {
         "setup_cmd": setting(setup, f),
         "test_profiles": setting(profiles, f),
         "pr_title": setting(pr_title, f),
+        "act_on_comments_from": setting(act_on, f),
         "pipelines": pipelines(row, f),
         "problems": problems,
     });

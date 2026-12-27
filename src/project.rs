@@ -64,6 +64,10 @@ pub struct ProjectConfig {
     /// `<ticket or key>: <title>` when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_title: Option<String>,
+    /// Usernames whose pull request comments and reviews turn into work
+    /// besides those of everyone who can push (`crate::commenters`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub act_on_comments_from: Vec<String>,
     /// Extra skills and MCP servers each role's worker agent gets
     /// (`crate::agents`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
