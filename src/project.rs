@@ -68,6 +68,10 @@ pub struct ProjectConfig {
     /// besides those of everyone who can push (`crate::commenters`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub act_on_comments_from: Vec<String>,
+    /// The labels `publish` puts on the pull requests it opens
+    /// (`crate::pr_labels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_labels: Vec<String>,
     /// Extra skills and MCP servers each role's worker agent gets
     /// (`crate::agents`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

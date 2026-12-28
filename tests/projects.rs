@@ -362,6 +362,46 @@ fn a_repository_without_eom_keeps_its_pr_title_format_in_the_registry() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_its_pr_labels_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Labels", "description": "PR labels", "key_prefix": "LAB", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |labels: Value| {
+        json!({
+            "project": "Labels", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "label them automated", "pr_labels": labels
+        })
+    };
+    let e = refused(&mut c, "repo_add", add(json!(["automated, ui"])));
+    assert!(e.contains("has a comma"), "{e}");
+    ok(&mut c, "repo_add", add(json!([" automated ", "ui"])));
+    ok(&mut c, "project_use", json!({ "project": "Labels" }));
+    let mut shown = || ok(&mut c, "project_read", json!({}))["repos"][0]["pr_labels"].clone();
+    assert_eq!(
+        shown(),
+        json!({ "value": ["automated", "ui"], "from": "registry" })
+    );
+
+    // On the command line it's the whole list; "" clears it, and a change
+    // to something else leaves it.
+    let change = |args: &[&str]| {
+        let out = eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+    };
+    change(&["--pr-labels", "needs review, automated"]);
+    change(&["--reviewers", "none"]);
+    assert_eq!(shown()["value"], json!(["needs review", "automated"]));
+    change(&["--pr-labels", ""]);
+    assert_eq!(shown()["value"], json!([]));
+}
+
+#[test]
 fn a_repository_without_eom_keeps_whose_comments_count_in_the_registry() {
     let parent = tempfile::tempdir().unwrap();
     let host = Host::start();

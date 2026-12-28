@@ -623,6 +623,11 @@ enum RepoCommand {
         /// app as "name[bot]".
         #[arg(long, value_name = "USERNAMES")]
         act_on_comments_from: Option<String>,
+        /// Labels for the pull requests EO Mini opens, for a repository
+        /// without eom/, separated by commas: "automated, needs review".
+        /// Only labels the repository already has.
+        #[arg(long, value_name = "LABELS")]
+        pr_labels: Option<String>,
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
@@ -683,6 +688,11 @@ enum RepoCommand {
         /// the whole list; "" clears it.
         #[arg(long, value_name = "USERNAMES")]
         act_on_comments_from: Option<String>,
+        /// Labels for the pull requests EO Mini opens, separated by commas:
+        /// "automated, needs review". Only labels the repository already
+        /// has. Give the whole list; "" clears it.
+        #[arg(long, value_name = "LABELS")]
+        pr_labels: Option<String>,
         /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
         ask_before_push: Option<bool>,
@@ -1937,6 +1947,7 @@ fn run() -> ExitCode {
                     test_profile,
                     pr_title,
                     act_on_comments_from,
+                    pr_labels,
                     default_pipeline,
                     ask_before_push,
                     reviewers,
@@ -1964,6 +1975,10 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let new = eom::registry::NewRepo {
                 name,
                 path: cwd.join(path),
@@ -1977,6 +1992,7 @@ fn run() -> ExitCode {
                     test_profiles,
                     pr_title: pr_title.filter(|f| !f.trim().is_empty()),
                     act_on_comments_from: act_on_comments_from.unwrap_or_default(),
+                    pr_labels: pr_labels.unwrap_or_default(),
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -2016,6 +2032,7 @@ fn run() -> ExitCode {
                     test_profile,
                     pr_title,
                     act_on_comments_from,
+                    pr_labels,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -2045,6 +2062,10 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let c = eom::registry::RepoChanges {
                 description,
                 path: path.map(|p| cwd.join(p)),
@@ -2056,6 +2077,7 @@ fn run() -> ExitCode {
                 test_profiles,
                 pr_title,
                 act_on_comments_from,
+                pr_labels,
                 ask_before_push,
                 no_sandbox,
                 reviewers,

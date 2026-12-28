@@ -164,6 +164,10 @@ pub struct RepoSettings {
     /// besides those of everyone who can push (`crate::commenters`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub act_on_comments_from: Vec<String>,
+    /// The labels `publish` puts on the pull requests it opens
+    /// (`crate::pr_labels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_labels: Vec<String>,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -812,6 +816,9 @@ pub struct RepoChanges {
     /// The whole list; an empty one clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub act_on_comments_from: Option<Vec<String>>,
+    /// The whole list; an empty one clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_labels: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -849,6 +856,9 @@ impl RepoChanges {
         }
         if self.act_on_comments_from.is_some() {
             v.push("act_on_comments_from");
+        }
+        if self.pr_labels.is_some() {
+            v.push("pr_labels");
         }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
@@ -1069,6 +1079,9 @@ impl Registry {
         }
         if let Some(v) = &c.act_on_comments_from {
             row.settings.act_on_comments_from = v.clone();
+        }
+        if let Some(v) = &c.pr_labels {
+            row.settings.pr_labels = v.clone();
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

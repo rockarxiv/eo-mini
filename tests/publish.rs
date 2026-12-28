@@ -107,9 +107,15 @@ fn token() -> String {
 }
 
 fn project() -> (Repo, Github) {
+    labelled_project(&[])
+}
+
+/// The project with these labels in its `pr_labels`.
+fn labelled_project(labels: &[&str]) -> (Repo, Github) {
     let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
         c.test_cmd = Some("sh test.sh".into());
         c.github_repo = Some(common::github::SLUG.into());
+        c.pr_labels = labels.iter().map(|l| l.to_string()).collect();
     });
     std::fs::write(repo.dir.join("eom/pipelines/pr.yaml"), PR).unwrap();
     std::fs::write(repo.dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
@@ -1161,4 +1167,147 @@ fn a_project_that_opted_in_gets_a_regular_pr_without_asking() {
     assert_eq!(result, "opened_regular", "{payload}");
     assert_eq!(gh.pr(1)["draft"], false);
     assert_recorded_open(&engine, &gh, &key);
+}
+
+/// A PR item implemented and approved, for `publish` to take up.
+fn ready_to_publish(engine: &Engine, driver: &Driver, repo: &Repo) -> String {
+    let key = create_pr_item(engine, driver, "Add a greeting", &[]);
+    wait_for_step(engine, &key, "implement");
+    implement_and_approve(
+        engine,
+        driver,
+        repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    key
+}
+
+/// The newest `publish` entry: its result and what the script noted.
+fn published(engine: &Engine, key: &str) -> (String, Value) {
+    let (_, result, payload) = latest(engine, key);
+    (result, payload["entry"].clone())
+}
+
+#[test]
+fn a_new_pr_gets_the_repositorys_labels_and_an_open_one_keeps_its_own() {
+    let (repo, gh) = labelled_project(&["Automated", "needs review", "area/ui", "typpo"]);
+    gh.set(
+        "labels",
+        json!(["automated", "needs review", "area/ui", "bug"]),
+    );
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = ready_to_publish(&engine, &driver, &repo);
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "opened", "{entry}");
+    // By the repository's own spelling, spaces and slashes included.
+    let set = json!(["automated", "needs review", "area/ui"]);
+    assert_eq!(gh.pr(1)["labels"], set);
+    assert_eq!(entry["labels"], set, "{entry}");
+    // A name the repository doesn't have is left off, and not created.
+    let off = &entry["labels_left_off"];
+    assert_eq!(off.as_array().unwrap().len(), 1, "{entry}");
+    assert_eq!(off[0]["label"], "typpo", "{entry}");
+    assert!(
+        off[0]["why"].as_str().unwrap().contains("no such label"),
+        "{entry}"
+    );
+    assert_eq!(gh.load()["labels"].as_array().unwrap().len(), 4);
+    // The history of the item says so too.
+    let opened: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT data FROM events WHERE kind = 'pr_opened'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let opened: Value = serde_json::from_str(&opened).unwrap();
+    assert_eq!(opened["labels"], set, "{opened}");
+    assert_eq!(&opened["labels_left_off"], off, "{opened}");
+
+    // Someone relabels the PR; a later push leaves that alone.
+    gh.set_pr(1, |p| p["labels"] = json!(["bug"]));
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "unchanged_draft", "{entry}");
+    assert_eq!(gh.pr(1)["labels"], json!(["bug"]));
+    assert!(entry["labels"].is_null(), "{entry}");
+    assert!(entry["labels_left_off"].is_null(), "{entry}");
+}
+
+#[test]
+fn a_pr_opens_without_labels_the_account_may_not_set() {
+    let (repo, gh) = labelled_project(&["automated"]);
+    gh.set("labels", json!(["automated"]));
+    gh.set("labels_forbidden", json!(true));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = ready_to_publish(&engine, &driver, &repo);
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "opened", "{entry}");
+    assert_recorded_open(&engine, &gh, &key);
+    assert!(entry["labels"].is_null(), "{entry}");
+    let why = entry["labels_left_off"][0]["why"].as_str().unwrap();
+    assert!(
+        why.contains("GitHub refused it") && why.contains("HTTP 403"),
+        "{entry}"
+    );
+}
+
+#[test]
+fn a_retry_labels_the_pr_the_try_before_it_opened() {
+    let (repo, gh) = labelled_project(&["automated"]);
+    gh.set("labels", json!(["automated"]));
+    gh.set("lose_next_open", json!(true));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = ready_to_publish(&engine, &driver, &repo);
+    // GitHub opened the PR, but its answer never arrived.
+    wait_for_step(&engine, &key, "needs-attention");
+    assert_eq!(gh.prs().len(), 1);
+    assert!(gh.pr(1)["labels"].is_null());
+    decide(&engine, &key, "retry");
+    wait_for_step(&engine, &key, "look");
+    assert_eq!(gh.prs().len(), 1);
+    assert_eq!(gh.pr(1)["labels"], json!(["automated"]));
+    let (_, entry) = published(&engine, &key);
+    assert_eq!(entry["labels"], json!(["automated"]), "{entry}");
+}
+
+#[test]
+fn a_pr_someone_opened_by_hand_is_not_labelled() {
+    let (repo, gh) = labelled_project(&["automated"]);
+    gh.set("labels", json!(["automated"]));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a greeting", &[]);
+    wait_for_step(&engine, &key, "implement");
+    gh.change(|st| {
+        st["next"] = json!(2);
+        st["prs"] = json!([{
+            "number": 1, "title": "Mine", "body": "By hand.", "head": format!("eom/{key}"),
+            "base": "main", "state": "open", "draft": false, "user": "me",
+        }]);
+    });
+    implement_and_approve(
+        &engine,
+        &driver,
+        &repo,
+        &key,
+        &[("hello.txt", "hello\n")],
+        "Add a greeting",
+    );
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "pushed", "{entry}");
+    assert_eq!(gh.prs().len(), 1);
+    assert!(gh.pr(1)["labels"].is_null(), "{}", gh.pr(1));
+    assert!(entry["labels"].is_null(), "{entry}");
 }

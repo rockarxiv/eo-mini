@@ -91,6 +91,7 @@ def view(st, pr):
         "base": {"ref": pr["base"]},
         "requested_reviewers": [{"login": u} for u in pr.get("requested_reviewers", [])],
         "requested_teams": [{"slug": t} for t in pr.get("requested_teams", [])],
+        "labels": [{"name": l} for l in pr.get("labels", [])],
     }
 
 
@@ -185,7 +186,30 @@ def repo_api(st, method, rest, query, fields):
               "head": fields["head"], "base": fields["base"], "state": "open",
               "draft": bool(fields.get("draft", False)), "user": st["login"]}
         st["prs"].append(pr)
+        if st.pop("lose_next_open", False):
+            save(st)
+            fail("error connecting to api.github.com")
         return view(st, pr)
+    if len(rest) == 2 and rest[0] == "labels" and method == "GET":
+        found = repo_label(st, urllib.parse.unquote(rest[1]))
+        if found is None:
+            save(st)
+            fail("Not Found (HTTP 404)")
+        return {"name": found}
+    if len(rest) == 3 and rest[0] == "issues" and rest[2] == "labels" and method == "POST":
+        pr = find(st, rest[1])
+        if st.get("labels_forbidden"):
+            save(st)
+            fail("Resource not accessible by personal access token (HTTP 403)")
+        for l in fields.get("labels", []):
+            # A name GitHub doesn't know becomes a new label.
+            found = repo_label(st, l)
+            if found is None:
+                st.setdefault("labels", []).append(l)
+                found = l
+            if found not in pr.setdefault("labels", []):
+                pr["labels"].append(found)
+        return [{"name": l} for l in pr["labels"]]
     page = int(query.get("page", ["1"])[0])
     if rest[:1] == ["collaborators"] and len(rest) == 2:
         if rest[1] in st.get("collaborators", []) or rest[1] == st["login"]:
@@ -259,6 +283,11 @@ def repo_api(st, method, rest, query, fields):
         return view(st, pr)
     save(st)
     fail(f"Not Found (HTTP 404): {'/'.join(rest)}")
+
+
+def repo_label(st, name):
+    """The repository's label of this name, whatever the case of its letters."""
+    return next((l for l in st.get("labels", []) if l.lower() == name.lower()), None)
 
 
 def on_page(items, query):

@@ -798,6 +798,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: people or bots whose pull request comments and reviews EO Mini acts on, as the person said, besides everyone who can push to the repository, who always counts. GitHub or GitLab usernames, not teams; a GitHub app is name[bot], where its page shows the name with a bot label. Not the same as reviewers.
     #[serde(default)]
     pub act_on_comments_from: Option<Vec<String>>,
+    /// For a repository without eom/: labels EO Mini puts on each pull request it opens, as the person said, like ["automated"]. Only labels the repository already has: EO Mini creates none.
+    #[serde(default)]
+    pub pr_labels: Option<Vec<String>>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -845,6 +848,9 @@ pub struct RepoUpdateParams {
     /// People or bots whose pull request comments and reviews EO Mini acts on besides everyone who can push, as in repo_add. Give the whole list, with the names that stay; [] clears it.
     #[serde(default)]
     pub act_on_comments_from: Option<Vec<String>>,
+    /// Labels for the pull requests EO Mini opens, as in repo_add. Give the whole list, with the labels that stay; [] clears it.
+    #[serde(default)]
+    pub pr_labels: Option<Vec<String>>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -2225,6 +2231,7 @@ impl Server {
                             .map(|l| crate::commenters::parse(&l.join(",")))
                             .transpose()?
                             .unwrap_or_default(),
+                        pr_labels: crate::pr_labels::list(&p.pr_labels.unwrap_or_default())?,
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2281,6 +2288,10 @@ impl Server {
                     act_on_comments_from: p
                         .act_on_comments_from
                         .map(|l| crate::commenters::parse(&l.join(",")))
+                        .transpose()?,
+                    pr_labels: p
+                        .pr_labels
+                        .map(|l| crate::pr_labels::list(&l))
                         .transpose()?,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,

@@ -285,3 +285,27 @@ fn the_push_check_has_what_the_timer_has_and_no_more() {
     );
     run(&["timer", "uninstall"]);
 }
+
+#[test]
+fn the_doctor_names_pr_labels_the_repository_does_not_have() {
+    let repo = shipped("labels", &["--pr-labels", "automated,typpo"]);
+    let gh = common::github::Github::attach(&repo);
+    let out = eom(
+        &repo.dir,
+        &[
+            "repo",
+            "update",
+            "app",
+            "--github-repo",
+            common::github::SLUG,
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    gh.set("labels", serde_json::json!(["automated"]));
+    let checks = doctor(&repo.dir);
+    assert!(
+        has(&checks, "ok", "pull requests get the labels automated"),
+        "{checks:#?}"
+    );
+    assert!(has(&checks, "warn", "`typpo`"), "{checks:#?}");
+}

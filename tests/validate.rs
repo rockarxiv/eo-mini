@@ -623,6 +623,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         regular_pr_without_drafts: false,
         pr_title: None,
         act_on_comments_from: Vec::new(),
+        pr_labels: Vec::new(),
         agents: Default::default(),
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
@@ -908,6 +909,25 @@ fn whose_comments_count_is_a_list_of_usernames() {
     );
     let f = check("[jane, acme/web-team]").1;
     has_message(&f, "act-on-comments-from", "acme/web-team");
+    assert_eq!(f.len(), 1, "{f:?}");
+}
+
+#[test]
+fn pull_request_labels_are_a_list_of_names() {
+    let check = |list: &str| {
+        validate::validate_project_config(
+            "repo.yaml",
+            &format!("base_branch: main\npr_labels: {list}\n"),
+        )
+    };
+    let (c, f) = check("[automated, needs review, \"type::bug\"]");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        c.unwrap().pr_labels,
+        ["automated", "needs review", "type::bug"]
+    );
+    let f = check("[automated, \"bug, ui\"]").1;
+    has_message(&f, "pr-labels", "bug, ui");
     assert_eq!(f.len(), 1, "{f:?}");
 }
 

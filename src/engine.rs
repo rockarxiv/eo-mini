@@ -1947,6 +1947,7 @@ impl Engine {
                 None => self.reviewers_decided(item.id)?,
             },
             act_on_comments_from: config.act_on_comments_from.clone(),
+            pr_labels: config.pr_labels.clone(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
@@ -4379,11 +4380,13 @@ impl Engine {
                     )?;
                 }
                 if opened {
-                    self.event(
-                        Some(item.id),
-                        "pr_opened",
-                        json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] }),
-                    )?;
+                    let mut data = json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] });
+                    for k in ["labels", "labels_left_off"] {
+                        if !entry[k].is_null() {
+                            data[k] = entry[k].clone();
+                        }
+                    }
+                    self.event(Some(item.id), "pr_opened", data)?;
                 }
             } else if result == "drafts_unsupported" && entry["pushed"].as_bool() == Some(true) {
                 // The branch went out though no PR opened yet; the history

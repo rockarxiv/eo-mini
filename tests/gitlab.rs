@@ -102,6 +102,58 @@ fn a_named_bot_that_cant_push_goes_to_the_planner_and_the_person() {
 }
 
 #[test]
+fn a_merge_request_opens_with_its_labels_already_on() {
+    let labels = ["automated", "Bug", "area/ui", "type::a", "type::b"];
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.forge = Some(gitlab::forge());
+        c.pr_labels = labels.iter().map(|l| l.to_string()).collect();
+    });
+    let gl = Gitlab::attach(&repo);
+    gl.change(|st| st["labels"] = json!(["automated", "bug", "area/ui", "type::a", "type::b"]));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = to_watch(&engine, &driver, &repo);
+    let opened = |key: &str| {
+        events(&engine, key)
+            .into_iter()
+            .find(|(k, _)| k == "pr_opened")
+            .unwrap()
+            .1
+    };
+    let mr = gl.mr(1);
+    // GitLab tells `Bug` from `bug`, and keeps one label of a `type::` pair.
+    assert_eq!(mr["labels"], json!(["automated", "area/ui", "type::b"]));
+    let event = opened(&key);
+    assert_eq!(event["labels"], mr["labels"], "{event}");
+    let off: Vec<&str> = event["labels_left_off"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(off, ["Bug", "type::a"], "{event}");
+    assert_eq!(gl.load()["labels"].as_array().unwrap().len(), 5);
+    // They went on as the MR opened, so its first pipeline sees them.
+    let calls = gl.load()["calls"].to_string();
+    assert!(calls.contains("labels=automated,area/ui,type::a,type::b"));
+    assert!(!calls.contains("PUT"), "{calls}");
+
+    // GitLab says nothing when the account may not set labels.
+    gl.change(|st| st["labels_forbidden"] = json!(true));
+    let key = to_watch(&engine, &driver, &repo);
+    assert_eq!(gl.mr(2)["labels"], json!([]));
+    let event = opened(&key);
+    assert!(event["labels"].is_null(), "{event}");
+    assert!(
+        event["labels_left_off"]
+            .to_string()
+            .contains("may not be allowed to set labels"),
+        "{event}"
+    );
+}
+
+#[test]
 fn a_delivery_item_goes_through_its_merge_request_to_the_merge() {
     let (repo, gl) = project();
     let engine = repo.engine();

@@ -1297,6 +1297,11 @@ pub fn validate_settings(
             out.error(None, "act-on-comments-from", why);
         }
     }
+    for label in &c.pr_labels {
+        if let Some(why) = crate::pr_labels::problem(label) {
+            out.error(None, "pr-labels", why);
+        }
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

@@ -14,13 +14,19 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Check, Comment, Forge, Kind, Opened, Pr, plain_name};
+use super::{Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name};
 
 #[derive(Deserialize)]
 struct RawRef {
     #[serde(default)]
     sha: String,
     #[serde(default, rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawLabel {
+    #[serde(default)]
     name: String,
 }
 
@@ -41,6 +47,10 @@ struct RawPr {
     base: RawRef,
     #[serde(default)]
     mergeable_state: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Vec<RawLabel>,
 }
 
 impl From<RawPr> for Pr {
@@ -55,6 +65,8 @@ impl From<RawPr> for Pr {
             head_ref: r.head.name,
             base_ref: r.base.name,
             mergeable_state: r.mergeable_state,
+            body: r.body.unwrap_or_default(),
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
         }
     }
 }
@@ -253,15 +265,17 @@ impl Forge for Gh {
             .max_by_key(|p| p.number))
     }
 
-    fn create_pr(
-        &self,
-        head: &str,
-        base: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-        regular_body: Option<&str>,
-    ) -> Result<Opened> {
+    /// GitHub can't set labels as it opens a PR; `label_new_pr` does it.
+    fn create_pr(&self, new: &NewPr) -> Result<Opened> {
+        let NewPr {
+            head,
+            base,
+            title,
+            body,
+            draft,
+            regular_body,
+            labels: _,
+        } = *new;
         let path = self.path("pulls");
         let fields = |body: &str| {
             [
@@ -284,7 +298,7 @@ impl Forge for Gh {
         };
         if draft {
             match call(&fields(body), true) {
-                Ok(v) => return Ok(Opened::Pr(parse_pr(v)?, true)),
+                Ok(v) => return Ok(Opened::Pr(Box::new(parse_pr(v)?), true)),
                 Err(e)
                     if e.to_string()
                         .contains("Draft pull requests are not supported") => {}
@@ -293,9 +307,43 @@ impl Forge for Gh {
             let Some(regular) = regular_body else {
                 return Ok(Opened::DraftsUnsupported);
             };
-            return Ok(Opened::Pr(parse_pr(call(&fields(regular), false)?)?, false));
+            return Ok(Opened::Pr(
+                Box::new(parse_pr(call(&fields(regular), false)?)?),
+                false,
+            ));
         }
-        Ok(Opened::Pr(parse_pr(call(&fields(body), false)?)?, false))
+        Ok(Opened::Pr(
+            Box::new(parse_pr(call(&fields(body), false)?)?),
+            false,
+        ))
+    }
+
+    /// GitHub finds a label whatever the case of its letters, and answers
+    /// its own spelling.
+    fn find_label(&self, name: &str) -> Result<Option<String>> {
+        match self.api(&[&self.path(&format!("labels/{}", encode(name)))]) {
+            Ok(v) => Ok(v["name"].as_str().map(str::to_string)),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Adds to the labels the PR has, through the issue it also is.
+    fn label_new_pr(&self, pr: &Pr, labels: &[String]) -> Result<Vec<String>> {
+        let path = self.path(&format!("issues/{}/labels", pr.number));
+        let fields: Vec<String> = labels.iter().map(|l| format!("labels[]={l}")).collect();
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        let on = self.api(&args)?;
+        Ok(on
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["name"].as_str().map(str::to_string))
+            .collect())
     }
 
     fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
