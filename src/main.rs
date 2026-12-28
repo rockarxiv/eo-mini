@@ -42,6 +42,9 @@ enum AgentHost {
     Claude,
 }
 
+// One value, made once per run: `eom repo`'s many options taking room in it
+// cost nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Record this binary's path for the plugin and migrate every project store.
