@@ -15,6 +15,15 @@ use eom::engine::NewItem;
 use eom::orders::{Host, NextOpts};
 use eom::{proc, tray, update};
 
+/// Puts a copy of a program at `to`, as a new file renamed into place. One
+/// that has run must not be written over: macOS remembers its signature and
+/// kills what's there now.
+fn put_program(from: &Path, to: &Path) {
+    let new = to.with_extension("copy");
+    fs::copy(from, &new).unwrap();
+    fs::rename(&new, to).unwrap();
+}
+
 /// A place where eom is "installed": a copy of the test binary, recorded in
 /// a config folder of its own.
 struct Install {
@@ -362,7 +371,7 @@ impl<'a> Trays<'a> {
     }
 
     fn put(&self, version: &str) {
-        fs::copy(self.make(version), &self.path).unwrap();
+        put_program(&self.make(version), &self.path);
     }
 
     fn start(&self, args: &[&str]) -> Session {
@@ -396,7 +405,7 @@ impl<'a> Trays<'a> {
         let tray = release.map(|v| self.make(v));
         let from = self.install.release(&self.make("9.9.9"), tray.as_deref());
         // An earlier update left the stand-in there.
-        fs::copy(eom_bin(), &self.install.bin).unwrap();
+        put_program(&eom_bin(), &self.install.bin);
         // `output` reads until every holder of the pipe is gone, so this
         // also shows that a tray started again doesn't keep it open.
         let out = self

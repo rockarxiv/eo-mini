@@ -5,6 +5,7 @@
 //! says how to set up. While it runs, it starts due jobs every few seconds, so
 //! jobs that wait (a delayed cleanup) start without anyone calling.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -951,6 +952,10 @@ pub struct Server {
     run: Arc<Mutex<Option<String>>>,
     /// The data folders whose store has this run's SSH agent record.
     agent_noted: Arc<Mutex<Vec<PathBuf>>>,
+    /// The answered calls still to be logged, oldest first.
+    to_log: Arc<Mutex<VecDeque<Answered>>>,
+    /// Held while one of them is logged, so that they're logged in order.
+    logging: Arc<Mutex<()>>,
     place: Arc<Mutex<Place>>,
     /// The project this session chose with `project_use`.
     bound: Arc<Mutex<Option<String>>>,
@@ -964,6 +969,16 @@ pub struct Server {
     /// an update replacing it while the session goes on.
     started_as: Option<Stamp>,
     tool_router: ToolRouter<Server>,
+}
+
+/// A call that was answered, for the call log.
+struct Answered {
+    tool: String,
+    args: Value,
+    reply: Value,
+    at: i64,
+    duration_ms: i64,
+    is_error: bool,
 }
 
 /// What identifies a binary file's contents cheaply: its size, its
@@ -1031,6 +1046,8 @@ impl Server {
             hello: Arc::new(Mutex::new(None)),
             run: Arc::new(Mutex::new(None)),
             agent_noted: Arc::new(Mutex::new(Vec::new())),
+            to_log: Arc::default(),
+            logging: Arc::default(),
             place: Arc::new(Mutex::new(place)),
             bound: Arc::new(Mutex::new(None)),
             plugin: crate::claude::from_plugin(),
@@ -1146,23 +1163,24 @@ impl Server {
     }
 
     /// Logs a call in the project's call log, off the async thread and
-    /// without holding up the reply. Starts this run's `host_runs` row first
+    /// without holding up the reply, after the calls answered before it.
+    /// Starts this run's `host_runs` row first
     /// if the handshake couldn't (the session had no project then, or the
     /// store was busy). Never fails the call.
-    fn log_call(
-        &self,
-        tool: String,
-        args: Value,
-        reply: Value,
-        at: i64,
-        duration_ms: i64,
-        is_error: bool,
-    ) {
+    fn log_call(&self, call: Answered) {
         if !self.set_up() {
             return;
         }
+        self.to_log.lock().expect("log queue").push_back(call);
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
+            // These tasks run in any order: each logs the oldest call left,
+            // which needn't be the one it was started for. One that panicked
+            // doesn't stop the rest.
+            let _logging = me.logging.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(call) = me.to_log.lock().expect("log queue").pop_front() else {
+                return;
+            };
             let Ok(engine) = me.engine() else { return };
             if me.run.lock().expect("run lock").is_none() {
                 let hello = me.hello.lock().expect("hello lock").clone();
@@ -1180,14 +1198,14 @@ impl Server {
                 .clone()
                 .or_else(|| me.watcher.lock().expect("watcher lock").clone());
             let _ = engine.store.record_call(&crate::calls::Call {
-                at,
-                duration_ms,
-                tool: &tool,
+                at: call.at,
+                duration_ms: call.duration_ms,
+                tool: &call.tool,
                 run_id: run.as_deref(),
                 driver_id: driver.as_deref(),
-                args: &args,
-                reply: &reply,
-                is_error,
+                args: &call.args,
+                reply: &call.reply,
+                is_error: call.is_error,
             });
         });
     }
@@ -2596,7 +2614,14 @@ impl ServerHandler for Server {
                 Ok(_) => (Value::String("(not a complete answer)".into()), false),
                 Err(e) => (crate::calls::error_value(&e.message), true),
             };
-            self.log_call(tool, args, reply, at, duration_ms, is_error);
+            self.log_call(Answered {
+                tool,
+                args,
+                reply,
+                at,
+                duration_ms,
+                is_error,
+            });
         }
         out
     }
