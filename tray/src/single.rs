@@ -23,6 +23,9 @@ const RUNNING: &str = "tray.running";
 /// How long the one that runs may take to answer or to close.
 const PATIENCE: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(50);
+/// How long one that's asked to close has to do so by itself. Well below
+/// [`PATIENCE`], so that whoever asked sees it end.
+pub const GRACE: Duration = Duration::from_secs(2);
 
 /// The two ways to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +173,29 @@ impl Only {
         listen(&self.dir, move |from| {
             asked(if from == kind { Ask::Show } else { Ask::Close });
         })
+    }
+}
+
+/// Passes on what's asked, and calls `end` if this one still runs `grace`
+/// after it was first asked to close. The event loop takes no requests while
+/// the tray still starts, and making the web view can take longer than
+/// [`PATIENCE`] on a slow computer.
+pub fn or_end(
+    asked: impl Fn(Ask) + Send + 'static,
+    grace: Duration,
+    end: impl FnOnce() + Send + 'static,
+) -> impl Fn(Ask) + Send + 'static {
+    let end = std::cell::Cell::new(Some(end));
+    move |ask| {
+        asked(ask);
+        if ask == Ask::Close
+            && let Some(end) = end.take()
+        {
+            std::thread::spawn(move || {
+                std::thread::sleep(grace);
+                end();
+            });
+        }
     }
 }
 
@@ -403,6 +429,36 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// The event loop doesn't run yet, so nobody acts on what's asked.
+    #[test]
+    fn one_that_still_starts_closes_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let starting = only(dir.path(), Kind::Tray);
+        let (ended, end) = channel();
+        let (tx, asks) = channel();
+        starting
+            .listen(or_end(
+                move |a| {
+                    let _ = tx.send(a);
+                },
+                Duration::from_millis(200),
+                move || ended.send(()).unwrap(),
+            ))
+            .unwrap();
+        // Being asked for the panel doesn't end it.
+        start(dir.path(), Kind::Tray).unwrap();
+        assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Show));
+        assert!(end.recv_timeout(Duration::from_millis(400)).is_err());
+
+        let closing = std::thread::spawn(move || {
+            end.recv_timeout(SOON).unwrap();
+            drop(starting);
+        });
+        assert_eq!(close(dir.path()).unwrap(), Some(Kind::Tray));
+        closing.join().unwrap();
+        assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Close));
     }
 
     #[test]

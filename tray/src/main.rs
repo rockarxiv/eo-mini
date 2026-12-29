@@ -103,9 +103,11 @@ fn main() {
     let proxy = event_loop.create_proxy();
     if let Some(only) = &only {
         let p = proxy.clone();
-        let listening = only.listen(move |ask| {
+        let ask = move |ask| {
             let _ = p.send_event(UserEvent::Asked(ask));
-        });
+        };
+        // Ending outright loses nothing: the tray only reads.
+        let listening = only.listen(single::or_end(ask, single::GRACE, || std::process::exit(0)));
         if let Err(e) = listening {
             eprintln!("Starting eom-tray again won't open this one's panel ({e}).");
         }
