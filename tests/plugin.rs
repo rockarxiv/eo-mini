@@ -653,6 +653,7 @@ fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_comma
         "no_project",
         "ask_before_push",
         "act_on_comments_from",
+        "pr_labels",
         "test_profiles",
     ];
     for span in body.split('`').skip(1).step_by(2) {

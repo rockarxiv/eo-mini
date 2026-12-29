@@ -290,6 +290,25 @@ pr_title: "feat: {title} ({ticket})"   # feat: Add a greeting (PROJ-123)
 
 A format with a mistake is reported by `eom validate` and `eom doctor` as `pr-title`, and by `item_preview` as a warning, and titles stay `{ticket}: {title}` until it's fixed; `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Labels on pull requests
+
+`publish` puts a repository's own labels on each pull request it opens, with nobody in the chat, when `pr_labels` lists them, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--pr-labels "automated, needs review"` on `eom repo add`/`update`, for a repository without `eom/`):
+
+```yaml
+pr_labels:
+  - automated
+  - needs review
+```
+
+- **Only labels that exist.** EO Mini looks each label up first and creates none, so a typo can't add a stray label to the repository. On GitLab a group's labels count too.
+- **A label never holds up the pull request.** One that isn't there, can't be looked up, or that the account `gh` or `glab` is signed in as may not set is left off, and the pull request opens all the same, with the other labels. `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list what went on (`labels`) and what didn't, with why (`labels_left_off`). `eom doctor` names a label the repository doesn't have before any pull request needs it.
+- **Only as it opens.** A pull request that is already open is never relabelled, whatever you change on it, and neither is one somebody else opened from the item's branch. A `new_pr` gets the labels like any first one. If `publish` was cut short right after it opened the pull request, its retry puts on the labels that are missing.
+- **When they're on.** GitLab sets them with the merge request, so its first pipeline sees them. GitHub can't: they go on right after the pull request opens, so a workflow that depends on a label should also run on `labeled`.
+- **Names.** As the forge shows them, spaces included. GitHub doesn't mind upper and lower case; GitLab does. A comma separates labels, so a label with one can't be named. Of two GitLab labels like `type::a` and `type::b`, a merge request keeps one.
+- **When it applies.** To items filed after the change: an open item keeps the settings it started with, from its base commit.
+
+A label that can't be one is reported by `eom validate` and `eom doctor` as `pr-labels`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
+
 ### Whose comments turn into work
 
 `watch-pr` turns pull request comments and reviews into work when they come from the person (the account `gh` or `glab` is signed in as) or from anyone who can push to the repository. A repository can name more people or bots, such as a review bot, with `act_on_comments_from`, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--act-on-comments-from` on `eom repo add`/`update`, for a repository without `eom/`):
@@ -432,6 +451,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `repo-yaml-project` | (warning) `eom/repo.yaml`, in a repository of a project with several repositories, has no `project_id` or `key_prefix`: EO Mini's registry holds the project, and they're ignored there. `project-id` and `key-prefix` apply to `eom/project.yaml` only. |
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
+| `pr-labels` | Each label in `pr_labels` has a name, on one line, without a comma. |
 | `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
 | `agent-extras-role` | (warning) A role under `agents` is one EO Mini ships or one `eom/roles/` defines; no step can name any other, so its extras reach no worker. |

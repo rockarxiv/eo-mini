@@ -292,13 +292,31 @@ pub struct Pr {
     /// The forge's word on merging it: `dirty` means a conflict with the
     /// base. Forges work it out lazily, so it can be missing or `unknown`.
     pub mergeable_state: Option<String>,
+    /// Its description, with EO Mini's hidden marker on one it opened.
+    pub body: String,
+    /// The labels on it, by name.
+    pub labels: Vec<String>,
+}
+
+/// A pull request to open.
+pub struct NewPr<'a> {
+    pub head: &'a str,
+    pub base: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub draft: bool,
+    /// The description of the regular PR to open when the repository
+    /// doesn't allow drafts; without it, nothing is opened then.
+    pub regular_body: Option<&'a str>,
+    /// Labels the repository has (`find_label`).
+    pub labels: &'a [String],
 }
 
 /// What `create_pr` did: opened a PR (a draft when the flag says so), or
 /// nothing, because the repository doesn't allow drafts and a regular PR
 /// wasn't allowed.
 pub enum Opened {
-    Pr(Pr, bool),
+    Pr(Box<Pr>, bool),
     DraftsUnsupported,
 }
 
@@ -376,16 +394,17 @@ pub trait Forge {
 
     /// Opens a PR; as a draft when `draft`. When the repository doesn't
     /// allow drafts it opens a regular PR with `regular_body` if that is
-    /// given, and otherwise opens nothing and says so.
-    fn create_pr(
-        &self,
-        head: &str,
-        base: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-        regular_body: Option<&str>,
-    ) -> Result<Opened>;
+    /// given, and otherwise opens nothing and says so. The labels go on with
+    /// it where the forge can do that; `label_new_pr` puts them on elsewhere.
+    fn create_pr(&self, new: &NewPr) -> Result<Opened>;
+
+    /// The repository's label of this name, as the repository writes it;
+    /// `None` when it has none.
+    fn find_label(&self, name: &str) -> Result<Option<String>>;
+
+    /// Puts labels the repository has on a PR `create_pr` opened, where
+    /// `create_pr` couldn't; answers the labels on the PR.
+    fn label_new_pr(&self, pr: &Pr, labels: &[String]) -> Result<Vec<String>>;
 
     /// Moves an open PR to another base branch.
     fn set_base(&self, number: i64, base: &str) -> Result<Pr>;
@@ -478,6 +497,26 @@ pub fn ci_summary(checks: &[Check], ignored: &[String]) -> Value {
 /// Fails when the forge can't do something EO Mini asked of it.
 pub fn unsupported(kind: Kind, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{} can't {what}", kind.label())
+}
+
+/// Whether a CLI's error is the forge saying there's no such thing.
+fn not_found(e: &anyhow::Error) -> bool {
+    let e = e.to_string();
+    e.contains("HTTP 404") || e.contains("404 Not") || e.contains("404 Label Not Found")
+}
+
+/// Percent-encodes everything but unreserved characters, for a path or a
+/// query value.
+pub fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Checks a name EO Mini puts in a path it builds (a login, a branch).

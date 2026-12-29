@@ -932,10 +932,13 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
     if remote.kind == Kind::Github {
         checks.push(ok(format!("Pull requests go to {}", remote.describe())));
         pr_template_check(p, remote.kind, checks);
+        pr_labels_check(p, &remote, checks);
         return;
     }
     let cli = remote.kind.cli();
-    match quick_output(cli, &["--version"]) {
+    let version = quick_output(cli, &["--version"]);
+    let installed = version.is_some();
+    match version {
         Some(v) => checks.push(ok(format!(
             "Merge requests go to {} ({})",
             remote.describe(),
@@ -955,6 +958,42 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
         )),
     }
     pr_template_check(p, remote.kind, checks);
+    if installed {
+        pr_labels_check(p, &remote, checks);
+    }
+}
+
+/// Whether the forge has the labels in `pr_labels`, so a typo shows before
+/// a pull request opens without its label. `eom validate`'s rules, which the
+/// doctor runs too, cover what can't be a label at all.
+fn pr_labels_check(p: &Project, remote: &crate::shipped::forge::Remote, checks: &mut Vec<Check>) {
+    let wanted: Vec<String> = p
+        .config
+        .pr_labels
+        .iter()
+        .filter(|l| crate::pr_labels::problem(l).is_none())
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let Ok(forge) = remote.open() else {
+        return;
+    };
+    let word = remote.kind.pr_word();
+    let labels = crate::pr_labels::Labels::look_up(&*forge, &wanted);
+    if !labels.known.is_empty() {
+        checks.push(ok(format!(
+            "New {word}s get the labels {}",
+            labels.known.join(", ")
+        )));
+    }
+    for (label, why) in labels.left_off {
+        checks.push(warn(
+            format!("New {word}s open without the label `{label}` that `pr_labels` names"),
+            why,
+        ));
+    }
 }
 
 /// Which of the repository's own pull request templates the reviewer fills

@@ -32,6 +32,7 @@ Before or right after you file an item, tell the person in a line how it will en
 - Add or change a project or repository (`project_create`, `project_update`, `repo_add`, `repo_update`, `repo_remove`) only when the person asks.
 - A repository's test profiles (`test_profiles`: a name for each set of test commands an item can run in place of the whole suite, like `core: cargo test -p core`) are set like its other settings, only when the person asks: in its `eom/` file, or with `repo_add`/`repo_update` when it has none. `all` and `none` are built in.
 - When the person wants EO Mini to act on a review bot's comments, or on those of someone who can't push to the repository, that is `act_on_comments_from`, set the same way: a list of usernames, a GitHub app as `name[bot]`. It only adds: everyone who can push counts without being on it. `reviewers` is another list, the people asked for a review.
+- When the person wants labels on the pull requests EO Mini opens, that is `pr_labels`, set the same way: a list of labels the repository already has, since EO Mini creates none.
 - Extra skills and MCP servers for EO Mini's workers are set under `agents` in a repository's `eom/` file; the `eom-agents` skill covers changing them.
 - Show them the change first: the project or repository, each setting and its new value. Make it only on their yes, and pass their own words as `quote`.
 - Never invent a description. If one is missing, ask the person for it, in their words.

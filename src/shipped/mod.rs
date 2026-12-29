@@ -152,6 +152,10 @@ pub struct RemoteInput {
     /// besides those of everyone who can push (`crate::commenters`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub act_on_comments_from: Vec<String>,
+    /// For `publish`: the labels for a pull request it opens
+    /// (`crate::pr_labels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_labels: Vec<String>,
     /// The title for a new pull request: the item's outside ticket, or else
     /// its key, then its title (`pr_description::title`). Empty from an
     /// older `eom`: the item's title alone.

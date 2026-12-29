@@ -175,6 +175,7 @@ def view(st, mr):
         "target_branch": mr["target_branch"],
         "sha": mr.get("sha", ""),
         "has_conflicts": mr.get("has_conflicts", False),
+        "labels": mr.get("labels", []),
         "reviewers": [{"id": i, "username": next((u for u, v in st["users"].items() if v == i), "")}
                       for i in mr.get("reviewer_ids", [])],
     }
@@ -183,6 +184,11 @@ def view(st, mr):
 def project_api(st, method, rest, query, fields):
     if rest == []:
         return {"id": 1, "path_with_namespace": st["repo"], "visibility": st.get("visibility", "private")}
+    if len(rest) == 2 and rest[0] == "labels" and method == "GET":
+        if rest[1] not in st.get("labels", []):
+            save(st)
+            fail("404 Label Not Found (HTTP 404)")
+        return {"id": 1, "name": rest[1]}
     if rest[:2] == ["members", "all"] and len(rest) == 3:
         level = st.get("members", {}).get(rest[2])
         if level is None:
@@ -208,7 +214,17 @@ def project_api(st, method, rest, query, fields):
         st["next"] = n + 1
         mr = {"iid": n, "title": fields["title"], "description": fields.get("description", ""),
               "source_branch": fields["source_branch"], "target_branch": fields["target_branch"],
-              "state": "opened", "author": st["login"]}
+              "state": "opened", "author": st["login"], "labels": []}
+        if not st.get("labels_forbidden"):
+            for l in filter(None, fields.get("labels", "").split(",")):
+                # A name GitLab doesn't know becomes a new label.
+                if l not in st.setdefault("labels", []):
+                    st["labels"].append(l)
+                # Of two labels like `type::a` and `type::b`, the last stays.
+                key = l.rpartition("::")[0]
+                if key:
+                    mr["labels"] = [o for o in mr["labels"] if o.rpartition("::")[0] != key]
+                mr["labels"].append(l)
         st["mrs"].append(mr)
         return view(st, mr)
     if len(rest) >= 2 and rest[0] == "merge_requests":

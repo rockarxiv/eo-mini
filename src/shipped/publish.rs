@@ -13,6 +13,10 @@
 //! GitHub still answers `pushed_draft` or `unchanged_draft`, since taking it
 //! out of draft is theirs to decide.
 //!
+//! Each puts the repository's `pr_labels` on the PR it opens, and never on
+//! one that was already open. A label that can't go on is noted in the entry
+//! and changes nothing else: the PR is open.
+//!
 //! It never pushes anything but the last verified commit, only as a
 //! fast-forward, and never opens a second PR for a branch that had one. Before
 //! a push it scans what the push would add that isn't on the remote yet,
@@ -24,10 +28,11 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::forge::{Opened, Pr, marker};
+use super::forge::{NewPr, Opened, Pr, marker};
 use super::verify::{LOCKFILES, binary_paths, item_paths, scan_item};
 use super::{Input, Output, RemoteInput};
 use crate::git::Safe;
+use crate::pr_labels::Labels;
 
 pub fn run(input: &Input) -> Output {
     match publish(input, 1) {
@@ -177,6 +182,13 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             } else {
                 pr
             };
+            // An earlier try opened this PR and was cut short before EO Mini
+            // knew of it, so its labels may be missing too.
+            if remote.pr_number.is_none() && opened_by_this_step(input, remote, &pr) {
+                let mut labels = Labels::look_up(&*gh, &remote.pr_labels);
+                labels.put_on(&*gh, &pr);
+                labels.record(&mut entry);
+            }
             let result = match (to_push, pr.draft) {
                 (true, true) => "pushed_draft",
                 (true, false) => "pushed",
@@ -204,10 +216,17 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
             } else {
                 &remote.title
             };
-            let (pr, draft) = match gh
-                .create_pr(branch, &target, title, &body, as_draft, fallback)?
-            {
-                Opened::Pr(pr, draft) => (pr, draft),
+            let mut labels = Labels::look_up(&*gh, &remote.pr_labels);
+            let (pr, draft) = match gh.create_pr(&NewPr {
+                head: branch,
+                base: &target,
+                title,
+                body: &body,
+                draft: as_draft,
+                regular_body: fallback,
+                labels: &labels.known,
+            })? {
+                Opened::Pr(pr, draft) => (*pr, draft),
                 Opened::DraftsUnsupported => {
                     entry["why"] = json!(
                         "This repository doesn't allow draft pull requests. The branch is pushed; no PR was opened. A regular PR asks for review as soon as it opens."
@@ -215,6 +234,8 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                     return Ok(Output::ok("drafts_unsupported", entry));
                 }
             };
+            labels.put_on(&*gh, &pr);
+            labels.record(&mut entry);
             if !draft && as_draft {
                 entry["note"] = json!(
                     "This repository doesn't allow draft PRs, so EO Mini opened a regular one."
@@ -241,6 +262,15 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
         entry[k] = v.clone();
     }
     Ok(Output::ok(result, entry))
+}
+
+/// Whether the PR carries the marker of this step's own record, which a
+/// retry shares with the try before it.
+fn opened_by_this_step(input: &Input, remote: &RemoteInput, pr: &Pr) -> bool {
+    remote.nonce.as_ref().is_some_and(|n| {
+        pr.body
+            .contains(&marker(&remote.project_id, &input.item.key, n))
+    })
 }
 
 fn pr_entry(pr: &Pr, verified: &str) -> Value {

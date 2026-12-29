@@ -16,6 +16,9 @@
 //!   a manual job that never ran as skipped. A failed job's text is the end
 //!   of its log.
 //! - Reviewers are people only; GitLab can't ask a group to review an MR.
+//! - Labels go on with the MR, so a pipeline that looks at them sees them
+//!   from the start. GitLab drops them without a word when the account may
+//!   not set them; its answer lists the ones the MR has.
 //! - Someone can push when they're a member with Developer access or more.
 //!
 //! Every value from EO Mini (a branch name, a title, a body) goes to `glab`
@@ -26,7 +29,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::{Check, Comment, Forge, Kind, Opened, Pr, plain_name, repo_path};
+use super::{
+    Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name, repo_path,
+};
 
 /// The most of a failed job's log passed on, from its end.
 const LOG_TAIL: usize = 3500;
@@ -226,26 +231,21 @@ impl Forge for Glab {
             .max_by_key(|p| p.number))
     }
 
-    fn create_pr(
-        &self,
-        head: &str,
-        base: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-        _regular_body: Option<&str>,
-    ) -> Result<Opened> {
-        let title = if draft {
-            format!("Draft: {title}")
+    fn create_pr(&self, new: &NewPr) -> Result<Opened> {
+        let title = if new.draft {
+            format!("Draft: {}", new.title)
         } else {
-            title.to_string()
+            new.title.to_string()
         };
-        let fields = [
-            format!("source_branch={head}"),
-            format!("target_branch={base}"),
+        let mut fields = vec![
+            format!("source_branch={}", new.head),
+            format!("target_branch={}", new.base),
             format!("title={title}"),
-            format!("description={body}"),
+            format!("description={}", new.body),
         ];
+        if !new.labels.is_empty() {
+            fields.push(format!("labels={}", new.labels.join(",")));
+        }
         let path = self.path("merge_requests");
         let mut args: Vec<&str> = vec!["-X", "POST", &path];
         for f in &fields {
@@ -254,7 +254,25 @@ impl Forge for Glab {
         }
         let pr = parse_mr(self.api(&args)?)?;
         let is_draft = pr.draft;
-        Ok(Opened::Pr(pr, is_draft))
+        Ok(Opened::Pr(Box::new(pr), is_draft))
+    }
+
+    /// By its exact title, upper and lower case included, as GitLab tells
+    /// labels apart; the groups' labels count too. A title that is a number
+    /// can answer another label's id, so the name is compared.
+    fn find_label(&self, name: &str) -> Result<Option<String>> {
+        match self.api(&[&self.path(&format!("labels/{}", encode(name)))]) {
+            Ok(v) => Ok((v["name"] == name).then(|| name.to_string())),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `create_pr` set them already. Asking again wouldn't add one GitLab
+    /// left off, and of two labels like `type::a` and `type::b`, which can't
+    /// be on one MR, it would only swap them.
+    fn label_new_pr(&self, pr: &Pr, _labels: &[String]) -> Result<Vec<String>> {
+        Ok(pr.labels.clone())
     }
 
     fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
@@ -389,6 +407,13 @@ pub fn parse_mr(v: Value) -> Result<Pr> {
         head_sha: text("sha"),
         head_ref: text("source_branch"),
         base_ref: text("target_branch"),
+        body: text("description"),
+        labels: v["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect(),
         mergeable_state: (!merged).then(|| if conflict { "dirty" } else { "clean" }.to_string()),
     })
 }
@@ -534,20 +559,6 @@ fn tail(log: &str, limit: usize) -> String {
         "[… {} earlier bytes of the log cut]\n{rest}",
         log.len() - rest.len()
     )
-}
-
-/// Percent-encodes everything but unreserved characters, for a path or a
-/// query value.
-pub fn encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
