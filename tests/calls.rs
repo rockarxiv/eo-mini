@@ -48,8 +48,7 @@ fn every_call_is_logged_with_what_went_back() {
     );
     assert!(!err, "{s}");
 
-    // Each call is logged on a thread of its own once it's answered, so a
-    // later one can be there before an earlier one.
+    // Calls are logged behind their answers.
     eventually("the calls to be logged", || {
         logged(&engine, "submit") == 2
             && logged(&engine, "brief") == 1
@@ -128,6 +127,32 @@ fn every_call_is_logged_with_what_went_back() {
     let out = eom(&repo.dir, &["calls", "APP-1", "--json"]);
     let v: Value = serde_json::from_str(&text(&out)).unwrap();
     assert!(v["calls"].as_array().unwrap().len() >= 4, "{v}");
+}
+
+#[test]
+fn calls_are_logged_in_the_order_they_were_answered() {
+    const CALLS: i64 = 200;
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    let mut c = Client::start_as(&repo.dir, "claude-code");
+    let sent: Vec<String> = (0..CALLS).map(|i| format!("NONE-{i}")).collect();
+    for key in &sent {
+        c.call("item_detail", json!({ "key": key }));
+    }
+    eventually("the calls to be logged", || {
+        logged(&engine, "item_detail") == CALLS
+    });
+    let mut stmt = engine
+        .store
+        .conn()
+        .prepare("SELECT args ->> 'key' FROM calls WHERE tool = 'item_detail' ORDER BY id")
+        .unwrap();
+    let kept: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, sent);
 }
 
 #[test]
