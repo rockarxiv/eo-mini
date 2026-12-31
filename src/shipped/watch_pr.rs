@@ -13,7 +13,8 @@
 //! check is reported once per head commit, and once more after each person
 //! decision while it still fails. A check the item ignores
 //! (`crate::ignore_checks`) never reports: its failure is news, and nothing
-//! waits for it to finish.
+//! waits for it to finish. A failed job of the forge's own CI goes back with
+//! the end of its log, read only when the failure is reported.
 //!
 //! `eom:watch-pr@2` adds `checks_passed`, the lowest of its results: the
 //! PR's checks have all finished on its head commit and none failed. It is
@@ -22,6 +23,7 @@
 //! the same head, so a check that hasn't started yet isn't taken for none.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
@@ -34,6 +36,15 @@ use crate::git::Safe;
 
 /// The most text of one comment or check output passed on.
 const TEXT_LIMIT: usize = 4000;
+
+/// The most failed jobs whose logs go with one result: a build matrix can
+/// fail in dozens, mostly for the same reason, and a brief has to stay
+/// readable.
+const LOGS_MAX: usize = 8;
+
+/// No more logs are asked for once reading them took this long, well inside
+/// the script's time limit: the failure is worth more than its logs.
+const LOGS_TIME: Duration = Duration::from_secs(45);
 
 pub fn run(input: &Input) -> Output {
     match watch(input, 1) {
@@ -58,6 +69,37 @@ fn clip(s: &str) -> String {
         end -= 1;
     }
     format!("{}\n[… cut; {} more bytes]", &s[..end], s.len() - end)
+}
+
+/// What each failing check has to say: the text its CI wrote on it, then for
+/// a job the end of its log. A log that can't be read is left out; the
+/// check's address goes with it either way.
+fn failure_texts(gh: &dyn Forge, failing: &[&Check]) -> Vec<String> {
+    let started = Instant::now();
+    let mut logs = 0;
+    failing
+        .iter()
+        .map(|c| {
+            let own = clip(&c.text);
+            if !gh.is_job(c) {
+                return own;
+            }
+            let log = if logs >= LOGS_MAX || started.elapsed() > LOGS_TIME {
+                "[This job's log isn't here: too many jobs failed at once to read them all. It's at the address below.]".to_string()
+            } else {
+                logs += 1;
+                gh.job_log(c).unwrap_or_default()
+            };
+            if log.trim().is_empty() {
+                return own;
+            }
+            if own.trim().is_empty() {
+                log
+            } else {
+                format!("{}\n\nThe end of the job's log:\n{log}", own.trim_end())
+            }
+        })
+        .collect()
 }
 
 /// A comment as the entry carries it.
@@ -304,14 +346,15 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         let mut reported: BTreeSet<String> = reported_checks;
         let checks: Vec<Value> = failing
             .iter()
-            .map(|r| {
+            .zip(failure_texts(gh.as_ref(), &failing))
+            .map(|(r, text)| {
                 reported.insert(r.id.clone());
                 json!({
                     "name": r.name,
                     "conclusion": r.conclusion,
                     "title": r.title,
                     "summary": clip(&r.summary),
-                    "text": clip(&r.text),
+                    "text": text,
                     "url": r.url,
                 })
             })

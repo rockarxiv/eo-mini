@@ -3,7 +3,8 @@
 //!
 //! CI reports on a commit in two ways there, and a repository can use both:
 //! check runs (GitHub Actions and other GitHub Apps) and the older commit
-//! statuses (many Jenkins setups). `checks` answers both as one list.
+//! statuses (many Jenkins setups). `checks` answers both as one list. Only
+//! an Actions job has a log here to read (`job_log`).
 //!
 //! Every value from EO Mini (a branch name, a title, a body) goes to `gh` as
 //! its own argument, never through a shell.
@@ -14,7 +15,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name};
+use super::{
+    Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, log_tail, not_found, plain_name,
+};
 
 #[derive(Deserialize)]
 struct RawRef {
@@ -140,22 +143,23 @@ impl Gh {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Runs `gh` with these arguments and parses its JSON answer.
-    pub fn run(&self, args: &[&str]) -> Result<Value> {
-        let text = self.exec(args)?;
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).context("gh's answer wasn't JSON")
-    }
-
-    fn api(&self, args: &[&str]) -> Result<Value> {
+    /// `gh api` on this host; the raw answer.
+    fn api_text(&self, args: &[&str]) -> Result<String> {
         let mut all = vec!["api"];
         if let Some(h) = &self.host {
             all.extend(["--hostname", h.as_str()]);
         }
         all.extend_from_slice(args);
-        self.run(&all)
+        self.exec(&all)
+    }
+
+    /// `gh api` on this host; the answer as JSON.
+    fn api(&self, args: &[&str]) -> Result<Value> {
+        let text = self.api_text(args)?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).context("gh's answer wasn't JSON")
     }
 
     /// Every page of a list (at most 1,000 entries).
@@ -495,6 +499,68 @@ impl Forge for Gh {
             .chain(statuses.iter().map(check_of_status))
             .collect())
     }
+
+    /// An Actions job's check run has the job's own number and its page
+    /// (`…/actions/runs/<run>/job/<job>`), which GitHub writes. Another
+    /// app's check run has a page of its own (`…/runs/<id>`), also when a
+    /// workflow step made it, and a commit status's id isn't a number.
+    fn is_job(&self, check: &Check) -> bool {
+        let page = check.url.split(['?', '#']).next().unwrap_or_default();
+        !check.id.is_empty()
+            && check.id.chars().all(|c| c.is_ascii_digit())
+            && page.contains("/actions/runs/")
+            && page.ends_with(&format!("/job/{}", check.id))
+    }
+
+    /// GitHub answers with a redirect to the log's file, which `gh`
+    /// follows. It keeps logs for 90 days unless the repository says
+    /// otherwise, and a fine-grained token needs read access to Actions.
+    fn job_log(&self, check: &Check) -> Result<String> {
+        let log = self.api_text(&[&self.path(&format!("actions/jobs/{}/logs", check.id))])?;
+        Ok(log_tail(&up_to_the_error(&log)))
+    }
+}
+
+/// An Actions job's log up to the end of the step that failed, without the
+/// time in front of every line and the color codes.
+///
+/// After a failed step the job still runs its cleanup, which writes more
+/// than a log's end holds (`actions/checkout` alone some 4,000 bytes), so
+/// the plain end of the log would leave the error out. The failed step's
+/// last line starts with `##[error]`; what follows it goes from where the
+/// next step starts. A log with no such line is kept whole.
+fn up_to_the_error(log: &str) -> String {
+    let plain = crate::shipped::strip_ansi(log.trim_start_matches('\u{feff}'));
+    let mut lines: Vec<&str> = plain.lines().map(without_time).collect();
+    if let Some(error) = lines.iter().rposition(|l| l.starts_with("##[error]")) {
+        let next = lines[error..].iter().position(|l| {
+            l.starts_with("##[group]Run ")
+                || *l == "Post job cleanup."
+                || *l == "Cleaning up orphan processes"
+        });
+        if let Some(n) = next {
+            lines.truncate(error + n);
+        }
+    }
+    lines.join("\n")
+}
+
+/// A line of an Actions log without the time GitHub puts in front of it:
+/// `2026-12-28T21:23:59.3290389Z `.
+fn without_time(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((time, rest))
+            if time.len() >= 20
+                && time.ends_with('Z')
+                && time.as_bytes()[10] == b'T'
+                && time[..time.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | 'T')) =>
+        {
+            rest
+        }
+        _ => line,
+    }
 }
 
 fn parse_pr(v: Value) -> Result<Pr> {
@@ -563,7 +629,7 @@ fn latest_runs(runs: Vec<Value>) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_of, check_of_status, latest_runs};
+    use super::*;
     use serde_json::json;
 
     #[test]
@@ -601,6 +667,76 @@ mod tests {
             "id": 7, "context": "ci", "state": "success", "description": null, "target_url": null,
         }));
         assert_eq!((c.title, c.url.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn only_an_actions_job_has_a_log() {
+        let gh = Gh::new("acme/app").unwrap();
+        let run = |url: &str| check_of(&json!({ "id": 7, "name": "test", "html_url": url }));
+        let job = "https://github.com/acme/app/actions/runs/5/job/7";
+        assert!(gh.is_job(&run(job)));
+        assert!(gh.is_job(&run(&format!("{job}?pr=3"))));
+        assert!(gh.is_job(&run(
+            "https://git.example.com/acme/app/actions/runs/5/job/7"
+        )));
+        // Another app's check run, or one a workflow step made.
+        assert!(!gh.is_job(&run("https://github.com/acme/app/runs/7")));
+        // Another job's page.
+        assert!(!gh.is_job(&run("https://github.com/acme/app/actions/runs/5/job/17")));
+        assert!(!gh.is_job(&run("")));
+        // A commit status can name any address.
+        let status = check_of_status(&json!({ "id": 7, "context": "ci", "target_url": job }));
+        assert!(!gh.is_job(&status));
+    }
+
+    #[test]
+    fn an_actions_log_ends_with_the_error_not_the_cleanup() {
+        let at = "2026-12-28T21:23:59.3290389Z ";
+        let log = |lines: &[&str]| -> String {
+            let lines: Vec<String> = lines.iter().map(|l| format!("{at}{l}\r\n")).collect();
+            format!("\u{feff}{}", lines.concat())
+        };
+        let failed = log(&[
+            "##[group]Run cargo test",
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: the greeting is missing",
+            "2026-01-01 is the program's own date",
+            "",
+            "##[error]Process completed with exit code 1.",
+            "a second line of the message",
+            "Post job cleanup.",
+            "[command]/usr/bin/git config --local --unset x",
+            "Cleaning up orphan processes",
+        ]);
+        assert_eq!(
+            up_to_the_error(&failed),
+            "##[group]Run cargo test\nerror: the greeting is missing\n2026-01-01 is the program's own date\n\n##[error]Process completed with exit code 1.\na second line of the message"
+        );
+        // A step that runs whatever happened comes after the failed one.
+        let more = log(&["##[error]It broke", "##[group]Run ./upload.sh", "uploaded"]);
+        assert_eq!(up_to_the_error(&more), "##[error]It broke");
+        // Of two errors, the last: a step may fail without failing the job.
+        let two = log(&["##[error]allowed", "##[group]Run b", "##[error]real"]);
+        assert!(up_to_the_error(&two).ends_with("##[error]real"));
+        // No error line: the log as it is.
+        assert_eq!(up_to_the_error(&log(&["one", "two"])), "one\ntwo");
+        assert_eq!(up_to_the_error(""), "");
+    }
+
+    #[test]
+    fn the_time_goes_and_the_rest_of_the_line_stays() {
+        assert_eq!(
+            without_time("2026-12-28T21:23:59.3290389Z   indented"),
+            "  indented"
+        );
+        assert_eq!(without_time("2026-12-28T21:23:59.3290389Z "), "");
+        for line in [
+            "",
+            "plain text",
+            "12345678901234567890Z x",
+            "2026-12-28 21:23:59 x",
+        ] {
+            assert_eq!(without_time(line), line);
+        }
     }
 
     #[test]
