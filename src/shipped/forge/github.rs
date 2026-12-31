@@ -14,9 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{
-    Check, Comment, Forge, Kind, NewPr, Opened, Pr, Visibility, encode, not_found, plain_name,
-};
+use super::{Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name};
 
 #[derive(Deserialize)]
 struct RawRef {
@@ -223,14 +221,14 @@ impl Forge for Gh {
     }
 
     /// An old GitHub Enterprise answers only `private`.
-    fn visibility(&self) -> Result<Visibility> {
+    fn visibility(&self) -> Result<super::Visibility> {
         let v = self.api(&[&format!("repos/{}", self.repo)])?;
         v["visibility"]
             .as_str()
-            .and_then(Visibility::parse)
+            .and_then(super::Visibility::parse)
             .or(match v["private"] {
-                Value::Bool(true) => Some(Visibility::Private),
-                Value::Bool(false) => Some(Visibility::Public),
+                Value::Bool(true) => Some(super::Visibility::Private),
+                Value::Bool(false) => Some(super::Visibility::Public),
                 _ => None,
             })
             .context("GitHub didn't say who can read the repository")

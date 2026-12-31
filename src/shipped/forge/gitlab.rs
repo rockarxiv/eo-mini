@@ -30,8 +30,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use super::{
-    Check, Comment, Forge, Kind, NewPr, Opened, Pr, Visibility, encode, not_found, plain_name,
-    repo_path,
+    Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name, repo_path,
 };
 
 /// The most of a failed job's log passed on, from its end.
@@ -183,11 +182,11 @@ impl Forge for Glab {
         Kind::Gitlab
     }
 
-    fn visibility(&self) -> Result<Visibility> {
+    fn visibility(&self) -> Result<super::Visibility> {
         let v = self.api(&[&self.path("")])?;
         v["visibility"]
             .as_str()
-            .and_then(Visibility::parse)
+            .and_then(super::Visibility::parse)
             .context("GitLab didn't say who can read the project")
     }
 
