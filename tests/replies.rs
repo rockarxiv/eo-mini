@@ -341,3 +341,47 @@ fn an_approved_plan_moves_on_from_the_persons_older_answer() {
     assert!(why.contains("Add test.txt."), "{why}");
     assert!(!why.contains("Leave the code"), "{why}");
 }
+
+#[test]
+fn a_reply_with_a_match_of_the_persons_own_pattern_is_not_posted() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = watching(&engine, &driver, &repo, &gh);
+    let out = eom(
+        &repo.dir,
+        &[
+            "repo",
+            "update",
+            "app",
+            "--secret-pattern",
+            r"internal-host=[a-z0-9]+\.corp\.example",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+
+    gh.add_collaborator("rev");
+    let c = gh.comment(1, "comment", "rev", "Where does it run?", json!({}));
+    run_now(&engine, &key, "watch");
+    wait_for_step(&engine, &key, "plan-replies");
+    let tok = lease(&engine, &driver, &key, "plan-replies");
+    engine
+        .submit(
+            &tok,
+            &json!({
+                "result": "planned_reply",
+                "summary": "Say where.",
+                "replies": [{ "comment_id": format!("c{c}"), "body": "On queue1.corp.example." }],
+            }),
+        )
+        .unwrap();
+    wait_for_step(&engine, &key, "approve-reply");
+    decide(&engine, &key, "approved");
+    wait_for_step(&engine, &key, "approve-reply");
+    assert!(posted(&gh).is_empty());
+    let (_, payload) = last_entry(&engine, &key);
+    assert_eq!(
+        payload["entry"]["secret_findings"][0]["rule"], "own:internal-host",
+        "{payload}"
+    );
+}

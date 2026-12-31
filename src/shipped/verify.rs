@@ -409,7 +409,8 @@ fn verify(input: &Input) -> Result<Output> {
                 });
             }
             "secret-scan" => {
-                let found = scan_item(&wt, &previous, &commit, &parents, &changed)?;
+                let own = crate::secret_patterns::Compiled::new(&v.secret_patterns)?;
+                let found = scan_item(&wt, &previous, &commit, &parents, &changed, &own)?;
                 for f in found {
                     if v.allowed_findings.contains(&f.fingerprint) {
                         if !allowed_found.contains(&f.fingerprint) {
@@ -901,6 +902,7 @@ pub(super) fn scan_item(
     commit: &str,
     parents: &[String],
     changed: &[String],
+    own: &crate::secret_patterns::Compiled,
 ) -> Result<Vec<crate::scan::Finding>> {
     let binary = binary_paths(wt, previous, commit)?;
     let mut found = Vec::new();
@@ -925,7 +927,7 @@ pub(super) fn scan_item(
             if theirs.contains(&text) {
                 continue;
             }
-            found.extend(crate::scan::scan_line(path, n, &text));
+            found.extend(crate::scan::scan_line(path, n, &text, own));
         }
     }
     Ok(found)

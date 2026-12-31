@@ -143,13 +143,13 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "request-reviewers",
         0,
         "requested",
-        "GitHub was asked for a review by the reviewers the person chose for this repository",
+        "GitHub was asked for a review by the reviewers the person chose for this item, or else for its repository",
     ),
     (
         "request-reviewers",
         0,
         "none",
-        "the person chose no reviewers for this repository (or only the PR's own author), so nobody was asked",
+        "the person chose no reviewers for this item, or else for its repository (or only the PR's own author), so nobody was asked",
     ),
     (
         "request-reviewers",
@@ -230,7 +230,7 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "watch-pr",
         2,
         "checks_passed",
-        "every check on the PR's head commit finished and none failed; a commit status still pending counts as not finished (or the repository has no checks, seen on two looks); reported once per PR, so reviewers can be asked once CI is in",
+        "every check on the PR's head commit finished and none failed; a commit status still pending counts as not finished (or the repository has no checks, seen on two looks); reported once per PR, so reviewers can be asked once CI is in, and once more when the person names further reviewers for the item after that",
     ),
 ];
 

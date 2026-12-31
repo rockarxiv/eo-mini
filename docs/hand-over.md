@@ -36,7 +36,7 @@ An item can't be exported while a worker or a job is running for it: pause it, l
 | History: every step, answer, check result, decision with your words, approved plan, notes and event log | Files git ignores (`.env`), and the ones `verify.copy` brings in |
 | Its branch, and the edits in its worktree that no commit holds yet, new files included | What setup installed; it runs again there |
 | A merge in progress, for the implementer to finish | Workers' chats, the call log (`eom calls`), job logs (`eom logs`) |
-| Its pull request, and which comments were already handled | Reviewers, models, branch prefix and other settings of that computer |
+| Its pull request, who reviews it when that was set for this item, and which comments were already handled | The repository's reviewers, models, branch prefix and other settings of that computer |
 
 - **The key** stays if it's free there, else the item gets the next one. The branch keeps its name too, unless another branch there has it; its pull request stays on the remote branch it had.
 - **An item in a group step** keeps the answers its members gave, and the others answer there. The group needs the same members in both places, else the import is refused.

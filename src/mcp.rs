@@ -63,6 +63,7 @@ To check what an item would start from before making it, call item_preview with 
 An item's branch is <prefix>/<KEY>; give item_create branch or ticket (an outside key like PROJ-123) only when the person asks for that name, and base_branch only when they name the branch it starts from and its PR targets. \
 Pick item_create's test_profiles yourself from the repository's test profiles (item_preview lists them): the ones covering what the item changes, none for docs-only work, and leave it out when unsure or the change is broad, which runs the whole suite. \
 When the person says to ignore a failing check on an item's pull request, call item_update with ignore_checks, the check's exact name and their words; never decide that yourself. \
+When the person names who should review one item's pull request, pass reviewers to item_create or item_update, for that item only; repo_update is for every item of the repository. \
 blocked_by {item, step} waits until that item reaches the step, and stacks this item's branch and PR on it in the same repository. \
 Change the branch prefix with branch_prefix_set only on the person's yes, with their words as quote. \
 Add or change projects and repositories only on the person's yes, with their words as quote. \
@@ -103,6 +104,9 @@ pub struct ItemCreateParams {
     /// Checks on this item's pull request whose failure shouldn't send it back, by the exact name GitHub or GitLab shows. Only when the person says to ignore a check for this item; never your own idea. Every other check still counts.
     #[serde(default)]
     pub ignore_checks: Vec<String>,
+    /// Who reviews this item's pull request, in place of the repository's reviewers: GitHub logins or GitLab usernames, or a GitHub org/team; ["none"] for nobody. Only when the person names them for this item; never your own idea. Leave it out for the repository's reviewers.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
     /// Files the person gave for this work (screenshots, logs, specs), copied into EO Mini now; its workers read them with attachment_read. At most 8, 20 MiB each.
     #[serde(default)]
     pub attachments: Vec<AttachmentParam>,
@@ -409,6 +413,9 @@ pub struct ItemUpdateParams {
     /// The checks on its pull request whose failure shouldn't send it back, by the exact name GitHub or GitLab shows (a failed check's name is in the item's checks_failed entry). The whole list: it replaces the one the item has, and [] ignores none. Only when the person says to ignore a check. Any time before it ends, also after the check failed.
     #[serde(default)]
     pub ignore_checks: Option<Vec<String>>,
+    /// Who reviews its pull request, as in item_create: the whole list, for this item only; ["none"] for nobody, [] goes back to the repository's reviewers. Only when the person says so. Any time before it ends, also once others were asked: the new names are asked too, and nobody is asked twice.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
     /// Files to add, as in item_create's attachments; the ones it has stay. Like the title and body, until it ends, but not while a worker holds an order on it or it's in review.
     #[serde(default)]
     pub add_attachments: Vec<AttachmentParam>,
@@ -678,6 +685,7 @@ const WITHOUT_PROJECT: &[&str] = &[
     "repo_remove",
     "agent_models",
     "agent_model_set",
+    "agent_effort_set",
     "branch_prefix_set",
     "guide",
 ];
@@ -746,6 +754,19 @@ pub struct AgentModelSetParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentEffortSetParams {
+    /// The role, like implementer, reviewer or planner.
+    pub role: String,
+    /// How hard the worker thinks, as this host names it: low, medium, high, xhigh or max, and on Codex also none, minimal, ultra or persistent, as far as the worker's model has it. "default" chooses none.
+    pub effort: String,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+    /// "claude" or "codex". Defaults to this session's host.
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BranchPrefixSetParams {
     /// Where it applies: "global" (every project), "project" or "repo".
     pub scope: String,
@@ -805,6 +826,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: whom EO Mini assigns each pull request it opens to, as the person said: GitHub or GitLab usernames, not teams or apps; [] for nobody. Unset, it's the person: the account gh or glab is signed in as, which a list can name as "@me", as in ["@me", "jane.doe"].
     #[serde(default)]
     pub pr_assignees: Option<Vec<String>>,
+    /// Regular expressions the secret scan looks for besides its built-in ones, by name, as the person asked, like {"acme-token": "acme_[a-z0-9]{32}"}: their company's token format, or internal host names. Describe what a secret looks like; never put a real one in. Kept on this computer, never in the repository, whether or not it has eom/; patterns everyone who works on the repository should have go under secret_patterns in its eom/ file, unless they give away what they guard.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -858,6 +882,9 @@ pub struct RepoUpdateParams {
     /// Whom EO Mini assigns the pull requests it opens to, as in repo_add. Give the whole list, with the names that stay; ["@me"] is the person again, [] nobody.
     #[serde(default)]
     pub pr_assignees: Option<Vec<String>>,
+    /// Secret patterns to add or change on this computer, by name, as in repo_add; "" removes that one. The others stay as they are. Works for a repository with eom/ too, beside the patterns its file has.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -1287,9 +1314,24 @@ impl Server {
             .with_codex_agents(self.place().codex_agents)
     }
 
+    /// The host a model or an effort is chosen for: the one `named`, or this
+    /// session's.
+    fn chosen_host(&self, named: Option<&str>) -> anyhow::Result<&'static str> {
+        match named.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => crate::models::HOSTS
+                .iter()
+                .copied()
+                .find(|x| x.eq_ignore_ascii_case(h))
+                .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex")),
+            None => self.host().model_host().ok_or_else(|| {
+                anyhow::anyhow!("EO Mini can't tell which host this is; pass host: claude or codex")
+            }),
+        }
+    }
+
     #[tool(
         name = "item_create",
-        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. attachments copies files the person gave (screenshots, logs, specs) onto it for its workers. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out). ignore_checks names pull request checks to ignore, only on the person's words.",
+        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. attachments copies files the person gave (screenshots, logs, specs) onto it for its workers. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out). ignore_checks names pull request checks to ignore, and reviewers who reviews this item's pull request in place of the repository's reviewers, both only on the person's words.",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
@@ -1319,6 +1361,7 @@ impl Server {
                 base_branch: p.base_branch,
                 test_profiles: p.test_profiles,
                 ignore_checks: p.ignore_checks,
+                reviewers: p.reviewers,
                 attachments,
             })?;
             Ok(serde_json::to_value(created)?)
@@ -1648,7 +1691,7 @@ impl Server {
 
     #[tool(
         name = "item_update",
-        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\", \"add this screenshot to EOM-12\"). Its title and body, and files added with add_attachments, can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles and ignore_checks can change until it ends; an item sent back only by checks it now ignores goes back to watching its pull request. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
+        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\", \"add this screenshot to EOM-12\"). Its title and body, and files added with add_attachments, can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles and ignore_checks can change until it ends; an item sent back only by checks it now ignores goes back to watching its pull request. So can who reviews its pull request (reviewers). The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1676,6 +1719,7 @@ impl Server {
                     base_branch: p.base_branch,
                     test_profiles: p.test_profiles,
                     ignore_checks: p.ignore_checks,
+                    reviewers: p.reviewers,
                     add_attachments,
                 },
                 &p.quote,
@@ -2260,6 +2304,7 @@ impl Server {
                             .pr_assignees
                             .map(|l| crate::pr_assignees::list(&l))
                             .transpose()?,
+                        secret_patterns: p.secret_patterns.unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2281,7 +2326,7 @@ impl Server {
 
     #[tool(
         name = "repo_update",
-        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file.",
+        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file; secret_patterns and reviewers are kept on this computer either way.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -2325,6 +2370,7 @@ impl Server {
                         .pr_assignees
                         .map(|l| crate::pr_assignees::list(&l).map(Some))
                         .transpose()?,
+                    secret_patterns: p.secret_patterns,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {
@@ -2372,7 +2418,7 @@ impl Server {
 
     #[tool(
         name = "agent_models",
-        description = "The model each agent role (implementer, reviewer, planner and any other) runs on, for Claude Code and for Codex. \"session\" means the session's own model.",
+        description = "The model each agent role (implementer, reviewer, planner and any other) runs on and the effort it thinks with, for Claude Code and for Codex. The model \"session\" means the session's own; the effort \"default\" means nobody chose one.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn agent_models(&self) -> Result<CallToolResult, McpError> {
@@ -2398,19 +2444,28 @@ impl Server {
         Parameters(p): Parameters<AgentModelSetParams>,
     ) -> Result<CallToolResult, McpError> {
         self.blocking(move |me| {
-            let host = match p.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                Some(h) => crate::models::HOSTS
-                    .iter()
-                    .copied()
-                    .find(|x| x.eq_ignore_ascii_case(h))
-                    .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex"))?,
-                None => me.host().model_host().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "EO Mini can't tell which host this is; pass host: claude or codex"
-                    )
-                })?,
-            };
+            let host = me.chosen_host(p.host.as_deref())?;
             crate::models::set(&[host], &p.role, &p.model, Some(&p.quote), Channel::Mcp)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "agent_effort_set",
+        description = "Chooses how hard a role's worker thinks (its reasoning effort), for this session's host unless host is given, on the person's yes, with their words as quote. \"default\" goes back to choosing none. The role's model stays as it is. The choice is the person's, kept outside any repository.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn agent_effort_set(
+        &self,
+        Parameters(p): Parameters<AgentEffortSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let host = me.chosen_host(p.host.as_deref())?;
+            crate::models::set_effort(&[host], &p.role, &p.effort, Some(&p.quote), Channel::Mcp)
         })
         .await
     }

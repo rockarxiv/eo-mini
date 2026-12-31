@@ -428,6 +428,40 @@ fn a_delivery_item_goes_through_its_merge_request_to_the_merge() {
 }
 
 #[test]
+fn reviewers_named_for_one_item_are_added_to_its_merge_request() {
+    let (repo, gl) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let ana = gl.add_member("ana.lee", DEVELOPER);
+    let bob = gl.add_member("bob", DEVELOPER);
+    let key = to_watch(&engine, &driver, &repo);
+    let named = |who: &[&str]| {
+        let edit = eom::edit::ItemEdit {
+            reviewers: Some(who.iter().map(|w| w.to_string()).collect()),
+            ..Default::default()
+        };
+        engine
+            .edit_item(&key, &edit, "them, for this one", "mcp")
+            .unwrap();
+    };
+    named(&["ana.lee"]);
+    let pushed = engine.item(&key).unwrap().pushed_commit.unwrap();
+    gl.status(&pushed, "test", "success", false, "ok");
+    run_now(&engine, &key, "watch");
+    wait_for_jobs(&engine, &key);
+    wait_for_step(&engine, &key, "watch-pr");
+    assert_eq!(gl.mr(1)["reviewer_ids"], json!([ana]));
+    run_now(&engine, &key, "watch");
+
+    // One more, later: added beside the one it has.
+    named(&["ana.lee", "bob"]);
+    run_now(&engine, &key, "watch");
+    wait_for_jobs(&engine, &key);
+    wait_for_step(&engine, &key, "watch-pr");
+    assert_eq!(gl.mr(1)["reviewer_ids"], json!([ana, bob]));
+}
+
+#[test]
 fn a_closed_draft_merge_request_is_reopened_and_made_ready() {
     let (repo, gl) = project();
     let engine = repo.engine();

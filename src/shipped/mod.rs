@@ -142,12 +142,21 @@ pub struct RemoteInput {
     /// The item's pull request, once there is one.
     #[serde(default)]
     pub pr_number: Option<i64>,
-    /// For `request-reviewers@1`: who the person said reviews this
-    /// repository's PRs (GitHub logins or GitLab usernames, or a GitHub
-    /// `org/team`). Missing when they
-    /// haven't said yet; empty when they said nobody.
+    /// For `request-reviewers@1`: who the person said reviews this item's
+    /// PR, or else this repository's PRs (GitHub logins or GitLab usernames,
+    /// or a GitHub `org/team`). Missing when they haven't said yet; empty
+    /// when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// `reviewers` were named for this item alone (`crate::item_reviewers`),
+    /// not for the repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewers_of_item: bool,
+    /// The people the person added after reviewers were asked on this PR:
+    /// `watch-pr@2` says `checks_passed` again for them, and
+    /// `request-reviewers@1` asks only them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_reviewers: Option<NewReviewers>,
     /// For `watch-pr`: usernames whose comments and reviews turn into work
     /// besides those of everyone who can push (`crate::commenters`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -160,6 +169,10 @@ pub struct RemoteInput {
     /// (`crate::pr_assignees`). Empty from an older `eom`: nobody.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_assignees: Vec<String>,
+    /// For `publish`: the items in other repositories this one waited for,
+    /// whose pull requests a new one links to (`crate::linked_prs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_items: Vec<crate::linked_prs::LinkedItem>,
     /// The title for a new pull request: the item's outside ticket, or else
     /// its key, then its title (`pr_description::title`). Empty from an
     /// older `eom`: the item's title alone.
@@ -182,6 +195,10 @@ pub struct RemoteInput {
     /// For the scans before a push: allowed fingerprints and the size limit.
     #[serde(default)]
     pub allowed_findings: Vec<String>,
+    /// What the secret scan looks for besides its built-in rules
+    /// (`crate::secret_patterns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<crate::secret_patterns::SecretPattern>,
     #[serde(default)]
     pub size_limit_mb: Option<u64>,
     /// Agent settings the item's change edits, for the PR's description.
@@ -220,6 +237,16 @@ pub struct RemoteInput {
     /// after that item merges, so its PR can be moved off it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacked_on_branch: Option<String>,
+}
+
+/// Reviewers to ask beyond the ones asked already.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewReviewers {
+    pub people: Vec<String>,
+    /// The change that named them, by its event's id: a watch reports each
+    /// change once.
+    #[serde(default)]
+    pub change: i64,
 }
 
 /// A reply the person approved, for `reply-pr`.
@@ -358,6 +385,10 @@ pub struct VerifyInput {
     /// item and in `eom/allowed-findings.yaml`.
     #[serde(default)]
     pub allowed_findings: Vec<String>,
+    /// What the secret scan looks for besides its built-in rules
+    /// (`crate::secret_patterns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<crate::secret_patterns::SecretPattern>,
     /// New and binary files over this many megabytes fail `staged-files`.
     /// A job queued without it only warns, as phase 1 did.
     #[serde(default)]

@@ -375,10 +375,16 @@ fn an_item_watching_its_pull_request_moves() {
     let key = delivery::watching(&engine, &driver, &repo, &gh);
     let ignore = ItemEdit {
         ignore_checks: Some(vec!["lint".into()]),
+        reviewers: Some(vec!["none".into()]),
         ..ItemEdit::default()
     };
     engine
-        .edit_item(&key, &ignore, "ignore lint on this one", "cli")
+        .edit_item(
+            &key,
+            &ignore,
+            "ignore lint on this one, and nobody reviews it",
+            "cli",
+        )
         .unwrap();
     run_now(&engine, &key, "watch");
     let file = export(&repo, &engine, &key);
@@ -407,6 +413,9 @@ fn an_item_watching_its_pull_request_moves() {
         v["notes"].to_string().contains("ignores the check `lint`"),
         "{v}"
     );
+    // So does who reviews it, nobody included.
+    assert_eq!(item.reviewers, Some(vec![]));
+    assert!(v["notes"].to_string().contains("Nobody is asked"), "{v}");
     assert_eq!(item.pushed_commit, engine.item(&key).unwrap().pushed_commit);
     // The plan the person approved there, in their words.
     assert!(there.detail(&k).unwrap().plan.is_some());

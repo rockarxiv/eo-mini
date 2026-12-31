@@ -285,3 +285,124 @@ fn the_secret_store_keeps_names_and_a_private_file() {
     assert!(engine.secrets().list().unwrap().is_empty());
     assert_eq!(engine.secrets().get("NPM_TOKEN").unwrap(), None);
 }
+
+/// A made-up company's token and host, and the patterns for them.
+const HOST: &str = "queue1.corp.example";
+const HOST_PATTERN: &str = r"[a-z0-9]+\.corp\.example";
+
+fn acme_token() -> String {
+    format!("acme_{}", "7f3k9q2m5x8b1n4v")
+}
+
+#[test]
+fn the_persons_own_patterns_are_scanned_for_too() {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.secret_patterns
+            .insert("acme-token".into(), "acme_[a-z0-9]{16}".into());
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Add a client test");
+    wait_for_step(&engine, &key, "implement");
+    let wt = repo.worktree(&key);
+
+    // The other pattern is kept on this computer, for a repository that has
+    // eom/ all the same, and counts for the item already under way.
+    let out = eom(
+        &repo.dir,
+        &[
+            "repo",
+            "update",
+            "app",
+            "--secret-pattern",
+            &format!("internal-host={HOST_PATTERN}"),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(
+        wt.join("client_test.sh"),
+        format!(
+            "TOKEN={}\ncurl https://{HOST}/\nOTHER={}\n",
+            acme_token(),
+            fake_token()
+        ),
+    )
+    .unwrap();
+    done(&engine, &tok, "Add a client test");
+    wait_for_step(&engine, &key, "implement");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "secret_finding", "{payload}");
+    let found: Vec<(&str, u64)> = payload["verification"]["secret_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["rule"].as_str().unwrap(), f["line"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("own:acme-token", 1),
+            ("own:internal-host", 2),
+            ("github-token", 3)
+        ],
+        "{payload}"
+    );
+
+    // Neither value is kept or shown, and the worker hears what `own:` is.
+    let events = engine
+        .store
+        .conn()
+        .query_row("SELECT group_concat(data, ' ') FROM events", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    let tok = lease(&engine, &driver, &key, "implement");
+    let why = engine.brief(&tok).unwrap()["why_here"].to_string();
+    for shown in [payload.to_string(), events, why.clone()] {
+        assert!(!shown.contains("acme_7f3k"), "{shown}");
+        assert!(!shown.contains("queue1"), "{shown}");
+    }
+    assert!(
+        why.contains("client_test.sh:2 (own:internal-host)"),
+        "{why}"
+    );
+    assert!(why.contains("a pattern the person added"), "{why}");
+
+    // The person allows them like any other finding.
+    engine.ask(&tok, "They're made up. Allow them?").unwrap();
+    wait_for_step(&engine, &key, "needs-attention");
+    let d = decision(&engine, &key);
+    engine
+        .decide(&d, "allow_finding", Some("They're made up."), "cli")
+        .unwrap();
+    wait_for_step(&engine, &key, "review");
+    let (_, payload) = last_entry(&engine, &key);
+    assert_eq!(
+        payload["verification"]["allowed_findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "{payload}"
+    );
+}
+
+#[test]
+fn no_item_starts_with_a_pattern_that_cannot_be_used() {
+    let repo = Repo::with(&[], |c| {
+        c.secret_patterns
+            .insert("internal-host".into(), ".+".into());
+    });
+    let engine = repo.engine();
+    let e = engine
+        .create_item(&eom::engine::NewItem {
+            title: "Greet".into(),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`internal-host` matches ordinary text"), "{e}");
+}

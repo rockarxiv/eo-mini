@@ -927,6 +927,7 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
             "the delivery scripts can't tell which forge this project's pull requests go to",
             "Add an `origin` remote on GitHub or GitLab, or set `forge: {kind, host, repo}` in eom/project.yaml.",
         ));
+        secret_patterns_check(p, None, checks);
         return;
     };
     if remote.kind == Kind::Github {
@@ -934,6 +935,7 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
         pr_template_check(p, remote.kind, checks);
         pr_labels_check(p, &remote, checks);
         pr_assignees_check(p, &remote, checks);
+        secret_patterns_check(p, Some(&remote), checks);
         return;
     }
     let cli = remote.kind.cli();
@@ -962,6 +964,55 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
     if installed {
         pr_labels_check(p, &remote, checks);
         pr_assignees_check(p, &remote, checks);
+    }
+    secret_patterns_check(p, installed.then_some(&remote), checks);
+}
+
+/// The person's own secret patterns an item of this repository is scanned for.
+fn own_patterns(p: &Project) -> Vec<crate::secret_patterns::SecretPattern> {
+    p.home_repo().secret_patterns(&p.config)
+}
+
+/// How many patterns of the person's own the secret scan runs, and whether
+/// those in a committed `eom/` can be read by anyone.
+fn secret_patterns_check(
+    p: &Project,
+    remote: Option<&crate::shipped::forge::Remote>,
+    checks: &mut Vec<Check>,
+) {
+    let own = own_patterns(p);
+    if own.is_empty() {
+        return;
+    }
+    if let Err(e) = crate::secret_patterns::Compiled::new(&own) {
+        checks.push(fail(
+            format!("{e:#}"),
+            "Fix the pattern in eom/, or with `eom repo update <name> --secret-pattern NAME=REGEX` if it's kept on this computer. Until then no commit here passes its checks.",
+        ));
+        return;
+    }
+    checks.push(ok(format!(
+        "The secret scan looks for {} pattern(s) of your own too: {}",
+        own.len(),
+        own.iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )));
+    let rel = p.eom_dir.file_name().map_or_else(
+        || crate::project::EOM_DIR.to_string(),
+        |n| n.to_string_lossy().to_string(),
+    );
+    if !p.config.secret_patterns.is_empty()
+        && !crate::project::eom_kept_out_of_git(&p.repo, &rel)
+        && remote
+            .and_then(|r| r.open().ok())
+            .is_some_and(|f| f.is_public().unwrap_or(false))
+    {
+        checks.push(warn(
+            "This repository is public, so anyone can read the `secret_patterns` in its eom/",
+            "A pattern for a token's format is usually fine there. One that spells out an internal name belongs on this computer: take it out of eom/ and add it with `eom repo update <name> --secret-pattern NAME=REGEX`.",
+        ));
     }
 }
 
@@ -1045,7 +1096,10 @@ fn pr_template_check(p: &Project, kind: crate::shipped::forge::Kind, checks: &mu
         .main_toplevel
         .clone()
         .unwrap_or(p.repo.toplevel.clone());
-    let found = crate::pr_template::find(&top, &p.config.base_branch, kind);
+    // A pattern that can't be used is `eom validate`'s to report.
+    let own = own_patterns(p);
+    let own = crate::secret_patterns::Compiled::new(&own).unwrap_or_default();
+    let found = crate::pr_template::find(&top, &p.config.base_branch, kind, &own);
     let word = kind.pr_word();
     match found.as_slice() {
         [] => {}

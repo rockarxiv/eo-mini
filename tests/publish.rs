@@ -607,6 +607,52 @@ fn a_secret_in_the_items_own_commits_blocks_the_push() {
     );
 }
 
+#[test]
+fn a_pattern_added_on_this_computer_stops_the_next_push() {
+    let (repo, gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create_pr_item(&engine, &driver, "Add a client", &[]);
+    wait_for_step(&engine, &key, "implement");
+    let tok = lease(&engine, &driver, &key, "implement");
+    std::fs::write(
+        repo.worktree(&key).join("client.txt"),
+        "https://queue1.corp.example/\n",
+    )
+    .unwrap();
+    done(&engine, &tok, "Read queue1.corp.example");
+    wait_for_step(&engine, &key, "review");
+
+    // Verified without the pattern; the push is scanned with it.
+    let out = eom(
+        &repo.dir,
+        &[
+            "repo",
+            "update",
+            "app",
+            "--secret-pattern",
+            r"internal-host=[a-z0-9]+\.corp\.example",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    approve(&engine, &driver, &key);
+    wait_for_step(&engine, &key, "needs-attention");
+    let (kind, payload) = last_entry(&engine, &key);
+    assert_eq!(kind, "publish_blocked", "{payload}");
+    assert_eq!(
+        payload["entry"]["secret_findings"][0]["rule"], "own:internal-host",
+        "{payload}"
+    );
+    assert!(gh.tip(&format!("eom/{key}")).is_none(), "nothing pushed");
+
+    // Allowed in the code, it still stays out of the PR's description.
+    decide(&engine, &key, "allow_finding");
+    wait_for_step(&engine, &key, "look");
+    let body = gh.pr(1)["body"].as_str().unwrap().to_string();
+    assert!(!body.contains("corp.example"), "{body}");
+    assert!(body.contains("Left out"), "{body}");
+}
+
 /// Whether anything on the fake GitHub holds `text`, in any commit.
 fn remote_holds(gh: &Github, text: &str) -> bool {
     let out = std::process::Command::new("git")

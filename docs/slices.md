@@ -213,6 +213,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **Files workers add (December 25, 2026).** `eom attach` (bytes piped in, or a path) and `attachment_add` let a worker add a file to its item to show its result, kept apart from the person's (schema 21; plan §9). `eom item files` lists and saves an item's files. `src/worker_files.rs`; tests in `tests/worker_files.rs`. The sandbox path was tried with Codex's and Claude Code's own sandboxes on Linux, not yet with real agents, nor on macOS or Windows.
 
+**Effort per role (December 31, 2026).** `eom effort` and `agent_effort_set` choose how hard each role's worker thinks, beside its model and per host; the spawn order carries it, and the Codex agents no longer fix `medium` (registry schema 6, store schema 23; plan §6). `src/models.rs`; tests in `tests/effort.rs`. Not yet tried with real agents on either host.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.
