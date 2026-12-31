@@ -309,6 +309,15 @@ pr_labels:
 
 A label that can't be one is reported by `eom validate` and `eom doctor` as `pr-labels`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### What a failed check brings back
+
+`watch-pr`'s `checks_failed` sends the item back with each failing check on the pull request's head commit: its name, how it ended, what its CI wrote on it and its address. For a job of the forge's own CI (GitHub Actions, GitLab CI) the end of its log, up to 3,500 bytes, goes with it, so the worker sees the error without opening the page.
+
+- **On GitHub** the log stops where the failed step ends, since the cleanup after it would push the error out, and the times in front of its lines are left out.
+- **Which checks have a log.** Another app's check and a commit status (many Jenkins setups) come with what they wrote and their address only. So does a job whose log can't be read: GitHub deletes logs after a while (90 days by default), and a fine-grained token needs read access to Actions.
+- **At most 8 logs** go with one report. When more jobs fail at once, the rest say that their log was left out.
+- **It's outside text**, marked as such in the brief, and what looks like a secret is redacted like in every job's output.
+
 ### Whose comments turn into work
 
 `watch-pr` turns pull request comments and reviews into work when they come from the person (the account `gh` or `glab` is signed in as) or from anyone who can push to the repository. A repository can name more people or bots, such as a review bot, with `act_on_comments_from`, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--act-on-comments-from` on `eom repo add`/`update`, for a repository without `eom/`):

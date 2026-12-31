@@ -351,8 +351,8 @@ pub struct Check {
     pub conclusion: Option<String>,
     pub title: Option<String>,
     pub summary: String,
-    /// The output's text (on GitLab, the end of a failed job's log).
-    /// Untrusted: reported only when the check fails.
+    /// The text its CI wrote on it, if any; a job's log is apart
+    /// (`Forge::job_log`). Untrusted: reported only when the check fails.
     pub text: String,
     pub url: String,
 }
@@ -435,6 +435,16 @@ pub trait Forge {
     /// keeps them in more than one place answers all of them, or an error
     /// when it can't read one: never a part that looks complete.
     fn checks(&self, sha: &str) -> Result<Vec<Check>>;
+
+    /// Whether the check is a job of the forge's own CI (GitHub Actions,
+    /// GitLab CI), whose log `job_log` can read.
+    fn is_job(&self, check: &Check) -> bool;
+
+    /// The end of a failed job's log, where its error is. Untrusted. It's
+    /// downloaded on every call, so ask only for a check being reported. An
+    /// error when the forge no longer has the log or doesn't give it to this
+    /// account.
+    fn job_log(&self, check: &Check) -> Result<String>;
 }
 
 /// The settings that name no forge, as a sentence for an error.
@@ -497,6 +507,31 @@ pub fn ci_summary(checks: &[Check], ignored: &[String]) -> Value {
 /// Fails when the forge can't do something EO Mini asked of it.
 pub fn unsupported(kind: Kind, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{} can't {what}", kind.label())
+}
+
+/// The most of a failed job's log passed on, from its end.
+const LOG_TAIL: usize = 3500;
+
+/// The end of a job's log, which is where its error is.
+fn log_tail(log: &str) -> String {
+    tail(log, LOG_TAIL)
+}
+
+/// The last `limit` bytes of a log, cut at a line.
+fn tail(log: &str, limit: usize) -> String {
+    if log.len() <= limit {
+        return log.to_string();
+    }
+    let mut start = log.len() - limit;
+    while !log.is_char_boundary(start) {
+        start += 1;
+    }
+    let rest = &log[start..];
+    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest);
+    format!(
+        "[… {} earlier bytes of the log cut]\n{rest}",
+        log.len() - rest.len()
+    )
 }
 
 /// Whether a CLI's error is the forge saying there's no such thing.
@@ -669,5 +704,13 @@ mod tests {
         assert_eq!(repo_path(Kind::Gitlab, "a"), None);
         assert_eq!(repo_path(Kind::Gitlab, "a/../b"), None);
         assert_eq!(repo_path(Kind::Gitlab, "a/b c"), None);
+    }
+
+    #[test]
+    fn a_long_log_keeps_its_end() {
+        let log = format!("{}\nthe error\n", "x".repeat(5000));
+        let t = tail(&log, 100);
+        assert!(t.ends_with("the error\n"), "{t}");
+        assert!(t.starts_with("[… "));
     }
 }
