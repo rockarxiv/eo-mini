@@ -139,6 +139,19 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V22,
     },
+    // The effort a lease's worker was asked to run at. An older binary
+    // ignores it and may carry on with a worker whose effort has since
+    // changed, which only keeps the effort it had.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V23,
+    },
+    // Who reviews an item's pull request, when it isn't the repository's
+    // reviewers. An older binary ignores the list and asks the repository's.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V24,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -374,10 +387,21 @@ CREATE TABLE attachments (
 CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
 "#;
 
+/// Per lease: the effort EO Mini asked for, beside the `model` of schema 18.
+const SCHEMA_V23: &str = r#"
+ALTER TABLE leases ADD COLUMN effort TEXT;
+"#;
+
 /// The PR's checks an item ignores (`crate::ignore_checks`), as a JSON list;
 /// none for the usual, where every check counts.
 const SCHEMA_V22: &str = r#"
 ALTER TABLE items ADD COLUMN ignore_checks TEXT;
+"#;
+
+/// Who reviews the item's PR (`crate::item_reviewers`), as a JSON list, in
+/// place of the repository's reviewers: none for those, `[]` for nobody.
+const SCHEMA_V24: &str = r#"
+ALTER TABLE items ADD COLUMN reviewers TEXT;
 "#;
 
 /// Files an item's workers added (`crate::worker_files`): results and

@@ -22,6 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, ProjectConfig, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
+use crate::secret_patterns::Compiled;
 use crate::shipped::{self, Input, ItemRef, RemoteInput, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
@@ -131,13 +132,17 @@ pub struct Item {
     /// (`crate::ignore_checks`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignore_checks: Vec<String>,
+    /// Who reviews its PR, named for this item (`crate::item_reviewers`):
+    /// empty for nobody, none for the repository's reviewers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<String>>,
 }
 
 const ITEM_COLUMNS: &str = "id, key, title, body, pipeline, snapshot_id, state, step, outcome,
     return_step, step_attempts, cycles, parked, branch, worktree_path, base_commit,
     created_at, updated_at, ended_at, verify_path, last_verified_commit, last_reviewed_commit,
     allow_rule_edits, pr_number, pr_url, pushed_commit, pr_state, pr_branch, repo, approved_commit, paused_at,
-    base_branch, ticket, stacked_on, test_profiles, ignore_checks";
+    base_branch, ticket, stacked_on, test_profiles, ignore_checks, reviewers";
 
 fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -182,6 +187,9 @@ fn item_from_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
             .get::<_, Option<String>>(35)?
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default(),
+        reviewers: r
+            .get::<_, Option<String>>(36)?
+            .and_then(|t| serde_json::from_str(&t).ok()),
     })
 }
 
@@ -214,6 +222,10 @@ pub struct NewItem {
     /// The PR's checks it ignores, by name, on the person's words
     /// (`crate::ignore_checks`).
     pub ignore_checks: Vec<String>,
+    /// Who reviews its PR in place of the repository's reviewers, on the
+    /// person's words (`crate::item_reviewers`): `none` for nobody, empty for
+    /// the repository's.
+    pub reviewers: Vec<String>,
     /// Files to attach (`crate::attachments`), already read.
     pub attachments: Vec<crate::attachments::NewAttachment>,
 }
@@ -240,6 +252,10 @@ pub struct Created {
     /// The PR's checks it ignores, when it ignores any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignore_checks: Vec<String>,
+    /// Who reviews its PR, when that isn't the repository's reviewers; empty
+    /// for nobody.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<String>>,
     /// The files attached to it, without their bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::AttachmentView>,
@@ -809,6 +825,7 @@ impl Engine {
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
             ignore_checks: item.ignore_checks.clone(),
+            reviewers: item.reviewers.clone(),
             attachments: self.attachments(item.id)?,
             key: key.to_string(),
             created: false,
@@ -874,6 +891,7 @@ impl Engine {
         }
         let wanted =
             crate::branches::Wanted::from_params(new.branch.as_deref(), new.ticket.as_deref())?;
+        let reviewers = crate::item_reviewers::choose(&new.reviewers)?;
         let own_base = new
             .base_branch
             .as_deref()
@@ -939,6 +957,10 @@ impl Engine {
         if !ignore_checks.is_empty() {
             notes.push(crate::ignore_checks::meaning(&ignore_checks));
         }
+        notes.extend(crate::item_reviewers::meaning(
+            reviewers.as_ref(),
+            &pipeline,
+        ));
 
         let item_repo = (!ctx.name.is_empty()).then(|| ctx.name.clone());
         let branch_prefix = self.branch_prefix(&ctx)?;
@@ -1021,8 +1043,8 @@ impl Engine {
             self.conn().execute(
                 "INSERT INTO items (key, title, body, pipeline, snapshot_id, state, owner_driver_id,
                     request_id, branch, worktree_path, base_commit, created_at, updated_at, repo,
-                    base_branch, ticket, stacked_on, test_profiles, ignore_checks)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    base_branch, ticket, stacked_on, test_profiles, ignore_checks, reviewers)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     key,
                     title,
@@ -1040,7 +1062,8 @@ impl Engine {
                     wanted.ticket(),
                     stacked_on,
                     test_profiles.as_ref().map(|p| json!(p).to_string()),
-                    crate::ignore_checks::column(&ignore_checks)
+                    crate::ignore_checks::column(&ignore_checks),
+                    crate::item_reviewers::column(reviewers.as_ref())
                 ],
             )?;
             let id = self.conn().last_insert_rowid();
@@ -1070,6 +1093,7 @@ impl Engine {
                     "base_branch": own_base,
                     "test_profiles": test_profiles,
                     "ignore_checks": ignore_checks,
+                    "reviewers": reviewers,
                     "stacked_on": stack.as_ref().filter(|_| stacked_on.is_some()).map(|b| b.key.clone()),
                     "base_commit": base_commit,
                     "rules_from": rules_from,
@@ -1109,6 +1133,7 @@ impl Engine {
             base_branch: item.base_branch.clone(),
             test_profiles: item.test_profiles.clone(),
             ignore_checks: item.ignore_checks.clone(),
+            reviewers: item.reviewers.clone(),
             attachments: self.attachments(item.id)?,
             key,
             created: true,
@@ -1784,6 +1809,9 @@ impl Engine {
         let mut remote = self.remote_input(item, &ir.rules)?;
         if name == "publish" {
             remote.nonce = Some(self.outbox_nonce(item.id, "publish", &step.id)?);
+            if item.pr_number.is_none() {
+                remote.linked_items = self.linked_items(item, remote.forge.as_ref())?;
+            }
         }
         input.remote = Some(remote);
         self.queue_job(
@@ -1896,6 +1924,9 @@ impl Engine {
         let has_origin = ctx.repo.config("remote.origin.url").is_some();
         let forge = crate::shipped::forge::Remote::for_repo(&config, &ctx.repo);
         let github_repo = forge.as_ref().and_then(|f| f.github_repo());
+        let reviewers = self.reviewers_for(item)?;
+        let new_reviewers =
+            self.new_reviewers(item, &rules.pipeline(&item.pipeline)?, reviewers.as_ref())?;
         let agent_config: Vec<String> = {
             let mut stmt = self.conn().prepare(
                 "SELECT payload FROM entries WHERE item_id = ?1 AND payload LIKE '%agent_config%' ORDER BY id",
@@ -1925,6 +1956,13 @@ impl Engine {
             }
         }
         let targets = self.targets(item, &config.base_branch)?;
+        let secret_patterns = ctx.secret_patterns(&config);
+        // With a pattern that can't be used, `publish` stops at its scan,
+        // before it needs a description, and says so; a watch goes on.
+        let body = match Compiled::new(&secret_patterns) {
+            Ok(own) => self.pr_description(item, &own)?,
+            Err(_) => String::new(),
+        };
         Ok(RemoteInput {
             name: if has_origin {
                 "origin".into()
@@ -1942,24 +1980,26 @@ impl Engine {
             pushed: item.pushed_commit.clone(),
             regular_pr: config.regular_pr_without_drafts || self.entered_by(item, "regular_pr")?,
             pr_number: item.pr_number,
-            reviewers: match ctx.reviewers() {
-                Some(r) => Some(r),
-                None => self.reviewers_decided(item.id)?,
-            },
+            reviewers,
+            reviewers_of_item: item.reviewers.is_some(),
+            new_reviewers,
             act_on_comments_from: config.act_on_comments_from.clone(),
             pr_labels: config.pr_labels.clone(),
+            pr_assignees: crate::pr_assignees::wanted(config.pr_assignees.as_deref()),
+            linked_items: Vec::new(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
                 Self::reference(item),
             ),
-            body: self.pr_description(item)?,
+            body,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
             earlier_project_ids: self.earlier_projects(item.id)?,
             nonce: None,
             allowed_findings: allowed,
+            secret_patterns,
             size_limit_mb: Some(config.verify.size_limit_mb),
             agent_config,
             sign: config.commits.sign,
@@ -1969,6 +2009,44 @@ impl Engine {
             ignore_checks: item.ignore_checks.clone(),
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// The items in other repositories that `item` waited for, for the links
+    /// its new PR opens with (`linked_prs`). `forge` is where its own go.
+    fn linked_items(
+        &self,
+        item: &Item,
+        forge: Option<&crate::shipped::forge::Remote>,
+    ) -> Result<Vec<crate::linked_prs::LinkedItem>> {
+        let gates = self.gates(item.id)?;
+        if gates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let here = self.item_repo(item)?.name;
+        let mut out = Vec::new();
+        for (b, _) in gates {
+            // A repository that has left the project, or moved, has no forge
+            // here; the script says so.
+            let ctx = self.item_repo(&b).ok();
+            let name = match &ctx {
+                Some(c) => c.name.clone(),
+                None => b.repo.clone().unwrap_or_default(),
+            };
+            let there = ctx.and_then(|c| c.forge());
+            if name == here || (there.is_some() && there.as_ref() == forge) {
+                continue;
+            }
+            out.push(crate::linked_prs::LinkedItem {
+                key: b.key.clone(),
+                repo: name,
+                forge: there,
+                pr_number: b.pr_number,
+                pr_url: b.pr_url.clone(),
+                pr_state: b.pr_state.clone(),
+                abandoned: b.state == "done" && b.outcome.as_deref() != Some("success"),
+            });
+        }
+        Ok(out)
     }
 
     /// What the item is called outside EO Mini: its outside ticket, or else
@@ -1981,27 +2059,28 @@ impl Engine {
     /// as the reviewer filled it in (see `pr_template`), or else what
     /// changed, why and how it was tested, from its entries (see
     /// `pr_description`).
-    fn pr_description(&self, item: &Item) -> Result<String> {
+    fn pr_description(&self, item: &Item, own: &Compiled) -> Result<String> {
         let payloads = self.entry_payloads(item.id)?;
-        if let Some(filled) = crate::pr_template::filled(&payloads) {
+        if let Some(filled) = crate::pr_template::filled(&payloads, own) {
             return Ok(filled);
         }
-        Ok(self.describe(item, &item.body, &payloads))
+        Ok(self.describe(item, &item.body, &payloads, own))
     }
 
     /// What EO Mini recorded of the item's work, without the item's own
     /// text, for the reviewer who fills in the repository's template.
-    pub(crate) fn recorded_work(&self, item: &Item) -> Result<String> {
-        Ok(self.describe(item, "", &self.entry_payloads(item.id)?))
+    pub(crate) fn recorded_work(&self, item: &Item, own: &Compiled) -> Result<String> {
+        Ok(self.describe(item, "", &self.entry_payloads(item.id)?, own))
     }
 
-    fn describe(&self, item: &Item, body: &str, payloads: &[Value]) -> String {
+    fn describe(&self, item: &Item, body: &str, payloads: &[Value], own: &Compiled) -> String {
         crate::pr_description::describe(
             &item.title,
             body,
             Self::reference(item),
             item.last_verified_commit.as_deref(),
             payloads,
+            own,
         )
     }
 
@@ -2015,6 +2094,18 @@ impl Engine {
             .filter_map(|p| p.ok())
             .map(|p| serde_json::from_str(&p).unwrap_or(Value::Null))
             .collect())
+    }
+
+    /// Who reviews the item's PR: the people named for the item, or else the
+    /// repository's reviewers; none when the person hasn't said.
+    pub(crate) fn reviewers_for(&self, item: &Item) -> Result<Option<Vec<String>>> {
+        if item.reviewers.is_some() {
+            return Ok(item.reviewers.clone());
+        }
+        match self.item_repo(item)?.reviewers() {
+            Some(r) => Ok(Some(r)),
+            None => self.reviewers_decided(item.id),
+        }
     }
 
     /// The reviewers the person chose at the item's own `reviewers` or
@@ -2120,6 +2211,10 @@ impl Engine {
         let mut input = self.script_input(item, rules, Vec::new(), None)?;
         let mut remote = self.remote_input(item, rules)?;
         remote.watch_state = watch_state;
+        // Only a watch that goes on to ask them has a use for these.
+        if !crate::item_reviewers::asks_once_passed(&rules.pipeline(&item.pipeline)?, step) {
+            remote.new_reviewers = None;
+        }
         input.remote = Some(remote);
         self.cancel_queued(item.id, "watch")?;
         self.queue_job(Some(item.id), "watch", &name, version, &step.id, &input, at)?;
@@ -2744,6 +2839,7 @@ impl Engine {
                 }
                 all
             },
+            secret_patterns: self.item_repo(item)?.secret_patterns(&config),
             size_limit_mb: Some(config.verify.size_limit_mb),
             recheck,
         });
@@ -4209,6 +4305,16 @@ impl Engine {
                 return self.queue_watch(&item, &ir.rules, &s, Some(now));
             }
         }
+        // The person took back the reviewers it was to ask while it ran.
+        if result == "checks_passed" && !entry["new_reviewers"].is_null() {
+            let whom = self.reviewers_for(&item)?;
+            if self
+                .new_reviewers(&item, &ir.pipeline, whom.as_ref())?
+                .is_none()
+            {
+                return self.queue_watch(&item, &ir.rules, &s, Some(now + every));
+            }
+        }
         let kind = match result {
             "checks_failed" => "checks_failed",
             "changes_requested" | "author_commented" | "others_commented" => "pr_comments",
@@ -4381,7 +4487,14 @@ impl Engine {
                 }
                 if opened {
                     let mut data = json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] });
-                    for k in ["labels", "labels_left_off"] {
+                    for k in [
+                        "labels",
+                        "labels_left_off",
+                        "assignees",
+                        "assignees_left_off",
+                        "linked_prs",
+                        "linked_prs_left_off",
+                    ] {
                         if !entry[k].is_null() {
                             data[k] = entry[k].clone();
                         }
@@ -4820,10 +4933,12 @@ pub(crate) fn check_pipeline(
     let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
     let findings = validate::validate_pipeline(&file, src, &vctx);
     let pipeline = Pipeline::parse(src).map_err(anyhow::Error::from);
-    let runnable = match &pipeline {
-        Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
-        Err(_) => Ok(()),
-    };
+    let runnable = crate::secret_patterns::check(&config.secret_patterns)
+        .map_err(|e| anyhow!("the settings in {EOM_DIR}/ on the base branch have a problem: {e:#}"))
+        .and_then(|()| match &pipeline {
+            Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
+            Err(_) => Ok(()),
+        });
     Ok((pipeline, findings, runnable))
 }
 

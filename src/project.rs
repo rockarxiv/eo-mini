@@ -72,6 +72,19 @@ pub struct ProjectConfig {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Whom `publish` assigns the pull requests it opens to: `@me`, the
+    /// account it opens them with, when not set, and nobody when empty
+    /// (`crate::pr_assignees`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_assignees: Option<Vec<String>>,
+    /// Patterns the secret scan looks for besides its built-in ones
+    /// (`crate::secret_patterns`).
+    #[serde(
+        default,
+        deserialize_with = "crate::secret_patterns::deserialize",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub secret_patterns: crate::secret_patterns::SecretPatterns,
     /// Extra skills and MCP servers each role's worker agent gets
     /// (`crate::agents`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

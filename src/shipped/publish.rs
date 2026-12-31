@@ -15,7 +15,12 @@
 //!
 //! Each puts the repository's `pr_labels` on the PR it opens, and never on
 //! one that was already open. A label that can't go on is noted in the entry
-//! and changes nothing else: the PR is open.
+//! and changes nothing else: the PR is open. The same goes for whom it assigns
+//! the PR to (`pr_assignees`, the person themselves unless set).
+//!
+//! A new PR opens with links to those of the items it waited for in other
+//! repositories (`linked_prs`); a PR that is already open keeps its
+//! description.
 //!
 //! It never pushes anything but the last verified commit, only as a
 //! fast-forward, and never opens a second PR for a branch that had one. Before
@@ -28,10 +33,12 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::forge::{NewPr, Opened, Pr, marker};
+use super::forge::{Forge, NewPr, Opened, Pr, marker};
 use super::verify::{LOCKFILES, binary_paths, item_paths, scan_item};
 use super::{Input, Output, RemoteInput};
 use crate::git::Safe;
+use crate::linked_prs::Links;
+use crate::pr_assignees::Assignees;
 use crate::pr_labels::Labels;
 
 pub fn run(input: &Input) -> Output {
@@ -113,6 +120,9 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
         ));
     }
 
+    // Also when there's nothing to push: a pull request's description is
+    // scanned for the person's patterns too, before the job is queued.
+    let own = crate::secret_patterns::Compiled::new(&remote.secret_patterns)?;
     let to_push = remote_tip.as_deref() != Some(verified.as_str());
     let mut scanned = 0;
     if to_push {
@@ -183,11 +193,12 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 pr
             };
             // An earlier try opened this PR and was cut short before EO Mini
-            // knew of it, so its labels may be missing too.
+            // knew of it, so its labels and assignees may be missing too.
             if remote.pr_number.is_none() && opened_by_this_step(input, remote, &pr) {
                 let mut labels = Labels::look_up(&*gh, &remote.pr_labels);
                 labels.put_on(&*gh, &pr);
                 labels.record(&mut entry);
+                assign(&*gh, remote, &pr, &mut entry);
             }
             let result = match (to_push, pr.draft) {
                 (true, true) => "pushed_draft",
@@ -205,8 +216,12 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 .clone()
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
             let as_draft = version < 3;
-            let body = pr_body(input, remote, &marker_id, as_draft);
-            let regular = pr_body(input, remote, &marker_id, false);
+            let links = match remote.remote() {
+                Some(here) => Links::look_up(&*gh, &here, &remote.linked_items, &own),
+                None => Links::default(),
+            };
+            let body = pr_body(input, remote, &links, &marker_id, as_draft);
+            let regular = pr_body(input, remote, &links, &marker_id, false);
             let fallback = match version {
                 1 => Some(body.as_str()),
                 _ => remote.regular_pr.then_some(regular.as_str()),
@@ -234,8 +249,10 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                     return Ok(Output::ok("drafts_unsupported", entry));
                 }
             };
+            links.record(&mut entry);
             labels.put_on(&*gh, &pr);
             labels.record(&mut entry);
+            assign(&*gh, remote, &pr, &mut entry);
             if !draft && as_draft {
                 entry["note"] = json!(
                     "This repository doesn't allow draft PRs, so EO Mini opened a regular one."
@@ -264,6 +281,13 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
     Ok(Output::ok(result, entry))
 }
 
+/// Assigns a PR this step opened, and notes in the entry how that went.
+fn assign(forge: &dyn Forge, remote: &RemoteInput, pr: &Pr, entry: &mut Value) {
+    let mut assignees = Assignees::look_up(forge, &remote.pr_assignees);
+    assignees.put_on(forge, pr);
+    assignees.record(entry);
+}
+
 /// Whether the PR carries the marker of this step's own record, which a
 /// retry shares with the try before it.
 fn opened_by_this_step(input: &Input, remote: &RemoteInput, pr: &Pr) -> bool {
@@ -284,11 +308,18 @@ fn pr_entry(pr: &Pr, verified: &str) -> Value {
     })
 }
 
-fn pr_body(input: &Input, remote: &RemoteInput, marker_id: &str, draft: bool) -> String {
-    let mut body = input.item.title.clone();
-    if !remote.body.trim().is_empty() {
-        body = remote.body.trim().to_string();
-    }
+fn pr_body(
+    input: &Input,
+    remote: &RemoteInput,
+    links: &Links,
+    marker_id: &str,
+    draft: bool,
+) -> String {
+    let mut body = links.text();
+    body.push_str(match remote.body.trim() {
+        "" => &input.item.title,
+        text => text,
+    });
     if draft {
         body.push_str(&format!(
             "\n\n---\nOpened by EO Mini for {}. It stays a draft until you mark it ready.",
@@ -378,6 +409,7 @@ pub(super) fn scan_push(
         .unwrap_or(super::verify::DEFAULT_SIZE_LIMIT_MB)
         * 1024
         * 1024;
+    let own = crate::secret_patterns::Compiled::new(&remote.secret_patterns)?;
     let mut findings: Vec<crate::scan::Finding> = Vec::new();
     let mut large: Vec<Value> = Vec::new();
     let mut allowed: Vec<String> = Vec::new();
@@ -392,7 +424,7 @@ pub(super) fn scan_push(
             continue;
         };
         let changed = item_paths(repo, first, c, &parents, None)?;
-        for f in scan_item(repo, first, c, &parents, &changed)? {
+        for f in scan_item(repo, first, c, &parents, &changed, &own)? {
             if remote.allowed_findings.contains(&f.fingerprint) {
                 if !allowed.contains(&f.fingerprint) {
                     allowed.push(f.fingerprint.clone());

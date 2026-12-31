@@ -288,6 +288,8 @@ regular_pr_without_drafts: {regular}   # older pipelines on eom:publish@2 only: 
 pr_title: {pr_title}   # the format of pull request titles, in quotes, like \"feat: {{title}} ({{ticket}})\"; {{title}} is the item's title and {{ticket}} its outside ticket or else its key; \"{{ticket}}: {{title}}\" when null
 act_on_comments_from: {act_on}   # usernames of people or bots, a GitHub app as name[bot], like [\"jane.doe\", \"review-app[bot]\"], whose pull request comments and reviews go to the planner too; this only adds to everyone who can push to the repository, and anyone else's are only recorded
 pr_labels: {pr_labels}   # labels for the pull requests EO Mini opens, like [\"automated\", \"needs review\"]; only labels the repository already has, since EO Mini creates none
+pr_assignees: {pr_assignees}   # who the pull requests EO Mini opens are assigned to, in quotes, like [\"@me\", \"jane.doe\"]; \"@me\" is the account gh or glab is signed in as, and what null means too; [] for nobody
+secret_patterns: {secret_patterns}   # regular expressions the secret scan looks for too, besides its built-in ones, by a name of yours, like {{acme-token: 'acme_[a-z0-9]{{32}}'}}; anyone who can read this file can read them, so keep one that gives away what it guards on this computer instead: eom repo update <name> --secret-pattern NAME=REGEX
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
 test_profiles: {profiles}   # named test commands an item can pick in place of the whole suite, like {{core: cargo test -p core}}; `all` (test_cmd) and `none` are built in
@@ -327,6 +329,8 @@ commits:
             .unwrap_or_else(|| "null".into()),
         act_on = serde_json::to_string(&c.act_on_comments_from).unwrap_or_else(|_| "[]".into()),
         pr_labels = serde_json::to_string(&c.pr_labels).unwrap_or_else(|_| "[]".into()),
+        pr_assignees = serde_json::to_string(&c.pr_assignees).unwrap_or_else(|_| "null".into()),
+        secret_patterns = serde_json::to_string(&c.secret_patterns).unwrap_or_else(|_| "{}".into()),
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
         profiles = serde_json::to_string(&c.test_profiles).unwrap_or_else(|_| "{}".into()),
@@ -534,6 +538,8 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             pr_title: None,
             act_on_comments_from: Vec::new(),
             pr_labels: Vec::new(),
+            pr_assignees: Some(crate::pr_assignees::wanted(None)),
+            secret_patterns: Default::default(),
         };
         fs::create_dir_all(&eom_dir)
             .with_context(|| format!("can't create {}", eom_dir.display()))?;

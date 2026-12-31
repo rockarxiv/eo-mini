@@ -34,6 +34,12 @@ struct RawLabel {
 }
 
 #[derive(Deserialize)]
+struct RawUser {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
 struct RawPr {
     number: i64,
     #[serde(default)]
@@ -54,6 +60,8 @@ struct RawPr {
     body: Option<String>,
     #[serde(default)]
     labels: Vec<RawLabel>,
+    #[serde(default)]
+    assignees: Vec<RawUser>,
 }
 
 impl From<RawPr> for Pr {
@@ -70,6 +78,7 @@ impl From<RawPr> for Pr {
             mergeable_state: r.mergeable_state,
             body: r.body.unwrap_or_default(),
             labels: r.labels.into_iter().map(|l| l.name).collect(),
+            assignees: r.assignees.into_iter().map(|u| u.login).collect(),
         }
     }
 }
@@ -224,11 +233,18 @@ impl Forge for Gh {
         Kind::Github
     }
 
-    /// Whether anyone can read the repository; `eom init` puts `approve-push`
-    /// in front of `publish` when they can.
-    fn is_public(&self) -> Result<bool> {
+    /// An old GitHub Enterprise answers only `private`.
+    fn visibility(&self) -> Result<super::Visibility> {
         let v = self.api(&[&format!("repos/{}", self.repo)])?;
-        Ok(v["private"] == Value::Bool(false))
+        v["visibility"]
+            .as_str()
+            .and_then(super::Visibility::parse)
+            .or(match v["private"] {
+                Value::Bool(true) => Some(super::Visibility::Private),
+                Value::Bool(false) => Some(super::Visibility::Public),
+                _ => None,
+            })
+            .context("GitHub didn't say who can read the repository")
     }
 
     fn login(&self) -> Result<String> {
@@ -347,6 +363,34 @@ impl Forge for Gh {
             .into_iter()
             .flatten()
             .filter_map(|l| l["name"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// GitHub says whether it can assign them in this repository.
+    fn find_assignee(&self, name: &str) -> Result<Option<String>> {
+        plain_name("GitHub login", name)?;
+        match self.api(&[&self.path(&format!("assignees/{name}"))]) {
+            Ok(_) => Ok(Some(name.to_string())),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Adds to the people the PR has, through the issue it also is.
+    fn assign_new_pr(&self, pr: &Pr, people: &[String]) -> Result<Vec<String>> {
+        let path = self.path(&format!("issues/{}/assignees", pr.number));
+        let fields: Vec<String> = people.iter().map(|p| format!("assignees[]={p}")).collect();
+        let mut args: Vec<&str> = vec!["-X", "POST", &path];
+        for f in &fields {
+            args.push("-f");
+            args.push(f);
+        }
+        let issue = self.api(&args)?;
+        Ok(issue["assignees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| u["login"].as_str().map(str::to_string))
             .collect())
     }
 

@@ -116,10 +116,32 @@ Two limits keep an item from looping without a person:
 |---|---|
 | `commit` | The commit changes something beyond the last verified commit. With nothing changed, a worker should answer its action's "no change" result instead. |
 | `staged-files` | New files, and binary files when a size limit is set, stay under `verify.size_limit_mb` in `eom/project.yaml` (lock files excepted). Without a limit it only warns about large files. |
-| `secret-scan` | Nothing the item changed looks like a secret, apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
+| `secret-scan` | Nothing the item changed looks like a secret, by EO Mini's built-in patterns or the repository's own (`secret_patterns`, below), apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
 | `no-rule-edits` | The commit doesn't touch `eom/`, unless the item was made with `allow_rule_edits: true`. |
 | `agent-config-edits` | Never fails: notes changes to agent settings (like `.claude/` or `AGENTS.md`) for the reviewer and the person. |
 | `tests` | The item's tests pass, in the verify sandbox: the project's `test_cmd` from `eom/project.yaml`, or only the commands of the test profiles the item picked (below). |
+
+#### Your own secret patterns
+
+The secret scan knows the shape of common keys and tokens. `secret_patterns` adds what only you would know, like your company's token format or its internal host names: a name of yours and a regular expression each, in `eom/project.yaml` or `eom/repo.yaml`:
+
+```yaml
+secret_patterns:
+  acme-token: 'acme_[a-z0-9]{32}'
+  internal-host: '(?i)\b[a-z0-9-]+\.corp\.example\b'
+```
+
+or on this computer alone, with `repo_add`/`repo_update` (`secret_patterns`), or `--secret-pattern NAME=REGEX` on `eom repo add`/`update` (`NAME=` takes one out). That works with or without `eom/`, and an item is scanned for both.
+
+- **Which place.** Everyone who can read the repository can read the patterns in `eom/`. A token's format is usually fine there. A pattern that spells out an internal name gives that name away, so in a public repository keep it on this computer; `eom doctor` warns about patterns in a public repository's `eom/`. One kept on this computer has to be added on each computer that runs the repository's items.
+- **It only adds.** The built-in patterns always run, and nothing here can turn one off or take its name: a finding of yours is called `own:<name>`, as in `src/client.rs:12 (own:internal-host)`.
+- **What is scanned.** The same as for the built-in patterns: the lines an item adds, when they're committed and again before each push, the replies EO Mini posts, and the pull request description (a part or a link with a match is left out, and a pull request template that has one is passed over). File names, branch names, commit messages and pull request titles aren't scanned, for either kind.
+- **The value is never shown.** A finding has the pattern's name, the file and the line, with the whole match as `[redacted]`. If it isn't a secret after all, `allow_finding` works as for any finding. It goes by the pattern's name and the match, so renaming a pattern asks again.
+- **Logs on this computer** and an item's history are cleaned of the built-in patterns' matches, not of yours: an internal address there is often what a later step, or you, need to read.
+- **How it matches.** One line at a time, and the whole match counts, whatever groups it has. Upper and lower case count unless it starts with `(?i)`. Look-around (`(?=…)`) isn't supported. Write it in single quotes, so YAML leaves the backslashes alone.
+- **When it applies.** The patterns in `eom/` go to items filed after the change is committed, like the other settings there. Those kept on this computer count at once, also for items under way.
+
+A pattern that can't be read, can match nothing at all, matches ordinary text or holds a real secret is reported by `eom validate` and `eom doctor` as `secret-patterns`; `repo_add` and `repo_update` refuse it, and no item starts with it. Describe what a secret looks like; never write a real one out. A binary older than this setting refuses an `eom/` file that has it, and doesn't look for patterns kept on the computer, so update every computer first.
 
 #### Test profiles
 
@@ -139,6 +161,19 @@ Two profiles are built in: `all` is `test_cmd`, the whole suite, and `none` runs
 A check on an item's pull request can fail for a reason that isn't the item's: it's broken until another change fixes it. The person can have that one item ignore it, by the check's exact name as GitHub or GitLab shows it: `item_create`'s `ignore_checks`, or `item_update`'s any time before the item ends, also after the check failed. There is nothing to define in the repository and no setting for every item. The agent names a check only when the person says so.
 
 `watch-pr` then leaves the ignored checks out: a failure there isn't `checks_failed`, and `checks_passed` doesn't wait for them. Every other check still counts. The item's log keeps how they stood, marked `ignored`, and a question for the person says when one is failing. When only checks the item now ignores had sent it back, it returns to its watch step at once, unless a worker is already on it or its worktree holds work that isn't committed; the worker's brief lists them under `ignored_checks`. A name that none of the pull request's checks has ignores nothing, and the answer and the log say so with the names there are. If GitHub or GitLab requires an ignored check, it can still block the merge there. A binary older than this ignores the list, so the check sends the item back as usual.
+
+### Reviewers for one item
+
+EO Mini asks the repository's reviewers to review each pull request (below, under publishing). The person can name others for one item: `item_create`'s `reviewers`, or `item_update`'s any time before the item ends. The list takes GitHub logins, GitLab usernames or a GitHub `org/team`, and stands in for the repository's list on that item's pull request only; it is never kept for the repository, and every other item goes to the repository's reviewers as before. `["none"]` asks nobody for that item, and an empty list means the repository's reviewers. The agent passes names only when the person gives them.
+
+They are asked where the repository's would be: at the pipeline's `eom:request-reviewers@1` step, which in `delivery.yaml` runs once the pull request's checks have passed. With the item's own list set, that step never answers `ask`. A pipeline without the step asks nobody, and the answer says so.
+
+A change made later still counts:
+
+- **The item is stopped at `choose-reviewers`, or because GitHub or GitLab refused a name.** The step runs again at once with the new list, and the question needs no answer.
+- **Reviewers were asked already.** `eom:watch-pr@2` answers `checks_passed` once more when the checks stand passed, and only the people not asked yet are asked. That needs a watch step whose `checks_passed` goes to `eom:request-reviewers@1`, as in `delivery.yaml`; elsewhere the answer says to add them on the pull request. Someone taken off the list stays asked there: EO Mini takes no request back.
+
+A binary older than this ignores the list and asks the repository's reviewers.
 
 #### Skills and MCP servers for the workers
 
@@ -242,7 +277,7 @@ On the hosts:
 - **Codex.** Nothing is ever installed for a role: its worker is EO Mini's Codex agent with the same access, which has the session's MCP servers and skills. A `read` role has no shell there, and Codex has no other built-in way to read files, so it works from its brief alone. Give a role that has to read the code `run`. Codex can't keep a `run` role's sandbox read-only either: it stays read-only by instruction, as the shipped reviewer does.
 - **Without EO Mini's agents installed**, any role's worker is a general agent with every tool the session has. The brief states the role's limits, and nothing else holds it to them.
 
-An item keeps the roles as they were on the base branch when it started, like the rest of its rules, so a role has to be committed there before an item can use it. The model a role runs on is each person's own choice, never in the repository: `eom models set security-reviewer <model>`. A binary older than own roles refuses a pipeline that names one (`unknown-role`).
+An item keeps the roles as they were on the base branch when it started, like the rest of its rules, so a role has to be committed there before an item can use it. The model a role runs on is each person's own choice, never in the repository: `eom models set security-reviewer <model>`. So is how hard it thinks: `eom effort set security-reviewer high`. A binary older than own roles refuses a pipeline that names one (`unknown-role`).
 
 The person doesn't have to write this by hand: asked for one ("add a security reviewer"), the `eom-agents` skill (the `agents` topic of `guide`) covers the role, its action and its step.
 
@@ -271,7 +306,7 @@ A shipped script never changes once released; a new behaviour is a new version, 
 
 `publish@2` never opens a regular pull request on its own. Where the repository doesn't allow drafts, `publish@1` opened a regular PR in their place, which asks for review straight away. `publish@2` pushes the branch and answers `drafts_unsupported` instead, and a pipeline routes that to a person step: `regular_pr` runs `publish` again, which then opens a regular PR and answers `opened_regular`, recorded like `opened` (the pushed commit, the settled outbox entry and the PR-opened event). A project that is fine with regular PRs there sets `regular_pr_without_drafts: true` in `eom/project.yaml`, and `publish@2` opens one without asking. Items started on `publish@1` keep it.
 
-The pull request's title starts with the item's outside ticket when it has one, or else its key, as in `PROJ-123: Add a greeting` (not twice when the title already starts with it), unless the repository sets its own format (`pr_title`, below). The pull request's description says what changed (the implementer's commit messages), why (the item's title, with the item's own text folded at the end under the same ticket or key), and how it was tested (the checks EO Mini ran on the pushed commit, the implementer's notes and the reviewer's approval); a piece the secret scan flags is left out. An item with no implementer commit gets its own text as the description. In a repository with its own pull request template, the reviewer fills that in instead (below). `publish@3` opens a regular pull request, ready for review, as soon as the branch is pushed, and answers `opened`; it never opens a draft, so there's no `mark-ready` on the way. If someone makes the PR a draft on GitHub later, it answers `pushed_draft` or `unchanged_draft` as before, and `delivery.yaml` sends that to `mark-ready`. `regular_pr_without_drafts` no longer matters for it. After `opened`, `delivery.yaml` watches the PR, and only once its checks have all finished with none failing (`eom:watch-pr@2` answers `checks_passed`, once per PR) does it run `eom:request-reviewers@1`, so nobody is asked to review, and the person isn't asked who reviews, before CI is in: with the repository's reviewers set, it asks GitHub for their review (leaving out the PR's own author) and answers `requested`; with "no reviewers" set, it answers `none`; when the person was never asked, it answers `ask`, and the `choose-reviewers` person step asks them once. Their `reviewers` answer (logins or `org/team`, separated by commas) or `no_reviewers` is kept for the repository in the registry on this computer, not in `eom/`, and `request-reviewers` runs again. Items started on `publish@1` or `publish@2` keep them. On GitHub, the checks are both the commit's check runs (GitHub Actions) and its commit statuses (many Jenkins setups): a pending status counts as not finished, and `failure` and `error` both count as failing. A status that stays pending until somebody reviews the PR therefore holds the reviewers back; ask them yourself there. Items started on `watch-pr@1` keep it, and a pipeline that still routes `opened` to `request-reviewers` asks right away, as before.
+The pull request's title starts with the item's outside ticket when it has one, or else its key, as in `PROJ-123: Add a greeting` (not twice when the title already starts with it), unless the repository sets its own format (`pr_title`, below). The pull request's description says what changed (the implementer's commit messages), why (the item's title, with the item's own text folded at the end under the same ticket or key), and how it was tested (the checks EO Mini ran on the pushed commit, the implementer's notes and the reviewer's approval); a piece the secret scan flags is left out. An item with no implementer commit gets its own text as the description. In a repository with its own pull request template, the reviewer fills that in instead (below). `publish@3` opens a regular pull request, ready for review, as soon as the branch is pushed, and answers `opened`; it never opens a draft, so there's no `mark-ready` on the way. If someone makes the PR a draft on GitHub later, it answers `pushed_draft` or `unchanged_draft` as before, and `delivery.yaml` sends that to `mark-ready`. `regular_pr_without_drafts` no longer matters for it. After `opened`, `delivery.yaml` watches the PR, and only once its checks have all finished with none failing (`eom:watch-pr@2` answers `checks_passed`, once per PR, and again only for reviewers added to the item later) does it run `eom:request-reviewers@1`, so nobody is asked to review, and the person isn't asked who reviews, before CI is in: with the item's own reviewers (above) or else the repository's set, it asks GitHub for their review (leaving out the PR's own author) and answers `requested`; with "no reviewers" set, it answers `none`; when the person was never asked, it answers `ask`, and the `choose-reviewers` person step asks them once. Their `reviewers` answer (logins or `org/team`, separated by commas) or `no_reviewers` is kept for the repository in the registry on this computer, not in `eom/`, and `request-reviewers` runs again. Items started on `publish@1` or `publish@2` keep them. On GitHub, the checks are both the commit's check runs (GitHub Actions) and its commit statuses (many Jenkins setups): a pending status counts as not finished, and `failure` and `error` both count as failing. A status that stays pending until somebody reviews the PR therefore holds the reviewers back; ask them yourself there. Items started on `watch-pr@1` keep it, and a pipeline that still routes `opened` to `request-reviewers` asks right away, as before.
 
 ### The format of pull request titles
 
@@ -309,6 +344,25 @@ pr_labels:
 
 A label that can't be one is reported by `eom validate` and `eom doctor` as `pr-labels`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Who a pull request is assigned to
+
+`publish` assigns each pull request it opens to the person, with nobody in the chat: to the account `gh` or `glab` is signed in as on the computer that opens it. `pr_assignees` names other people, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--pr-assignees "jane.doe, @me"` on `eom repo add`/`update`, for a repository without `eom/`):
+
+```yaml
+pr_assignees:
+  - "@me"        # the account gh or glab is signed in as; keep the quotes, YAML needs them
+  - jane.doe
+```
+
+- **Not set, or nobody.** Without the setting (or with `null`), it's `["@me"]`. `[]` leaves new pull requests to nobody; on the command line that is `none`, and `""` clears the setting.
+- **Who can be named.** Up to 10 people, by username; not a team, a group or an app. GitHub can assign those with access to the repository. On GitLab, EO Mini assigns only the project's members, its groups' included. GitLab Free keeps one assignee on a merge request; EO Mini sends them in the order of the list.
+- **Nobody holds up the pull request.** Assigning comes right after it opens. Somebody who has no access, or whom the account `gh` or `glab` is signed in as may not assign, is left off, and the others go on. `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list who was assigned (`assignees`) and who wasn't, with why (`assignees_left_off`). `eom doctor` says who new pull requests are assigned to, and names somebody who can't be.
+- **A bot's account.** When `gh` or `glab` is signed in with an app's token, there's no person behind `@me`, so the pull request opens with nobody assigned; a bot that is an ordinary account is assigned like a person. Name the people instead, or `[]`.
+- **Only as it opens.** A pull request that is already open keeps the assignees it has, and so does one somebody else opened from the item's branch. If `publish` was cut short right after it opened the pull request, its retry assigns it.
+- **When it applies.** To items filed after the change: an open item keeps the settings it started with, from its base commit. Without the setting, an item that was open before EO Mini assigned pull requests gets its own assigned to the person too.
+
+It isn't the list of `reviewers`, whom EO Mini asks for a review. A name that can't be a username is reported by `eom validate` and `eom doctor` as `pr-assignees`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
+
 ### What a failed check brings back
 
 `watch-pr`'s `checks_failed` sends the item back with each failing check on the pull request's head commit: its name, how it ended, what its CI wrote on it and its address. For a job of the forge's own CI (GitHub Actions, GitLab CI) the end of its log, up to 3,500 bytes, goes with it, so the worker sees the error without opening the page.
@@ -336,6 +390,26 @@ act_on_comments_from:
 
 It isn't the list of `reviewers`, whom EO Mini asks for a review and which is kept on each computer. A name that can't be a username is reported by `eom validate` and `eom doctor` as `act-on-comments-from`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Links to pull requests in other repositories
+
+When an item waited for one in another repository of the project (`blocked_by`), its pull request opens with a link to that item's pull request, above the description or the filled-in template, so a reviewer sees both:
+
+```markdown
+This change builds on work in another repository:
+
+- https://github.com/acme/api/pull/12 (not merged yet when this one opened)
+```
+
+Nothing has to be set. It works between GitHub and GitLab too.
+
+- **Which ones.** Every item it waited for directly, in another repository, whose pull request is open or merged as this one opens. One with no pull request yet, one closed without being merged, and one whose item was abandoned aren't linked. Neither is one in the same repository.
+- **A repository fewer people can read is never named.** A link shows the other repository's name to everyone who can read the pull request. So a public repository's pull request links only to public ones, and an internal one's never to a private one. A private repository's pull request links to any the item waited for. A repository on a company's own server counts as public only for pull requests on that server. When EO Mini can't check, it leaves the link out. It also leaves out a link whose address one of your `secret_patterns` matches. The description then says nothing about it.
+- **Only as it opens.** EO Mini doesn't change the description of an open pull request, so the words after a link say how the other one stood when this one opened, and a pull request that opens later isn't added. A `new_pr` gets its links anew.
+- **What was left out.** `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list the links (`linked_prs`) and the items without one, with why (`linked_prs_left_off`). A link never holds up the pull request.
+- **Items from another computer.** An imported item doesn't bring along what it waited for, so a pull request it opens has no links.
+
+The link closes and merges nothing. GitHub and GitLab may note in the other pull request that this one mentions it.
+
 ### The repository's own pull request template
 
 When the repository has a pull request template (a merge request template on GitLab), the pull request opens with it filled in, in place of the description above. EO Mini calls no model, so the reviewer fills it in as part of its approval; no extra agent runs. Nothing has to be set, and no action file has to change: EO Mini adds this to the brief and the answer itself.
@@ -345,7 +419,7 @@ When the repository has a pull request template (a merge request template on Git
 - **What EO Mini checks.** `submit` refuses an approval whose text ticks a box that `ticked` doesn't account for, looks like it holds a secret or, on GitLab, has a slash command (like `/merge`) that the template doesn't have. It can't tell whether the words are true: the brief tells the reviewer to say only what the record or the change shows, to write "not recorded" otherwise, and to leave unticked every box that speaks for a person, like an agreement or a check by hand.
 - **When it isn't used.** A pipeline without a reviewer, and a new pull request (`new_pr`) for work committed after the first one opened, get EO Mini's own description. Later pushes never rewrite an open pull request's description.
 
-EO Mini's own line and hidden marker still come after the text. `eom doctor` names the template it found on the base branch.
+EO Mini's own line and hidden marker still come after the text, and links to pull requests in other repositories (above) before it. `eom doctor` names the template it found on the base branch.
 
 ## Routing rules
 
@@ -461,6 +535,8 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
 | `pr-labels` | Each label in `pr_labels` has a name, on one line, without a comma. |
+| `pr-assignees` | `pr_assignees` has at most 10 names, each a GitHub or GitLab username or `"@me"`; not a team, a group or an app. |
+| `secret-patterns` | Each name under `secret_patterns` is lowercase letters, digits, `-` and `_` (at most 40), and its pattern is a regular expression on one line, of at most 1,000 characters, that needs some text to match, doesn't match ordinary text, and doesn't hold a real token. |
 | `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
 | `agent-extras-role` | (warning) A role under `agents` is one EO Mini ships or one `eom/roles/` defines; no step can name any other, so its extras reach no worker. |

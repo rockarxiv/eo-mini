@@ -271,6 +271,8 @@ Check: `eom validate` says there are no problems.
 
 - **Which model each worker runs on.** EO Mini's implementer, reviewer and planner name no model, so by default each runs on the model of the session that drives it. Ask the person, one role at a time, which model it should run on, and offer "the same as my session" first; then name the models this host offers (on Claude Code, `opus`, `sonnet` and `haiku`, or a full model id; on Codex, a model `codex` lists). Record each choice that isn't the session's own with `eom models set <role> <model>` (add `--host claude` or `--host codex` when the person uses both and wants different models), and leave the rest unset. `eom models` lists the choices, and the person can change one later the same way, or ask the agent, which calls `agent_model_set`. The choices are kept for this user in EO Mini's registry, never in a repository.
 
+- **How hard each worker thinks.** EO Mini's workers name no effort either, so the worker thinks as hard as the session that drives it (or, where a model was chosen for its role, usually at that model's own default). Mention once that it can be set per role, with or without a model, and only set it if the person wants to: `eom effort set reviewer high`, `eom effort set planner low` (add `--host claude` or `--host codex` for one host). The levels are `low`, `medium`, `high`, `xhigh` and `max`, and on Codex also `none`, `minimal`, `ultra` and `persistent`; a model may have only some of them. `eom effort unset <role>` goes back. It needs Claude Code v2.1.292 or later, where the `CLAUDE_CODE_EFFORT_LEVEL` variable still wins over it, or Codex 0.145 or later (0.115 to 0.144 may hide the setting). On anything older the worker runs without it, and the agent says so.
+
 - **Skills and MCP servers for the workers.** Only if the person wants a worker role to have more than EO Mini's tools (a skill, an MCP server's tools), add them with the `eom-agents` skill, under `agents` in `eom/repo.yaml` or `eom/project.yaml`, by the names their agent host already knows, on their yes; [`docs/pipelines.md`](docs/pipelines.md) has the format. On Claude Code, then run `eom install --agent claude` in the folder sessions start in, which writes the project's own worker agents to `.claude/agents/`, and tell the person to start a new session. On Codex, each server must also be in Codex's config; `eom doctor` checks both. The same skill adds a worker role of the project's own (`eom/roles/`), like a security reviewer, only if the person asks for one.
 
 Custom scripts need nothing at install time. When the person wants one, the agent writes it in `eom/scripts/` with the `eom-scripts` skill, on their yes; [`docs/scripts.md`](docs/scripts.md) describes them.
@@ -288,7 +290,7 @@ Check: no `FAIL` lines. Each `warn` line says what to do; fix those you can, and
 Tell the person, in plain words:
 
 - what you installed, and where (`eom --version`, the binary's path);
-- which model each worker runs on (`eom models`);
+- which model each worker runs on, and any effort they chose (`eom models`);
 - whether the tray is running and starts at login (step 3c), and where its icon is; or why it isn't, if Rust, a library or GNOME's extension stopped it;
 - what they still need to do: commit `eom/` (and the Codex files, if you set Codex up in the repository in step 3b), restart Claude Code or start a new Codex chat, decide on the permission rules, anything `eom doctor` left;
 - whether the sandbox works (`eom doctor`), and what `eom init`'s dry run said;

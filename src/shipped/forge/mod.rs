@@ -273,6 +273,28 @@ pub fn repo_path(kind: Kind, path: &str) -> Option<String> {
     (count_ok && parts.iter().all(|p| ok(p))).then(|| parts.join("/"))
 }
 
+/// Who can read a repository, from the fewest people to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Visibility {
+    /// Those who were given access.
+    Private,
+    /// Everyone signed in to the company's GitHub or GitLab.
+    Internal,
+    Public,
+}
+
+impl Visibility {
+    /// From the forge's own word. `None` for one EO Mini doesn't know.
+    fn parse(word: &str) -> Option<Visibility> {
+        match word {
+            "private" => Some(Visibility::Private),
+            "internal" => Some(Visibility::Internal),
+            "public" => Some(Visibility::Public),
+            _ => None,
+        }
+    }
+}
+
 /// A pull request (a merge request on GitLab), as EO Mini needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pr {
@@ -296,6 +318,8 @@ pub struct Pr {
     pub body: String,
     /// The labels on it, by name.
     pub labels: Vec<String>,
+    /// The people assigned to it, by username.
+    pub assignees: Vec<String>,
 }
 
 /// A pull request to open.
@@ -377,8 +401,13 @@ pub fn is_failure(conclusion: &str) -> bool {
 pub trait Forge {
     fn kind(&self) -> Kind;
 
+    /// Who can read the repository.
+    fn visibility(&self) -> Result<Visibility>;
+
     /// Whether anyone can read the repository.
-    fn is_public(&self) -> Result<bool>;
+    fn is_public(&self) -> Result<bool> {
+        Ok(self.visibility()? == Visibility::Public)
+    }
 
     /// The account the CLI is signed in as.
     fn login(&self) -> Result<String>;
@@ -405,6 +434,14 @@ pub trait Forge {
     /// Puts labels the repository has on a PR `create_pr` opened, where
     /// `create_pr` couldn't; answers the labels on the PR.
     fn label_new_pr(&self, pr: &Pr, labels: &[String]) -> Result<Vec<String>>;
+
+    /// The username of somebody who can be assigned a PR here; `None` when
+    /// there is no such account or it has no access.
+    fn find_assignee(&self, name: &str) -> Result<Option<String>>;
+
+    /// Assigns a PR `create_pr` opened to these people besides whom it has;
+    /// answers everyone assigned to it.
+    fn assign_new_pr(&self, pr: &Pr, people: &[String]) -> Result<Vec<String>>;
 
     /// Moves an open PR to another base branch.
     fn set_base(&self, number: i64, base: &str) -> Result<Pr>;

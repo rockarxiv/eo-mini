@@ -96,8 +96,8 @@ impl Host {
         matches!(self, Host::Codex | Host::CodexAgents)
     }
 
-    /// The host's name for the models the person chose (`eom models`), or
-    /// `None` when EO Mini doesn't know which host this is.
+    /// The host's name for the models and efforts the person chose (`eom
+    /// models`, `eom effort`), or `None` when EO Mini doesn't know which host this is.
     pub fn model_host(self) -> Option<&'static str> {
         match self {
             Host::ClaudeCode | Host::ClaudePlugin => Some("claude"),
@@ -116,6 +116,32 @@ impl Host {
         format!(
             "{how}: {model}, the model the person chose for the {role} (`eom models`). If the host says it has no such model, spawn without one so the worker runs on your own model, and tell the person that {model} wasn't found."
         )
+    }
+
+    /// What the driver does with the effort the person chose for `role`.
+    /// `locked` is the effort the role's Codex agent file fixes, if it's
+    /// another one: Codex lets the file win over the spawn call.
+    fn effort_rule(self, effort: &str, role: &str, locked: Option<&str>) -> String {
+        let (how, without) = if self.is_codex() {
+            (
+                "Pass it as spawn_agent's reasoning_effort",
+                "If your spawn_agent has no reasoning_effort (Codex before 0.145 may hide it, and its settings can), or refuses that effort for the worker's model",
+            )
+        } else {
+            (
+                "Pass it as the Agent tool's effort",
+                "If your Agent tool has no effort (it came with Claude Code v2.1.292), or refuses that effort",
+            )
+        };
+        let mut rule = format!(
+            "{how}: {effort}, the effort the person chose for the {role} (`eom effort`). {without}, spawn without one, and tell the person that the {effort} effort had no effect on the {role}, and why."
+        );
+        if let Some(l) = locked {
+            rule = format!(
+                "{rule} Tell the person too that this worker still runs at {l} effort, not {effort}: its Codex agent file fixes model_reasoning_effort, as EO Mini's did up to 0.5.0, and Codex lets the file win. `eom install --agent codex` (with --user where the agents are in the person's own Codex folder) writes the current file; then start a new chat."
+            );
+        }
+        rule
     }
 
     /// The agent to spawn for a role: the plugin's own definition when the
@@ -1698,9 +1724,19 @@ impl Engine {
         if let Some(m) = &model {
             rule = format!("{rule} {}", host.model_rule(m, &role));
         }
+        let effort = host
+            .model_host()
+            .and_then(|h| crate::models::chosen_effort(h, &role));
+        if let Some(e) = &effort {
+            let locked = matches!(host, Host::CodexAgents)
+                .then(|| crate::codex::fixed_effort(&self.project.repo.toplevel, &agent))
+                .flatten()
+                .filter(|l| l != e);
+            rule = format!("{rule} {}", host.effort_rule(e, &role, locked.as_deref()));
+        }
         self.conn().execute(
-            "UPDATE leases SET agent = ?1, model = ?2 WHERE order_id = ?3 AND generation = ?4",
-            params![agent, model, order.id, generation],
+            "UPDATE leases SET agent = ?1, model = ?2, effort = ?3 WHERE order_id = ?4 AND generation = ?5",
+            params![agent, model, effort, order.id, generation],
         )?;
         let carry_on = match &own_role {
             Some(r) => r.access == crate::roles::Access::Edit,
@@ -1716,6 +1752,7 @@ impl Engine {
                 driver,
                 &agent,
                 model.as_deref(),
+                effort.as_deref(),
             )?
         } else {
             None
@@ -1766,6 +1803,9 @@ impl Engine {
         if let Some(m) = model {
             v["model"] = json!(m);
         }
+        if let Some(e) = effort {
+            v["effort"] = json!(e);
+        }
         if let Some(r) = replaces {
             v["replaces"] = json!(r);
         }
@@ -1778,7 +1818,8 @@ impl Engine {
     /// The worker of this item's last lap in `role`, when this driver can
     /// carry on with it: its newest earlier lease in that role went to this
     /// driver, ended because the worker submitted, asked or was released,
-    /// was reported with a worker id, and was for the same agent and model.
+    /// was reported with a worker id, and was for the same agent, model and
+    /// effort (a worker that carries on keeps the ones it was spawned with).
     /// Anything else, and the driver spawns a fresh worker as before.
     #[allow(clippy::too_many_arguments)]
     fn earlier_worker(
@@ -1791,6 +1832,7 @@ impl Engine {
         driver: &str,
         agent: &str,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<Option<(String, String)>> {
         type Row = (
             i64,
@@ -1803,11 +1845,12 @@ impl Engine {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = {
             let mut stmt = self.conn().prepare(
                 "SELECT o.id, o.token_id, o.step, l.generation, l.driver_id, l.end_reason,
-                        l.worker_id, l.agent, l.model, o.member
+                        l.worker_id, l.agent, l.model, l.effort, o.member
                  FROM leases l JOIN orders o ON o.id = l.order_id
                  WHERE o.item_id = ?1 AND NOT (o.id = ?2 AND l.generation = ?3)
                  ORDER BY o.id DESC, l.generation DESC",
@@ -1824,19 +1867,22 @@ impl Engine {
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        let Some((_, token_id, _, lap, by, why, worker, was_agent, was_model, _)) = rows
-            .into_iter()
-            .find(|(_, _, step, .., member)| role_in(ir, step, member.as_deref()) == role)
+        let Some((_, token_id, _, lap, by, why, worker, was_agent, was_model, was_effort, _)) =
+            rows.into_iter()
+                .find(|(_, _, step, .., member)| role_in(ir, step, member.as_deref()) == role)
         else {
             return Ok(None);
         };
         let ended_well = matches!(why.as_deref(), Some("submitted" | "asked" | "released"));
-        let same =
-            by == driver && was_agent.as_deref() == Some(agent) && was_model.as_deref() == model;
+        let same = by == driver
+            && was_agent.as_deref() == Some(agent)
+            && was_model.as_deref() == model
+            && was_effort.as_deref() == effort;
         Ok(match worker {
             Some(w) if ended_well && same => Some((w, token(&token_id, lap))),
             _ => None,
@@ -2169,7 +2215,7 @@ impl Engine {
         // The repository's own pull request template, for the reviewer to
         // fill in with its approval (`pr_template`).
         if let Some(ask) = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)? {
-            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item, &ask.own)?);
             brief["instructions"] = json!(format!(
                 "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
                 instructions.trim_end(),
@@ -3097,7 +3143,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
             lines.push(
-                "If it's a real secret, remove it from the files, then submit again; EO Mini leaves the commit that held it out of what it pushes. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
+                "A rule that starts with `own:` is a pattern the person added for something of theirs, like a company token or an internal host name; treat a match as a real secret. If it's a real secret, remove it from the files, then submit again; EO Mini leaves the commit that held it out of what it pushes. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
                     .to_string(),
             );
             for c in v["checks"].as_array().into_iter().flatten() {

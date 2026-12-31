@@ -402,6 +402,64 @@ fn a_repository_without_eom_keeps_its_pr_labels_in_the_registry() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_its_pr_assignees_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Assign", "description": "Assignees", "key_prefix": "ASG", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |extra: Value| {
+        let mut v = json!({
+            "project": "Assign", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "add the web client"
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let e = refused(
+        &mut c,
+        "repo_add",
+        add(json!({ "pr_assignees": ["acme/web-team"] })),
+    );
+    assert!(e.contains("pr_assignees"), "{e}");
+    ok(&mut c, "repo_add", add(json!({})));
+    ok(&mut c, "project_use", json!({ "project": "Assign" }));
+    let shown = |c: &mut Client| {
+        ok(c, "project_read", json!({}))["repos"][0]["pr_assignees"]["value"].clone()
+    };
+    assert_eq!(shown(&mut c), json!(["@me"]), "the person when not set");
+    for (given, kept) in [
+        (json!(["@me", "@jane.doe"]), json!(["@me", "jane.doe"])),
+        (json!([]), json!([])),
+    ] {
+        ok(
+            &mut c,
+            "repo_update",
+            json!({ "repo": "web", "quote": "assign them so", "pr_assignees": given }),
+        );
+        assert_eq!(shown(&mut c), kept);
+    }
+
+    // On the command line `none` is nobody and "" clears it; a change to
+    // something else leaves it.
+    let mut change = |args: &[&str], want: Value| {
+        let out = eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(shown(&mut c), want, "{args:?}");
+    };
+    change(&["--pr-assignees", "sam, @me"], json!(["sam", "@me"]));
+    change(&["--reviewers", "none"], json!(["sam", "@me"]));
+    change(&["--pr-assignees", "none"], json!([]));
+    change(&["--pr-assignees", ""], json!(["@me"]));
+}
+
+#[test]
 fn a_repository_without_eom_keeps_whose_comments_count_in_the_registry() {
     let parent = tempfile::tempdir().unwrap();
     let host = Host::start();
@@ -567,4 +625,63 @@ fn the_same_changes_from_a_terminal() {
         "{}",
         text(&out)
     );
+}
+
+#[test]
+fn secret_patterns_are_kept_on_this_computer_with_or_without_eom() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Scans", "description": "Scans", "key_prefix": "SCN", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |pattern: &str| {
+        json!({
+            "project": "Scans", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "watch for our tokens", "secret_patterns": { "acme-token": pattern }
+        })
+    };
+    let e = refused(&mut c, "repo_add", add("acme_["));
+    assert!(e.contains("isn't a regular expression"), "{e}");
+    ok(&mut c, "repo_add", add("acme_[a-z0-9]{16}"));
+    ok(&mut c, "project_use", json!({ "project": "Scans" }));
+    let mut shown = || ok(&mut c, "project_read", json!({}))["repos"][0]["secret_patterns"].clone();
+    assert_eq!(
+        shown(),
+        json!({ "file": null, "this_computer": { "acme-token": "acme_[a-z0-9]{16}" } })
+    );
+
+    // One changes without the others; NAME= takes it out.
+    let change = |args: &[&str]| eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+    let good = |args: &[&str]| {
+        let out = change(args);
+        assert!(out.status.success(), "{}", text(&out));
+    };
+    good(&["--secret-pattern", "host=[a-z]+[.]corp[.]example"]);
+    good(&["--reviewers", "none"]);
+    assert_eq!(shown()["this_computer"].as_object().unwrap().len(), 2);
+    let out = change(&["--secret-pattern", "wide=.+"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("ordinary text"), "{}", text(&out));
+    good(&["--secret-pattern", "acme-token="]);
+    let host_only = json!({ "host": "[a-z]+[.]corp[.]example" });
+    assert_eq!(shown()["this_computer"], host_only);
+
+    // With a settings file, that file's patterns and these stand side by
+    // side, and these can still be changed here.
+    std::fs::create_dir_all(web.dir.join("eom")).unwrap();
+    std::fs::write(
+        web.dir.join("eom/repo.yaml"),
+        "base_branch: main\nsecret_patterns:\n  other: 'other_[0-9]{8}'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        shown(),
+        json!({ "file": { "other": "other_[0-9]{8}" }, "this_computer": host_only })
+    );
+    good(&["--secret-pattern", "host="]);
+    assert_eq!(shown()["this_computer"], json!({}));
 }
