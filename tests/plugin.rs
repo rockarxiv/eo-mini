@@ -654,6 +654,7 @@ fn the_projects_skill_matches_in_both_agents_and_names_only_real_tools_and_comma
         "ask_before_push",
         "act_on_comments_from",
         "pr_labels",
+        "pr_assignees",
         "test_profiles",
     ];
     for span in body.split('`').skip(1).step_by(2) {

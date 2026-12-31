@@ -296,6 +296,8 @@ pub struct Pr {
     pub body: String,
     /// The labels on it, by name.
     pub labels: Vec<String>,
+    /// The people assigned to it, by username.
+    pub assignees: Vec<String>,
 }
 
 /// A pull request to open.
@@ -405,6 +407,14 @@ pub trait Forge {
     /// Puts labels the repository has on a PR `create_pr` opened, where
     /// `create_pr` couldn't; answers the labels on the PR.
     fn label_new_pr(&self, pr: &Pr, labels: &[String]) -> Result<Vec<String>>;
+
+    /// The username of somebody who can be assigned a PR here; `None` when
+    /// there is no such account or it has no access.
+    fn find_assignee(&self, name: &str) -> Result<Option<String>>;
+
+    /// Assigns a PR `create_pr` opened to these people besides whom it has;
+    /// answers everyone assigned to it.
+    fn assign_new_pr(&self, pr: &Pr, people: &[String]) -> Result<Vec<String>>;
 
     /// Moves an open PR to another base branch.
     fn set_base(&self, number: i64, base: &str) -> Result<Pr>;

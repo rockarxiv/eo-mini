@@ -178,6 +178,8 @@ def view(st, mr):
         "labels": mr.get("labels", []),
         "reviewers": [{"id": i, "username": next((u for u, v in st["users"].items() if v == i), "")}
                       for i in mr.get("reviewer_ids", [])],
+        "assignees": [{"id": i, "username": next((u for u, v in st["users"].items() if v == i), "")}
+                      for i in mr.get("assignee_ids", [])],
     }
 
 
@@ -244,6 +246,11 @@ def project_api(st, method, rest, query, fields):
                 mr["state"] = "opened"
             if "reviewer_ids[]" in query:
                 mr["reviewer_ids"] = [int(i) for i in query["reviewer_ids[]"]]
+            if "assignee_ids[]" in query:
+                # GitLab says nothing about whom it doesn't assign, and on
+                # GitLab Free it keeps the first.
+                ids = [int(i) for i in query["assignee_ids[]"]]
+                mr["assignee_ids"] = ids[:st.get("assignee_limit", len(ids))]
             return view(st, mr)
         if sub == ["discussions"]:
             return page([d for d in st.get("discussions", []) if d["mr"] == mr["iid"]], query)

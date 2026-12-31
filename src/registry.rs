@@ -168,6 +168,11 @@ pub struct RepoSettings {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Whom `publish` assigns the pull requests it opens to: `@me`, the
+    /// account it opens them with, when not set, and nobody when empty
+    /// (`crate::pr_assignees`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_assignees: Option<Vec<String>>,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -819,6 +824,10 @@ pub struct RepoChanges {
     /// The whole list; an empty one clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_labels: Option<Vec<String>>,
+    /// `Some(Some(list))` sets the assignees (an empty list for nobody);
+    /// `Some(None)` clears the setting, which means `@me` again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_assignees: Option<Option<Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -859,6 +868,9 @@ impl RepoChanges {
         }
         if self.pr_labels.is_some() {
             v.push("pr_labels");
+        }
+        if self.pr_assignees.is_some() {
+            v.push("pr_assignees");
         }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
@@ -1082,6 +1094,9 @@ impl Registry {
         }
         if let Some(v) = &c.pr_labels {
             row.settings.pr_labels = v.clone();
+        }
+        if let Some(v) = &c.pr_assignees {
+            row.settings.pr_assignees = v.clone();
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

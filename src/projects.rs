@@ -199,34 +199,37 @@ fn read_repo(row: &RepoRow) -> Value {
             .and_then(|s| crate::project::ProjectConfig::parse(&s).ok())
     });
     let s = &row.settings;
-    let (github, base, pipeline, test, setup, profiles, pr_title, act_on, labels) = match &config {
-        Some(c) => (
-            json!(c.github_repo.clone().or(row.github_repo.clone())),
-            json!(c.base_branch),
-            json!(c.default_pipeline),
-            json!(c.test_cmd),
-            json!(c.setup_cmd),
-            json!(c.test_profiles),
-            json!(c.pr_title),
-            json!(c.act_on_comments_from),
-            json!(c.pr_labels),
-        ),
-        None => (
-            json!(row.github_repo),
-            json!(row.base_branch),
-            json!(
-                s.default_pipeline
-                    .clone()
-                    .unwrap_or_else(|| "delivery".to_string())
+    let (github, base, pipeline, test, setup, profiles, pr_title, act_on, labels, assignees) =
+        match &config {
+            Some(c) => (
+                json!(c.github_repo.clone().or(row.github_repo.clone())),
+                json!(c.base_branch),
+                json!(c.default_pipeline),
+                json!(c.test_cmd),
+                json!(c.setup_cmd),
+                json!(c.test_profiles),
+                json!(c.pr_title),
+                json!(c.act_on_comments_from),
+                json!(c.pr_labels),
+                json!(crate::pr_assignees::wanted(c.pr_assignees.as_deref())),
             ),
-            json!(s.test_cmd),
-            json!(s.setup_cmd),
-            json!(s.test_profiles),
-            json!(s.pr_title),
-            json!(s.act_on_comments_from),
-            json!(s.pr_labels),
-        ),
-    };
+            None => (
+                json!(row.github_repo),
+                json!(row.base_branch),
+                json!(
+                    s.default_pipeline
+                        .clone()
+                        .unwrap_or_else(|| "delivery".to_string())
+                ),
+                json!(s.test_cmd),
+                json!(s.setup_cmd),
+                json!(s.test_profiles),
+                json!(s.pr_title),
+                json!(s.act_on_comments_from),
+                json!(s.pr_labels),
+                json!(crate::pr_assignees::wanted(s.pr_assignees.as_deref())),
+            ),
+        };
     let f = config.is_some();
     let mut problems = Vec::new();
     if let Some(check) = crate::doctor::repo_problem(row, &row.name) {
@@ -256,6 +259,7 @@ fn read_repo(row: &RepoRow) -> Value {
         "pr_title": setting(pr_title, f),
         "act_on_comments_from": setting(act_on, f),
         "pr_labels": setting(labels, f),
+        "pr_assignees": setting(assignees, f),
         "pipelines": pipelines(row, f),
         "problems": problems,
     });

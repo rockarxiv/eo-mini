@@ -309,3 +309,28 @@ fn the_doctor_names_pr_labels_the_repository_does_not_have() {
     );
     assert!(has(&checks, "warn", "`typpo`"), "{checks:#?}");
 }
+
+#[test]
+fn the_doctor_says_who_new_pull_requests_are_assigned_to() {
+    let repo = shipped("assignees", &[]);
+    let gh = common::github::Github::attach(&repo);
+    let update = |args: &[&str]| {
+        let out = eom(&repo.dir, &[&["repo", "update", "app"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        doctor(&repo.dir)
+    };
+    let checks = update(&["--github-repo", common::github::SLUG]);
+    assert!(
+        has(&checks, "ok", "pull requests are assigned to me"),
+        "{checks:#?}"
+    );
+    gh.set("collaborators", serde_json::json!(["sam"]));
+    let checks = update(&["--pr-assignees", "sam, typpo"]);
+    assert!(
+        has(&checks, "ok", "pull requests are assigned to sam"),
+        "{checks:#?}"
+    );
+    assert!(has(&checks, "warn", "`typpo`"), "{checks:#?}");
+    let checks = update(&["--pr-assignees", "none"]);
+    assert!(!has(&checks, "ok", "are assigned to"), "{checks:#?}");
+}

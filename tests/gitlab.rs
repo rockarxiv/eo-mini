@@ -137,7 +137,7 @@ fn a_merge_request_opens_with_its_labels_already_on() {
     // They went on as the MR opened, so its first pipeline sees them.
     let calls = gl.load()["calls"].to_string();
     assert!(calls.contains("labels=automated,area/ui,type::a,type::b"));
-    assert!(!calls.contains("PUT"), "{calls}");
+    assert_eq!(calls.matches("labels=").count(), 1, "{calls}");
 
     // GitLab says nothing when the account may not set labels.
     gl.change(|st| st["labels_forbidden"] = json!(true));
@@ -151,6 +151,52 @@ fn a_merge_request_opens_with_its_labels_already_on() {
             .contains("may not be allowed to set labels"),
         "{event}"
     );
+}
+
+#[test]
+fn a_merge_request_is_assigned_to_those_the_project_has() {
+    let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
+        c.test_cmd = Some("sh test.sh".into());
+        c.forge = Some(gitlab::forge());
+        c.pr_assignees = Some(["@me", "ann", "sam", "typpo"].map(String::from).to_vec());
+    });
+    let gl = Gitlab::attach(&repo);
+    // Sam has an account there, but nothing to do with the project.
+    gl.change(|st| {
+        st["users"] = json!({ "me": 100, "ann": 7, "sam": 8 });
+        st["members"] = json!({ "7": gitlab::REPORTER });
+    });
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = to_watch(&engine, &driver, &repo);
+    let opened = |key: &str| {
+        events(&engine, key)
+            .into_iter()
+            .find(|(k, _)| k == "pr_opened")
+            .unwrap()
+            .1
+    };
+    let off = |event: &Value| -> Vec<String> {
+        event["assignees_left_off"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["assignee"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(gl.mr(1)["assignee_ids"], json!([100, 7]));
+    let event = opened(&key);
+    assert_eq!(event["assignees"], json!(["me", "ann"]), "{event}");
+    assert_eq!(off(&event), ["sam", "typpo"], "{event}");
+
+    // GitLab Free keeps one, and says nothing about the rest.
+    gl.change(|st| st["assignee_limit"] = json!(1));
+    let key = to_watch(&engine, &driver, &repo);
+    assert_eq!(gl.mr(2)["assignee_ids"], json!([100]));
+    let event = opened(&key);
+    assert_eq!(event["assignees"], json!(["me"]), "{event}");
+    assert_eq!(off(&event), ["sam", "typpo", "ann"], "{event}");
+    assert!(event.to_string().contains("one on GitLab Free"), "{event}");
 }
 
 #[test]

@@ -38,6 +38,7 @@ pub mod paths;
 pub mod pause;
 pub mod pipeline;
 pub mod poll;
+pub mod pr_assignees;
 pub mod pr_description;
 pub mod pr_labels;
 pub mod pr_template;

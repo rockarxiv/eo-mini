@@ -802,6 +802,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: labels EO Mini puts on each pull request it opens, as the person said, like ["automated"]. Only labels the repository already has: EO Mini creates none.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// For a repository without eom/: whom EO Mini assigns each pull request it opens to, as the person said: GitHub or GitLab usernames, not teams or apps; [] for nobody. Unset, it's the person: the account gh or glab is signed in as, which a list can name as "@me", as in ["@me", "jane.doe"].
+    #[serde(default)]
+    pub pr_assignees: Option<Vec<String>>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -852,6 +855,9 @@ pub struct RepoUpdateParams {
     /// Labels for the pull requests EO Mini opens, as in repo_add. Give the whole list, with the labels that stay; [] clears it.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Whom EO Mini assigns the pull requests it opens to, as in repo_add. Give the whole list, with the names that stay; ["@me"] is the person again, [] nobody.
+    #[serde(default)]
+    pub pr_assignees: Option<Vec<String>>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -2250,6 +2256,10 @@ impl Server {
                             .transpose()?
                             .unwrap_or_default(),
                         pr_labels: crate::pr_labels::list(&p.pr_labels.unwrap_or_default())?,
+                        pr_assignees: p
+                            .pr_assignees
+                            .map(|l| crate::pr_assignees::list(&l))
+                            .transpose()?,
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2310,6 +2320,10 @@ impl Server {
                     pr_labels: p
                         .pr_labels
                         .map(|l| crate::pr_labels::list(&l))
+                        .transpose()?,
+                    pr_assignees: p
+                        .pr_assignees
+                        .map(|l| crate::pr_assignees::list(&l).map(Some))
                         .transpose()?,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,

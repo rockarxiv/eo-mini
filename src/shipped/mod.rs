@@ -156,6 +156,10 @@ pub struct RemoteInput {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// For `publish`: whom to assign a pull request it opens to
+    /// (`crate::pr_assignees`). Empty from an older `eom`: nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_assignees: Vec<String>,
     /// The title for a new pull request: the item's outside ticket, or else
     /// its key, then its title (`pr_description::title`). Empty from an
     /// older `eom`: the item's title alone.

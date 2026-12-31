@@ -19,6 +19,8 @@
 //! - Labels go on with the MR, so a pipeline that looks at them sees them
 //!   from the start. GitLab drops them without a word when the account may
 //!   not set them; its answer lists the ones the MR has.
+//! - Assignees are people only, and on GitLab Free an MR has one. GitLab
+//!   drops the ones it can't assign without a word, too.
 //! - Someone can push when they're a member with Developer access or more.
 //!
 //! Every value from EO Mini (a branch name, a title, a body) goes to `glab`
@@ -152,15 +154,43 @@ impl Glab {
         Ok(all)
     }
 
-    /// A user's numeric id, by username.
-    fn user_id(&self, username: &str) -> Result<i64> {
+    /// A user's numeric id, by username; `None` when there's no such user.
+    fn find_user(&self, username: &str) -> Result<Option<i64>> {
         plain_name("GitLab username", username)?;
         let found = self.api(&[&format!("users?username={username}")])?;
-        found
+        Ok(found
             .as_array()
             .and_then(|a| a.first())
-            .and_then(|u| u["id"].as_i64())
+            .and_then(|u| u["id"].as_i64()))
+    }
+
+    fn user_id(&self, username: &str) -> Result<i64> {
+        self.find_user(username)?
             .with_context(|| format!("GitLab has no user {username}"))
+    }
+
+    /// Adds these people to the ones an MR's `field` (`reviewers`,
+    /// `assignees`) has: GitLab takes the whole list, by id, as `param`.
+    fn add_people(&self, number: i64, field: &str, param: &str, people: &[String]) -> Result<Pr> {
+        let v = self.api(&[&self.mr(number, "")])?;
+        let mut ids: Vec<i64> = v[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        for p in people {
+            let id = self.user_id(p)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let query = ids
+            .iter()
+            .map(|id| format!("{param}[]={id}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.put(number, &query, &[])
     }
 
     fn put(&self, number: i64, query: &str, fields: &[String]) -> Result<Pr> {
@@ -275,6 +305,26 @@ impl Forge for Glab {
         Ok(pr.labels.clone())
     }
 
+    /// Members only, their groups' included: anybody else is most likely a
+    /// typo, and would hear of the MR where the project is public.
+    fn find_assignee(&self, name: &str) -> Result<Option<String>> {
+        let Some(id) = self.find_user(name)? else {
+            return Ok(None);
+        };
+        match self.api(&[&self.path(&format!("members/all/{id}"))]) {
+            Ok(_) => Ok(Some(name.to_string())),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A quick action in the description may have assigned somebody
+    /// already; they stay.
+    fn assign_new_pr(&self, pr: &Pr, people: &[String]) -> Result<Vec<String>> {
+        let pr = self.add_people(pr.number, "assignees", "assignee_ids", people)?;
+        Ok(pr.assignees)
+    }
+
     fn set_base(&self, number: i64, base: &str) -> Result<Pr> {
         self.put(number, "", &[format!("target_branch={base}")])
     }
@@ -301,25 +351,7 @@ impl Forge for Glab {
                 "GitLab can't ask a group ({group}) to review a merge request; name its people instead"
             );
         }
-        let v = self.api(&[&self.mr(number, "")])?;
-        let mut ids: Vec<i64> = v["reviewers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r["id"].as_i64())
-            .collect();
-        for p in people {
-            let id = self.user_id(p)?;
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        let query = ids
-            .iter()
-            .map(|id| format!("reviewer_ids[]={id}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        self.put(number, &query, &[])?;
+        self.add_people(number, "reviewers", "reviewer_ids", people)?;
         Ok(())
     }
 
@@ -413,6 +445,12 @@ pub fn parse_mr(v: Value) -> Result<Pr> {
             .into_iter()
             .flatten()
             .filter_map(|l| l.as_str().map(str::to_string))
+            .collect(),
+        assignees: v["assignees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| u["username"].as_str().map(str::to_string))
             .collect(),
         mergeable_state: (!merged).then(|| if conflict { "dirty" } else { "clean" }.to_string()),
     })

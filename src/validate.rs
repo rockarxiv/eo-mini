@@ -1302,6 +1302,9 @@ pub fn validate_settings(
             out.error(None, "pr-labels", why);
         }
     }
+    for why in crate::pr_assignees::problems(c.pr_assignees.as_deref().unwrap_or_default()) {
+        out.error(None, "pr-assignees", why);
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

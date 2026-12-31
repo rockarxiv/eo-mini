@@ -306,6 +306,19 @@ fn a_repository_without_eom_labels_its_own_pull_requests() {
 }
 
 #[test]
+fn a_repository_without_eom_assigns_its_own_pull_requests() {
+    let (api, _gh_api, web, gh_web) = two_repos(&["--pr-assignees", "sam"]);
+    gh_web.set("collaborators", json!(["sam"]));
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+    let b = engine
+        .create_item(&new_item(&driver, "Show the greeting", Some("web")))
+        .unwrap();
+    to_watch(&engine, &driver, &web, &b.key, "greeting.html", None);
+    assert_eq!(gh_web.pr(1)["assignees"], json!(["sam"]));
+}
+
+#[test]
 fn reviewers_set_up_front_are_asked_for_without_a_question() {
     let (api, _gh_api, web, gh_web) = two_repos(&[]);
     // "me" opens the pull requests, so GitHub would refuse to ask them.

@@ -1948,6 +1948,7 @@ impl Engine {
             },
             act_on_comments_from: config.act_on_comments_from.clone(),
             pr_labels: config.pr_labels.clone(),
+            pr_assignees: crate::pr_assignees::wanted(config.pr_assignees.as_deref()),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
@@ -4381,7 +4382,12 @@ impl Engine {
                 }
                 if opened {
                     let mut data = json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] });
-                    for k in ["labels", "labels_left_off"] {
+                    for k in [
+                        "labels",
+                        "labels_left_off",
+                        "assignees",
+                        "assignees_left_off",
+                    ] {
                         if !entry[k].is_null() {
                             data[k] = entry[k].clone();
                         }
