@@ -325,7 +325,8 @@ fn a_script_stopped_by_a_signal_is_failed_and_says_so() {
 }
 
 /// Everything a timed-out script started stops with it, before its item
-/// moves on, so nothing it left behind races the cleanup.
+/// moves on, so nothing it left behind races the cleanup. On macOS this is
+/// also where a runner could be hung up by its script's own processes.
 #[cfg(unix)]
 #[test]
 fn a_timed_out_script_is_stopped_with_everything_it_started() {
@@ -345,6 +346,90 @@ fn a_timed_out_script_is_stopped_with_everything_it_started() {
             .unwrap();
         assert!(!eom::proc::alive(pid, None), "{file}: {pid} still runs");
     }
+}
+
+/// `LINTED` without a worktree: its first job is the script's, run in the
+/// repository.
+#[cfg(unix)]
+const LINT_FIRST: &str = "name: Linted
+steps:
+  - id: lint
+    kind: script
+    run: lint
+    routes: { clean: done, dirty: done, failed: needs-attention }
+  - id: needs-attention
+    kind: person
+    results: [retry, abandon]
+    routes: { retry: $return, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+";
+
+/// Freezes one of its own processes, says so, and runs into its time limit.
+/// It ignores a hang-up itself, so only its runner's end could cut it short.
+#[cfg(unix)]
+const FROZEN: &str = "#!/bin/sh
+trap '' HUP
+sleep 600 &
+until ps -o stat= -p $! | grep -q T; do kill -STOP $!; sleep 0.1; done
+touch .frozen
+sleep 600
+";
+
+/// Not a test of its own: in a process of its own it creates the item for
+/// `a_runner_outlives_the_process_that_started_it`, which starts the item's
+/// script job, and ends once that script has frozen a process.
+#[cfg(unix)]
+#[test]
+fn starts_a_job_and_goes() {
+    let Some(dir) = std::env::var_os("EOM_TEST_STARTS_A_JOB_IN") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let eom::project::Found::Project(project) = eom::project::Project::find(&dir) else {
+        panic!("not a project");
+    };
+    let engine = eom::engine::Engine::open(*project, eom_bin()).unwrap();
+    engine.create_item(&item("Lint it")).unwrap();
+    eventually("the script to freeze a process", || {
+        dir.join(".frozen").exists()
+    });
+}
+
+/// Stopping a script at its time limit freezes its processes, which are in
+/// the runner's process group. When the process that started the runner ends
+/// just then, the system hangs that group up (SIGHUP), and that must not end
+/// the runner before it has recorded the timeout. Here the script does the
+/// freezing, so it doesn't hang on the moment.
+#[cfg(unix)]
+#[test]
+fn a_runner_outlives_the_process_that_started_it() {
+    let repo = Repo::new(&[]);
+    write(&repo, "eom/pipelines/linted.yaml", LINT_FIRST);
+    write(
+        &repo,
+        "eom/scripts/lint.yaml",
+        "results: [clean, dirty]\ntime_limit: 4s\n",
+    );
+    write(&repo, "eom/scripts/lint", FROZEN);
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "lint"]);
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "starts_a_job_and_goes", "--nocapture"])
+        .env("EOM_TEST_STARTS_A_JOB_IN", &repo.dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    let engine = repo.engine();
+    wait_for_step(&engine, "APP-1", "needs-attention");
+    let f = finished(&engine, "APP-1");
+    assert_eq!(f["cause"], "timeout", "{f}");
 }
 
 /// Reads the token from the input and answers with it in its comment.
