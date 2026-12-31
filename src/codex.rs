@@ -203,6 +203,20 @@ pub fn agents_installed(top: &Path) -> bool {
         || agent_files().all(|(n, _)| home.join(n).is_file())
 }
 
+/// The `model_reasoning_effort` the agent file Codex finds for `agent`
+/// fixes, if any: the repository's at `top`, else the user's own. Codex lets
+/// it win over the effort of the spawn call. EO Mini's files name none, but
+/// those of 0.5.0 and older fixed `medium`, and a person can edit
+/// theirs.
+pub fn fixed_effort(top: &Path, agent: &str) -> Option<String> {
+    let file = format!("{agent}.toml");
+    let text = [top.join(".codex/agents"), user_agents_dir()]
+        .iter()
+        .find_map(|dir| fs::read_to_string(dir.join(&file)).ok())?;
+    let doc = text.parse::<DocumentMut>().ok()?;
+    Some(doc.get("model_reasoning_effort")?.as_str()?.to_string())
+}
+
 /// EO Mini's agent files in the user's own Codex folder that are missing,
 /// and those that differ from what this eom ships, by file name.
 pub fn user_agents() -> (Vec<String>, Vec<String>) {
@@ -855,6 +869,10 @@ mod tests {
                 assert!(
                     doc.get("model").is_none(),
                     "{rel}: a pinned model would override the person's"
+                );
+                assert!(
+                    doc.get("model_reasoning_effort").is_none(),
+                    "{rel}: a pinned effort would override the person's"
                 );
             }
         }

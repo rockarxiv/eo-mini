@@ -1,13 +1,15 @@
 ---
 name: eom-setup
-description: Set up EO Mini beyond one repository: which model each worker runs on, a project with several repositories, letting Codex edit the project's worktree folder, and the scheduled tick that picks up pull request reviews and finished checks every 10 minutes with no chat open. Use only when the person asks for one of these.
+description: Set up EO Mini beyond one repository: which model each worker runs on and how hard it thinks, a project with several repositories, letting Codex edit the project's worktree folder, and the scheduled tick that picks up pull request reviews and finished checks every 10 minutes with no chat open. Use only when the person asks for one of these.
 ---
 
 # Setting up EO Mini
 
-## Which model each worker runs on
+## Which model each worker runs on, and how hard it thinks
 
 EO Mini's agent files name no model, so each worker runs on this chat's own model unless the person chose one for its role. Ask the person, one role at a time (implementer, reviewer, planner), which model it should run on, with "the same as my session" first, then the models Codex offers. Record a choice with `agent_model_set` (the role, the model as Codex spells it, `host` codex, and their words as `quote`); leave the roles that stay on the session's model unset. `agent_models` lists the choices. From a terminal, `eom models set <role> <model> --host codex` does the same. The choices are kept for this user in EO Mini's registry, never in the repository.
+
+They name no effort either, so each worker thinks as hard as this chat does, or, where a model was chosen for its role, at that model's own default. Say so once, and offer to set it per role: a reviewer at `high`, say, or a planner at `low`. Record a choice with `agent_effort_set` (the role, the effort, `host` codex, and their words as `quote`), or `eom effort set <role> <effort> --host codex` from a terminal. It works with or without a model for the role. Codex refuses an effort the worker's model doesn't have; the worker then runs without it, and the chat that spawned it says so.
 
 ## A project with several repositories
 
@@ -36,7 +38,7 @@ EO Mini can't wake a Codex chat. Instead, a scheduled task in the Codex app chec
 1. Check that EO Mini is set up here: call `project_status`. If it says EO Mini isn't set up, stop and tell the person to run `eom init` first, and to set Codex up if it isn't: EO Mini's Codex plugin with `eom install --agent codex --user` once, or `eom install --agent codex` in this repository.
 2. Tell the person what the task does and what it costs, and ask for their go-ahead. Say it in your own words, with these facts:
    - It runs every 10 minutes while the Codex app is open and the computer is awake, in this local project (not a new worktree).
-   - Each run is a short chat on a cheap model, even when there's nothing to do; when there is work, its workers run on their own models as usual.
+   - Each run is a short chat on a cheap model, even when there's nothing to do; when there is work, a worker runs on the model and the effort chosen for its role (above), and on this task's own cheap model and low effort where none was chosen. If any role has none, offer to choose them before you create the task.
    - It never asks questions. A decision EO Mini needs shows up at the end of a run's reply, with the `eom decide` command to answer it. If it's still unanswered, a later run shows it again (an hour later, then less often, at most once a day).
    - They can pause or delete it in the app's Scheduled view at any time.
 3. Create it only on their yes.

@@ -156,7 +156,7 @@ fn the_plugin_files_agree_with_each_other_and_the_binary() {
 }
 
 #[test]
-fn the_agents_name_only_real_tools_and_no_model() {
+fn the_agents_name_only_real_tools_no_model_and_no_effort() {
     let repo = Repo::new(&[]);
     let mut c = Client::start(&repo.dir);
     let tools: Vec<String> = c
@@ -169,8 +169,10 @@ fn the_agents_name_only_real_tools_and_no_model() {
         let name = agent.strip_prefix("eom:").unwrap();
         let (fm, body) = front_matter(&plugin_dir().join(format!("agents/{name}.md")));
         assert_eq!(fm["name"].as_str(), Some(name));
-        // The person picks a model per role (`eom models`); `next` passes it.
+        // The person picks a model and an effort per role (`eom models`, `eom
+        // effort`); `next` passes them.
         assert!(fm["model"].is_null(), "{name} names no model");
+        assert!(fm["effort"].is_null(), "{name} names no effort");
         // The project's CLAUDE.md and the host's memory reach the worker.
         assert!(fm["omitClaudeMd"].is_null(), "{name}");
         let listed: Vec<&str> = fm["tools"].as_str().unwrap().split(", ").collect();

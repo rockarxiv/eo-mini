@@ -21,6 +21,7 @@ fn tools_and_their_annotations() {
         names,
         [
             "agent_decide",
+            "agent_effort_set",
             "agent_model_set",
             "agent_models",
             "ask",
@@ -88,6 +89,7 @@ fn tools_and_their_annotations() {
         "repo_add",
         "repo_update",
         "repo_remove",
+        "agent_effort_set",
         "agent_model_set",
         "branch_prefix_set",
     ] {
@@ -139,6 +141,7 @@ fn outside_a_project_only_the_project_tools_are_offered() {
     assert_eq!(
         names,
         [
+            "agent_effort_set",
             "agent_model_set",
             "agent_models",
             "branch_prefix_set",

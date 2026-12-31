@@ -678,6 +678,7 @@ const WITHOUT_PROJECT: &[&str] = &[
     "repo_remove",
     "agent_models",
     "agent_model_set",
+    "agent_effort_set",
     "branch_prefix_set",
     "guide",
 ];
@@ -738,6 +739,19 @@ pub struct AgentModelSetParams {
     pub role: String,
     /// The model as this host spells it, or "session" for the session's own model.
     pub model: String,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+    /// "claude" or "codex". Defaults to this session's host.
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentEffortSetParams {
+    /// The role, like implementer, reviewer or planner.
+    pub role: String,
+    /// How hard the worker thinks, as this host names it: low, medium, high, xhigh or max, and on Codex also none, minimal, ultra or persistent, as far as the worker's model has it. "default" chooses none.
+    pub effort: String,
     /// The person's own words asking for it, quoted exactly.
     pub quote: String,
     /// "claude" or "codex". Defaults to this session's host.
@@ -1285,6 +1299,21 @@ impl Server {
             .started_by_plugin(self.plugin)
             .with_plugin(self.plugin_installed)
             .with_codex_agents(self.place().codex_agents)
+    }
+
+    /// The host a model or an effort is chosen for: the one `named`, or this
+    /// session's.
+    fn chosen_host(&self, named: Option<&str>) -> anyhow::Result<&'static str> {
+        match named.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => crate::models::HOSTS
+                .iter()
+                .copied()
+                .find(|x| x.eq_ignore_ascii_case(h))
+                .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex")),
+            None => self.host().model_host().ok_or_else(|| {
+                anyhow::anyhow!("EO Mini can't tell which host this is; pass host: claude or codex")
+            }),
+        }
     }
 
     #[tool(
@@ -2366,7 +2395,7 @@ impl Server {
 
     #[tool(
         name = "agent_models",
-        description = "The model each agent role (implementer, reviewer, planner and any other) runs on, for Claude Code and for Codex. \"session\" means the session's own model.",
+        description = "The model each agent role (implementer, reviewer, planner and any other) runs on and the effort it thinks with, for Claude Code and for Codex. The model \"session\" means the session's own; the effort \"default\" means nobody chose one.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn agent_models(&self) -> Result<CallToolResult, McpError> {
@@ -2392,19 +2421,28 @@ impl Server {
         Parameters(p): Parameters<AgentModelSetParams>,
     ) -> Result<CallToolResult, McpError> {
         self.blocking(move |me| {
-            let host = match p.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                Some(h) => crate::models::HOSTS
-                    .iter()
-                    .copied()
-                    .find(|x| x.eq_ignore_ascii_case(h))
-                    .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex"))?,
-                None => me.host().model_host().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "EO Mini can't tell which host this is; pass host: claude or codex"
-                    )
-                })?,
-            };
+            let host = me.chosen_host(p.host.as_deref())?;
             crate::models::set(&[host], &p.role, &p.model, Some(&p.quote), Channel::Mcp)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "agent_effort_set",
+        description = "Chooses how hard a role's worker thinks (its reasoning effort), for this session's host unless host is given, on the person's yes, with their words as quote. \"default\" goes back to choosing none. The role's model stays as it is. The choice is the person's, kept outside any repository.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn agent_effort_set(
+        &self,
+        Parameters(p): Parameters<AgentEffortSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let host = me.chosen_host(p.host.as_deref())?;
+            crate::models::set_effort(&[host], &p.role, &p.effort, Some(&p.quote), Channel::Mcp)
         })
         .await
     }

@@ -2,7 +2,6 @@
 # `eom doctor` says when it differs from the one this eom ships.
 name = "eom_reviewer"
 description = "EO Mini's reviewer. Spawned by the eom-drive loop with an order token; reviews one verified commit of an EO Mini item. Not for general use."
-model_reasoning_effort = "medium"
 developer_instructions = """
 You are EO Mini's reviewer. You review one item's change, for the order whose token is in your prompt, and nothing else. EO Mini's tools are on the `eom` MCP server.
 

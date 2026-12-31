@@ -350,6 +350,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// How hard each agent role's worker thinks, per host: list it, or set it.
+    Effort {
+        #[command(subcommand)]
+        command: Option<EffortCommand>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The prefix of new items' branches (<prefix>/<KEY>, eom by default):
     /// show it, or set it for every project, one project or one repository.
     BranchPrefix {
@@ -763,6 +770,33 @@ enum ModelsCommand {
 }
 
 #[derive(Subcommand)]
+enum EffortCommand {
+    /// List the effort chosen for each role, with its model.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose how hard a role's worker thinks, as the host names the levels.
+    Set {
+        /// The role, like implementer, reviewer or planner.
+        role: String,
+        /// The effort: low, medium, high, xhigh or max (Codex has more), as
+        /// far as the worker's model has it; `default` to choose none.
+        effort: String,
+        /// Only for this host: claude or codex (default: both).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+    },
+    /// Go back to choosing no effort for a role.
+    Unset {
+        role: String,
+        /// Only for this host: claude or codex (default: both).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum BranchPrefixCommand {
     /// Set the prefix: for every project, or with --project for one
     /// project, or with --project and --repo for one repository.
@@ -941,24 +975,40 @@ fn print_json<T: serde::Serialize>(v: &T) {
     );
 }
 
-/// `eom models` for a person: one line per host and role.
+/// The hosts `--host` names: one, or both when it's left out.
+fn named_hosts(host: &Option<String>) -> anyhow::Result<Vec<&'static str>> {
+    let Some(h) = host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(eom::models::HOSTS.to_vec());
+    };
+    eom::models::HOSTS
+        .iter()
+        .copied()
+        .find(|x| x.eq_ignore_ascii_case(h))
+        .map(|x| vec![x])
+        .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex"))
+}
+
+/// `eom models` and `eom effort` for a person: one line per host and role.
 fn print_models(v: &serde_json::Value) {
     if let Some(hosts) = v["models"].as_object() {
         for (host, roles) in hosts {
-            let name = if host == "claude" {
-                "Claude Code"
-            } else {
-                "Codex"
-            };
-            println!("{name}:");
-            if let Some(roles) = roles.as_object() {
-                for (role, model) in roles {
-                    let m = model.as_str().unwrap_or_default();
-                    if m == eom::models::SESSION {
-                        println!("  {role}: the session's own model");
-                    } else {
-                        println!("  {role}: {m}");
-                    }
+            println!("{}:", eom::models::host_name(host));
+            // Either map can hold a role the other doesn't.
+            let efforts = v["efforts"][host].as_object();
+            let names: std::collections::BTreeSet<&String> = roles
+                .as_object()
+                .into_iter()
+                .chain(efforts)
+                .flat_map(|m| m.keys())
+                .collect();
+            for role in names {
+                let model = match roles[role].as_str() {
+                    None | Some(eom::models::SESSION) => "the session's own model",
+                    Some(m) => m,
+                };
+                match efforts.and_then(|e| e.get(role)?.as_str()) {
+                    None | Some(eom::models::DEFAULT_EFFORT) => println!("  {role}: {model}"),
+                    Some(e) => println!("  {role}: {model}, {e} effort"),
                 }
             }
         }
@@ -1230,7 +1280,7 @@ fn run() -> ExitCode {
                         }
                         println!("{}", commands::version_line());
                         println!(
-                            "Workers run on the session's own model unless you choose one per role: `eom models` lists them, `eom models set <role> <model>` sets one."
+                            "Workers run on the session's own model unless you choose one per role: `eom models` lists them, `eom models set <role> <model>` sets one. `eom effort set <role> <effort>` does the same for how hard each thinks."
                         );
                         let print_folder = |w: &Option<eom::codex::FolderLine>| {
                             if let Some(w) = w
@@ -2505,48 +2555,41 @@ fn run() -> ExitCode {
             }
         }
         Command::Models { command, json } => {
-            let hosts = |h: &Option<String>| -> Vec<&'static str> {
-                match h.as_deref().map(str::trim) {
-                    None | Some("") => eom::models::HOSTS.to_vec(),
-                    Some(h) => eom::models::HOSTS
-                        .iter()
-                        .copied()
-                        .filter(|x| x.eq_ignore_ascii_case(h))
-                        .collect(),
-                }
-            };
+            use eom::projects::Channel::Cli;
             let res = match &command {
                 None | Some(ModelsCommand::List { .. }) => eom::models::list(),
                 Some(ModelsCommand::Set { role, model, host }) => {
-                    let hs = hosts(host);
-                    if hs.is_empty() {
-                        Err(anyhow::anyhow!(
-                            "there's no host {}; use claude or codex",
-                            host.as_deref().unwrap_or_default()
-                        ))
-                    } else {
-                        eom::models::set(&hs, role, model, None, eom::projects::Channel::Cli)
-                    }
+                    named_hosts(host).and_then(|h| eom::models::set(&h, role, model, None, Cli))
                 }
-                Some(ModelsCommand::Unset { role, host }) => {
-                    let hs = hosts(host);
-                    if hs.is_empty() {
-                        Err(anyhow::anyhow!(
-                            "there's no host {}; use claude or codex",
-                            host.as_deref().unwrap_or_default()
-                        ))
-                    } else {
-                        eom::models::set(
-                            &hs,
-                            role,
-                            eom::models::SESSION,
-                            None,
-                            eom::projects::Channel::Cli,
-                        )
-                    }
-                }
+                Some(ModelsCommand::Unset { role, host }) => named_hosts(host)
+                    .and_then(|h| eom::models::set(&h, role, eom::models::SESSION, None, Cli)),
             };
             let json = json || matches!(command, Some(ModelsCommand::List { json: true }));
+            match res {
+                Ok(v) => {
+                    if json {
+                        print_json(&v);
+                    } else {
+                        print_models(&v);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Command::Effort { command, json } => {
+            use eom::models::{DEFAULT_EFFORT, set_effort};
+            use eom::projects::Channel::Cli;
+            let res = match &command {
+                None | Some(EffortCommand::List { .. }) => eom::models::list(),
+                Some(EffortCommand::Set { role, effort, host }) => {
+                    named_hosts(host).and_then(|h| set_effort(&h, role, effort, None, Cli))
+                }
+                Some(EffortCommand::Unset { role, host }) => {
+                    named_hosts(host).and_then(|h| set_effort(&h, role, DEFAULT_EFFORT, None, Cli))
+                }
+            };
+            let json = json || matches!(command, Some(EffortCommand::List { json: true }));
             match res {
                 Ok(v) => {
                     if json {
