@@ -1920,6 +1920,9 @@ impl Engine {
         let has_origin = ctx.repo.config("remote.origin.url").is_some();
         let forge = crate::shipped::forge::Remote::for_repo(&config, &ctx.repo);
         let github_repo = forge.as_ref().and_then(|f| f.github_repo());
+        let reviewers = self.reviewers_for(item)?;
+        let new_reviewers =
+            self.new_reviewers(item, &rules.pipeline(&item.pipeline)?, reviewers.as_ref())?;
         let agent_config: Vec<String> = {
             let mut stmt = self.conn().prepare(
                 "SELECT payload FROM entries WHERE item_id = ?1 AND payload LIKE '%agent_config%' ORDER BY id",
@@ -1949,9 +1952,6 @@ impl Engine {
             }
         }
         let targets = self.targets(item, &config.base_branch)?;
-        let reviewers = self.reviewers_for(item)?;
-        let new_reviewers =
-            self.new_reviewers(item, &rules.pipeline(&item.pipeline)?, reviewers.as_ref())?;
         Ok(RemoteInput {
             name: if has_origin {
                 "origin".into()
