@@ -44,6 +44,8 @@ If the setup fails there and the item didn't change a setup input, the item goes
 
 The `secret-scan` check looks at the lines an item adds. When it finds something that looks like a key, token or password, the item goes back to the worker with where it is (file and line) but not the value. A real secret should come out; the worker removes it from the files and submits again. The commit that held it stays in the worktree, but before the push `sync` rebuilds the item's unpushed commits as one commit from the current files, so the secret never reaches GitHub (the same goes for a large file that was taken out again). If it's a test fixture or an example, the worker leaves the commit alone and asks you. Answer `allow_finding` (`eom decide <ID> allow_finding`), and EO Mini checks the same commit again itself, with that finding allowed for this item only. To allow it for later items too, add `--for-future-items` (a separate yes); that writes its fingerprint to `eom/allowed-findings.yaml`, which counts once you commit it on the base branch.
 
+A finding named `own:…` comes from a pattern you added (`secret_patterns`), in the repository's `eom/` or on this computer; `project_read` shows both. If one keeps finding things that aren't secrets, make its pattern more exact: in `eom/`, or with `eom repo update <name> --secret-pattern NAME=REGEX`. "The secret scan can't run" means that a pattern can't be used: no commit passes its checks and nothing is pushed until it's fixed. `eom doctor` names it.
+
 `staged-files` refuses new or changed files over `verify.size_limit_mb` (5 MB unless set; lockfiles are exempt). Large data belongs outside the repository or in Git LFS; raise the limit in `eom/project.yaml` if this project really needs bigger files.
 
 ## Secrets for scripts
@@ -123,7 +125,7 @@ When the variable is missing, EO Mini looks for the agent itself before it runs 
 
 ## A pull request opened without a link to the other repository's
 
-`eom log <KEY>` says why, on the `pr_opened` line under `linked_prs_left_off`. The usual reasons: the other item had no pull request yet, its pull request was closed, or fewer people can read its repository than this one, so naming it here would give its name away. EO Mini doesn't change the description of an open pull request; add the link yourself if you want it there.
+`eom log <KEY>` says why, on the `pr_opened` line under `linked_prs_left_off`. The usual reasons: the other item had no pull request yet, its pull request was closed, fewer people can read its repository than this one, so naming it here would give its name away, or its address matches one of your `secret_patterns`. EO Mini doesn't change the description of an open pull request; add the link yourself if you want it there.
 
 ## `publish` found a secret or a large file
 

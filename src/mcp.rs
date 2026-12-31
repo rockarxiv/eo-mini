@@ -802,6 +802,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: labels EO Mini puts on each pull request it opens, as the person said, like ["automated"]. Only labels the repository already has: EO Mini creates none.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Regular expressions the secret scan looks for besides its built-in ones, by name, as the person asked, like {"acme-token": "acme_[a-z0-9]{32}"}: their company's token format, or internal host names. Describe what a secret looks like; never put a real one in. Kept on this computer, never in the repository, whether or not it has eom/; patterns everyone who works on the repository should have go under secret_patterns in its eom/ file, unless they give away what they guard.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -852,6 +855,9 @@ pub struct RepoUpdateParams {
     /// Labels for the pull requests EO Mini opens, as in repo_add. Give the whole list, with the labels that stay; [] clears it.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Secret patterns to add or change on this computer, by name, as in repo_add; "" removes that one. The others stay as they are. Works for a repository with eom/ too, beside the patterns its file has.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -2250,6 +2256,7 @@ impl Server {
                             .transpose()?
                             .unwrap_or_default(),
                         pr_labels: crate::pr_labels::list(&p.pr_labels.unwrap_or_default())?,
+                        secret_patterns: p.secret_patterns.unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2271,7 +2278,7 @@ impl Server {
 
     #[tool(
         name = "repo_update",
-        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file.",
+        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file; secret_patterns and reviewers are kept on this computer either way.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -2311,6 +2318,7 @@ impl Server {
                         .pr_labels
                         .map(|l| crate::pr_labels::list(&l))
                         .transpose()?,
+                    secret_patterns: p.secret_patterns,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {

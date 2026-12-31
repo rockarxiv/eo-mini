@@ -118,6 +118,9 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
         ));
     }
 
+    // Also when there's nothing to push: a pull request's description is
+    // scanned for the person's patterns too, before the job is queued.
+    let own = crate::secret_patterns::Compiled::new(&remote.secret_patterns)?;
     let to_push = remote_tip.as_deref() != Some(verified.as_str());
     let mut scanned = 0;
     if to_push {
@@ -211,7 +214,7 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
             let as_draft = version < 3;
             let links = match remote.remote() {
-                Some(here) => Links::look_up(&*gh, &here, &remote.linked_items),
+                Some(here) => Links::look_up(&*gh, &here, &remote.linked_items, &own),
                 None => Links::default(),
             };
             let body = pr_body(input, remote, &links, &marker_id, as_draft);
@@ -395,6 +398,7 @@ pub(super) fn scan_push(
         .unwrap_or(super::verify::DEFAULT_SIZE_LIMIT_MB)
         * 1024
         * 1024;
+    let own = crate::secret_patterns::Compiled::new(&remote.secret_patterns)?;
     let mut findings: Vec<crate::scan::Finding> = Vec::new();
     let mut large: Vec<Value> = Vec::new();
     let mut allowed: Vec<String> = Vec::new();
@@ -409,7 +413,7 @@ pub(super) fn scan_push(
             continue;
         };
         let changed = item_paths(repo, first, c, &parents, None)?;
-        for f in scan_item(repo, first, c, &parents, &changed)? {
+        for f in scan_item(repo, first, c, &parents, &changed, &own)? {
             if remote.allowed_findings.contains(&f.fingerprint) {
                 if !allowed.contains(&f.fingerprint) {
                     allowed.push(f.fingerprint.clone());

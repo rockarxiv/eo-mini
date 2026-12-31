@@ -1302,6 +1302,11 @@ pub fn validate_settings(
             out.error(None, "pr-labels", why);
         }
     }
+    for (name, pattern) in &c.secret_patterns {
+        if let Some(why) = crate::secret_patterns::problem(name, pattern) {
+            out.error(None, "secret-patterns", why);
+        }
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

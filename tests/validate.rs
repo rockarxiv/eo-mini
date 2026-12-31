@@ -624,6 +624,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         pr_title: None,
         act_on_comments_from: Vec::new(),
         pr_labels: Vec::new(),
+        secret_patterns: Default::default(),
         agents: Default::default(),
     };
     let f = check_with(&minimal(), &actions::builtin(), Some(&project));
@@ -929,6 +930,33 @@ fn pull_request_labels_are_a_list_of_names() {
     let f = check("[automated, \"bug, ui\"]").1;
     has_message(&f, "pr-labels", "bug, ui");
     assert_eq!(f.len(), 1, "{f:?}");
+}
+
+#[test]
+fn secret_patterns_are_named_regular_expressions() {
+    let check = |patterns: &str| {
+        validate::validate_project_config(
+            "repo.yaml",
+            &format!("base_branch: main\nsecret_patterns:\n{patterns}"),
+        )
+    };
+    let (c, f) =
+        check("  acme-token: 'acme_[a-z0-9]{32}'\n  internal-host: '(?i)\\.corp\\.example\\b'\n");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(
+        c.unwrap().secret_patterns["internal-host"],
+        r"(?i)\.corp\.example\b"
+    );
+    let f = check("  Acme: 'acme_[a-z0-9]{32}'\n  broken: '['\n  wide: '.*'\n").1;
+    has_message(&f, "secret-patterns", "`Acme`");
+    has_message(&f, "secret-patterns", "`broken`");
+    has_message(&f, "secret-patterns", "`wide`");
+    assert_eq!(f.len(), 3, "{f:?}");
+    // Not the last one of two, as a YAML reader would have it.
+    let f = check("  acme: 'one-[0-9]{8}'\n  acme: 'two-[0-9]{8}'\n").1;
+    has_message(&f, "project-parse", "`acme` twice");
+    // The setting with nothing under it.
+    assert!(check("").1.is_empty());
 }
 
 #[test]

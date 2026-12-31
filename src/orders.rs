@@ -2169,7 +2169,7 @@ impl Engine {
         // The repository's own pull request template, for the reviewer to
         // fill in with its approval (`pr_template`).
         if let Some(ask) = self.pr_template_ask(&item, &step, order.member.as_deref(), &action)? {
-            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item)?);
+            brief["pull_request_template"] = ask.brief_part(&self.recorded_work(&item, &ask.own)?);
             brief["instructions"] = json!(format!(
                 "{}\n\nWhen you approve, also fill in the repository's own {} template: this brief's `pull_request_template` has it and says how.",
                 instructions.trim_end(),
@@ -3097,7 +3097,7 @@ pub fn entry_text(entry: &Value, step: &str, attempt: i64, max: Option<u32>) -> 
                 ));
             }
             lines.push(
-                "If it's a real secret, remove it from the files, then submit again; EO Mini leaves the commit that held it out of what it pushes. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
+                "A rule that starts with `own:` is a pattern the person added for something of theirs, like a company token or an internal host name; treat a match as a real secret. If it's a real secret, remove it from the files, then submit again; EO Mini leaves the commit that held it out of what it pushes. If you think it isn't a secret (a test fixture, a documented example), don't change it: call ask and say why, so the person can allow it."
                     .to_string(),
             );
             for c in v["checks"].as_array().into_iter().flatten() {

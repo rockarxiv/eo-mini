@@ -185,6 +185,33 @@ fn a_public_repositorys_pr_never_names_a_private_one() {
 }
 
 #[test]
+fn an_address_one_of_the_persons_own_secret_patterns_matches_is_not_linked() {
+    let (api, _gh_api, web, gh_web) = two_repos();
+    let out = eom(
+        &api.dir,
+        &[
+            "repo",
+            "update",
+            "web",
+            "--secret-pattern",
+            r"internal-repo=acme/app\b",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let engine = api.engine();
+    let driver = Driver::start(&engine);
+    let a = file(&engine, &driver, "Add a greeting", "app", &[]);
+    let b = file(&engine, &driver, "Show the greeting", "web", &[&a]);
+    publish(&engine, &driver, &api, &a);
+    publish(&engine, &driver, &web, &b);
+    let pr = gh_web.pr(1).to_string();
+    assert!(!pr.contains(github::SLUG), "{pr}");
+    assert!(body(&gh_web, 1).starts_with("## What changed"));
+    let why = why(&engine, &b);
+    assert!(why.contains("secret scan flags"), "{why}");
+}
+
+#[test]
 fn a_pr_that_was_closed_or_isnt_there_is_not_linked() {
     let (api, gh_api, web, gh_web) = two_repos();
     let engine = api.engine();

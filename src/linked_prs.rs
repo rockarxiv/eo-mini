@@ -6,7 +6,8 @@
 //! `publish` asks the other repository's forge how its pull request stands
 //! and links one that is open or merged. A link shows the repository's name
 //! to everyone who can read the description, so one that fewer people can
-//! read than this one is never named there ([`may_name`]). What was left out
+//! read than this one is never named there ([`may_name`]), nor is one whose
+//! address the secret scan flags, `secret_patterns` included. What was left out
 //! is noted in the entry with why, and never holds the pull request up.
 //!
 //! The links are written as the pull request opens and not changed later.
@@ -14,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::secret_patterns::Compiled;
 use crate::shipped::forge::{Forge, Kind, Pr, Remote, Visibility};
 
 /// An item in another repository that this one waited for, as the store has
@@ -58,9 +60,14 @@ pub struct Links {
 
 impl Links {
     /// Looks each item's pull request up. Nothing here fails: one that
-    /// can't be linked is left off. `forge` is this repository's client and
-    /// `here` where it is.
-    pub fn look_up(forge: &dyn Forge, here: &Remote, items: &[LinkedItem]) -> Links {
+    /// can't be linked is left off. `forge` is this repository's client,
+    /// `here` where it is and `own` the person's own secret patterns.
+    pub fn look_up(
+        forge: &dyn Forge,
+        here: &Remote,
+        items: &[LinkedItem],
+        own: &Compiled,
+    ) -> Links {
         let mut out = Links::default();
         if items.is_empty() {
             return out;
@@ -69,6 +76,10 @@ impl Links {
         let ours = forge.visibility().unwrap_or(Visibility::Public);
         for item in items {
             match link(item, here, ours) {
+                Ok(l) if !crate::scan::scan_text(&l.url, own).is_empty() => out.left_off.push((
+                    item.key.clone(),
+                    "The secret scan flags its pull request's address, so this pull request doesn't show it.".into(),
+                )),
                 Ok(l) => {
                     if !out.shown.iter().any(|s| s.url == l.url) {
                         out.shown.push(l);

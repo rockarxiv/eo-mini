@@ -631,6 +631,12 @@ enum RepoCommand {
         /// Only labels the repository already has.
         #[arg(long, value_name = "LABELS")]
         pr_labels: Option<String>,
+        /// A regular expression the secret scan looks for besides its
+        /// built-in ones, as NAME=REGEX, like your company's token format:
+        /// acme-token='acme_[a-z0-9]{32}'. Repeatable. Kept on this
+        /// computer, never in the repository, whether or not it has eom/.
+        #[arg(long = "secret-pattern", value_name = "NAME=REGEX")]
+        secret_pattern: Vec<String>,
         /// The pipeline items use by default, for a repository without eom/.
         #[arg(long)]
         default_pipeline: Option<String>,
@@ -696,6 +702,12 @@ enum RepoCommand {
         /// has. Give the whole list; "" clears it.
         #[arg(long, value_name = "LABELS")]
         pr_labels: Option<String>,
+        /// Add or change a secret pattern kept on this computer, as
+        /// NAME=REGEX, like acme-token='acme_[a-z0-9]{32}'; NAME= removes
+        /// it. Repeatable; the others stay. Works for a repository with
+        /// eom/ too, beside the patterns its file has.
+        #[arg(long = "secret-pattern", value_name = "NAME=REGEX")]
+        secret_pattern: Vec<String>,
         /// Ask before each push (a repository without eom/ only).
         #[arg(long)]
         ask_before_push: Option<bool>,
@@ -1951,6 +1963,7 @@ fn run() -> ExitCode {
                     pr_title,
                     act_on_comments_from,
                     pr_labels,
+                    secret_pattern,
                     default_pipeline,
                     ask_before_push,
                     reviewers,
@@ -1982,6 +1995,10 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let secret_patterns = match eom::secret_patterns::parse_args(&secret_pattern) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
             let new = eom::registry::NewRepo {
                 name,
                 path: cwd.join(path),
@@ -1996,6 +2013,7 @@ fn run() -> ExitCode {
                     pr_title: pr_title.filter(|f| !f.trim().is_empty()),
                     act_on_comments_from: act_on_comments_from.unwrap_or_default(),
                     pr_labels: pr_labels.unwrap_or_default(),
+                    secret_patterns,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -2036,6 +2054,7 @@ fn run() -> ExitCode {
                     pr_title,
                     act_on_comments_from,
                     pr_labels,
+                    secret_pattern,
                     ask_before_push,
                     no_sandbox,
                     reviewers,
@@ -2069,6 +2088,10 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let secret_patterns = match eom::secret_patterns::parse_args(&secret_pattern) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
             let c = eom::registry::RepoChanges {
                 description,
                 path: path.map(|p| cwd.join(p)),
@@ -2081,6 +2104,7 @@ fn run() -> ExitCode {
                 pr_title,
                 act_on_comments_from,
                 pr_labels,
+                secret_patterns: (!secret_patterns.is_empty()).then_some(secret_patterns),
                 ask_before_push,
                 no_sandbox,
                 reviewers,

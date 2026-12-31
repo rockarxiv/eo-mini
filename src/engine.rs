@@ -22,6 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, ProjectConfig, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
+use crate::secret_patterns::Compiled;
 use crate::shipped::{self, Input, ItemRef, RemoteInput, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
@@ -1928,6 +1929,13 @@ impl Engine {
             }
         }
         let targets = self.targets(item, &config.base_branch)?;
+        let secret_patterns = ctx.secret_patterns(&config);
+        // With a pattern that can't be used, `publish` stops at its scan,
+        // before it needs a description, and says so; a watch goes on.
+        let body = match Compiled::new(&secret_patterns) {
+            Ok(own) => self.pr_description(item, &own)?,
+            Err(_) => String::new(),
+        };
         Ok(RemoteInput {
             name: if has_origin {
                 "origin".into()
@@ -1957,13 +1965,14 @@ impl Engine {
                 &item.title,
                 Self::reference(item),
             ),
-            body: self.pr_description(item)?,
+            body,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
             earlier_project_ids: self.earlier_projects(item.id)?,
             nonce: None,
             allowed_findings: allowed,
+            secret_patterns,
             size_limit_mb: Some(config.verify.size_limit_mb),
             agent_config,
             sign: config.commits.sign,
@@ -2023,27 +2032,28 @@ impl Engine {
     /// as the reviewer filled it in (see `pr_template`), or else what
     /// changed, why and how it was tested, from its entries (see
     /// `pr_description`).
-    fn pr_description(&self, item: &Item) -> Result<String> {
+    fn pr_description(&self, item: &Item, own: &Compiled) -> Result<String> {
         let payloads = self.entry_payloads(item.id)?;
-        if let Some(filled) = crate::pr_template::filled(&payloads) {
+        if let Some(filled) = crate::pr_template::filled(&payloads, own) {
             return Ok(filled);
         }
-        Ok(self.describe(item, &item.body, &payloads))
+        Ok(self.describe(item, &item.body, &payloads, own))
     }
 
     /// What EO Mini recorded of the item's work, without the item's own
     /// text, for the reviewer who fills in the repository's template.
-    pub(crate) fn recorded_work(&self, item: &Item) -> Result<String> {
-        Ok(self.describe(item, "", &self.entry_payloads(item.id)?))
+    pub(crate) fn recorded_work(&self, item: &Item, own: &Compiled) -> Result<String> {
+        Ok(self.describe(item, "", &self.entry_payloads(item.id)?, own))
     }
 
-    fn describe(&self, item: &Item, body: &str, payloads: &[Value]) -> String {
+    fn describe(&self, item: &Item, body: &str, payloads: &[Value], own: &Compiled) -> String {
         crate::pr_description::describe(
             &item.title,
             body,
             Self::reference(item),
             item.last_verified_commit.as_deref(),
             payloads,
+            own,
         )
     }
 
@@ -2786,6 +2796,7 @@ impl Engine {
                 }
                 all
             },
+            secret_patterns: self.item_repo(item)?.secret_patterns(&config),
             size_limit_mb: Some(config.verify.size_limit_mb),
             recheck,
         });
@@ -4867,10 +4878,12 @@ pub(crate) fn check_pipeline(
     let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
     let findings = validate::validate_pipeline(&file, src, &vctx);
     let pipeline = Pipeline::parse(src).map_err(anyhow::Error::from);
-    let runnable = match &pipeline {
-        Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
-        Err(_) => Ok(()),
-    };
+    let runnable = crate::secret_patterns::check(&config.secret_patterns)
+        .map_err(|e| anyhow!("the settings in {EOM_DIR}/ on the base branch have a problem: {e:#}"))
+        .and_then(|()| match &pipeline {
+            Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
+            Err(_) => Ok(()),
+        });
     Ok((pipeline, findings, runnable))
 }
 

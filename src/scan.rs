@@ -7,12 +7,19 @@
 //! allows it for every later item. The redactor replaces the same patterns,
 //! and any secret values a job declared, before text reaches the event log or
 //! an entry.
+//!
+//! A repository can add patterns of its own (`crate::secret_patterns`): the
+//! scans take them, and run them besides the built-in rules, never in place
+//! of one. The redactor doesn't: what it cleans stays on this computer, and
+//! part of it is addresses and paths that later steps use.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::secret_patterns::Compiled;
 
 /// One pattern: an id for people, and the regex. The secret is capture
 /// group 1 when there is one, else the whole match.
@@ -80,8 +87,18 @@ pub struct Finding {
     pub fingerprint: String,
 }
 
-/// The secret-looking matches in `text`, as (rule, secret, start, end).
-fn matches(text: &str) -> Vec<(&'static str, String, usize, usize)> {
+/// A secret-looking match in a text.
+struct Match<'a> {
+    rule: &'a str,
+    start: usize,
+    end: usize,
+    /// Found by one of the person's own patterns.
+    own: bool,
+}
+
+/// The secret-looking matches in `text`: the built-in rules', then those of
+/// the person's own patterns.
+fn matches<'a>(text: &'a str, own: &'a Compiled) -> Vec<Match<'a>> {
     let mut out = Vec::new();
     for rule in rules() {
         for caps in rule.re.captures_iter(text) {
@@ -93,9 +110,53 @@ fn matches(text: &str) -> Vec<(&'static str, String, usize, usize)> {
             if rule.id == "password-in-url" && looks_like_placeholder(secret) {
                 continue;
             }
-            out.push((rule.id, secret.to_string(), m.start(), m.end()));
+            out.push(Match {
+                rule: rule.id,
+                start: m.start(),
+                end: m.end(),
+                own: false,
+            });
         }
     }
+    out.extend(own.matches(text).map(|(rule, r)| Match {
+        rule,
+        start: r.start,
+        end: r.end,
+        own: true,
+    }));
+    out
+}
+
+/// The built-in rule for a token or a key that `text` matches, if any: what
+/// a pattern that holds a real secret would match itself.
+pub(crate) fn holds_token(text: &str) -> Option<&'static str> {
+    rules()
+        .iter()
+        .filter(|r| !matches!(r.id, "assigned-secret" | "password-in-url"))
+        .find(|r| r.re.is_match(text))
+        .map(|r| r.id)
+}
+
+/// `text` with every match replaced by what `with` makes of it. Matches that
+/// overlap are replaced as one, so none leaves a part of another showing;
+/// `with` is told whether one of the person's own patterns is among them.
+fn replace(text: &str, found: &[Match], with: impl Fn(&str, bool) -> String) -> String {
+    let mut spans: Vec<(usize, usize, bool)> =
+        found.iter().map(|m| (m.start, m.end, m.own)).collect();
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some((start, mut end, mut own)) = spans.next() {
+        while let Some((_, e, o)) = spans.next_if(|(s, ..)| *s < end) {
+            end = end.max(e);
+            own |= o;
+        }
+        out.push_str(&text[done..start]);
+        out.push_str(&with(&text[start..end], own));
+        done = end;
+    }
+    out.push_str(&text[done..]);
     out
 }
 
@@ -158,33 +219,25 @@ pub fn fingerprint(rule: &str, secret: &str) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Scans one line of a file.
-pub fn scan_line(path: &str, line_no: u64, line: &str) -> Vec<Finding> {
-    let found = matches(line);
+/// Scans one line of a file, for the built-in rules and `own` patterns.
+pub fn scan_line(path: &str, line_no: u64, line: &str, own: &Compiled) -> Vec<Finding> {
+    let found = matches(line, own);
     if found.is_empty() {
         return Vec::new();
     }
-    let mut preview = line.to_string();
-    // Mask from the end so earlier offsets stay right.
-    let mut spans: Vec<(usize, usize)> = found.iter().map(|(_, _, s, e)| (*s, *e)).collect();
-    spans.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let mut last_start = usize::MAX;
-    for (s, e) in spans {
-        if e > last_start {
-            continue;
-        }
-        preview.replace_range(s..e, &mask(&line[s..e]));
-        last_start = s;
-    }
-    let preview: String = preview.trim().chars().take(160).collect();
+    let preview: String = replace(line, &found, mask)
+        .trim()
+        .chars()
+        .take(160)
+        .collect();
     let mut out: Vec<Finding> = Vec::new();
-    for (rule, secret, _, _) in found {
-        let fp = fingerprint(rule, &secret);
+    for m in found {
+        let fp = fingerprint(m.rule, &line[m.start..m.end]);
         if out.iter().any(|f| f.fingerprint == fp) {
             continue;
         }
         out.push(Finding {
-            rule: rule.to_string(),
+            rule: m.rule.to_string(),
             path: path.to_string(),
             line: line_no,
             preview: preview.clone(),
@@ -195,10 +248,10 @@ pub fn scan_line(path: &str, line_no: u64, line: &str) -> Vec<Finding> {
 }
 
 /// Scans free text, such as a reply, with no file or line.
-pub fn scan_text(text: &str) -> Vec<Finding> {
+pub fn scan_text(text: &str, own: &Compiled) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        for f in scan_line("", i as u64 + 1, line) {
+        for f in scan_line("", i as u64 + 1, line, own) {
             if !out.iter().any(|o| o.fingerprint == f.fingerprint) {
                 out.push(f);
             }
@@ -207,8 +260,12 @@ pub fn scan_text(text: &str) -> Vec<Finding> {
     out
 }
 
-/// Keeps a few characters so a person can tell which value it was.
-fn mask(secret: &str) -> String {
+/// Keeps a few characters so a person can tell which value it was; none of
+/// what the person's own pattern found, which can be as short as a name.
+fn mask(secret: &str, own: bool) -> String {
+    if own {
+        return "[redacted]".to_string();
+    }
     let keep: String = secret.chars().take(4).collect();
     format!("{keep}…[redacted]")
 }
@@ -222,20 +279,9 @@ pub fn redact(text: &str, values: &[String]) -> String {
             out = out.replace(v.as_str(), "[redacted]");
         }
     }
-    let mut spans: Vec<(usize, usize)> = matches(&out)
-        .into_iter()
-        .map(|(_, _, s, e)| (s, e))
-        .collect();
-    spans.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let mut last_start = usize::MAX;
-    for (s, e) in spans {
-        if e > last_start {
-            continue;
-        }
-        out.replace_range(s..e, "[redacted]");
-        last_start = s;
-    }
-    out
+    let none = Compiled::default();
+    let found = matches(&out, &none);
+    replace(&out, &found, |_, _| "[redacted]".to_string())
 }
 
 /// Redacts every string in a JSON value.
@@ -298,18 +344,22 @@ mod tests {
         format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b4C")
     }
 
+    fn none() -> Compiled {
+        Compiled::default()
+    }
+
     #[test]
     fn known_tokens_are_found_and_masked() {
         let line = format!("let token = \"{}\";", fake_github());
-        let f = scan_line("src/a.rs", 3, &line);
+        let f = scan_line("src/a.rs", 3, &line, &none());
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].rule, "github-token");
         assert!(!f[0].preview.contains(&fake_github()), "{}", f[0].preview);
         assert!(f[0].preview.contains("[redacted]"));
         let aws = format!("key = {}{}", "AKIA", "IOSFODNN7EXAMPLQ");
-        assert_eq!(scan_line("x", 1, &aws)[0].rule, "aws-access-key");
+        assert_eq!(scan_line("x", 1, &aws, &none())[0].rule, "aws-access-key");
         let pk = format!("-----BEGIN {}PRIVATE KEY-----", "RSA ");
-        assert_eq!(scan_line("x", 1, &pk)[0].rule, "private-key");
+        assert_eq!(scan_line("x", 1, &pk, &none())[0].rule, "private-key");
     }
 
     #[test]
@@ -323,16 +373,19 @@ mod tests {
             "url = \"postgres://user:${PASSWORD}@localhost/db\"",
             "the sha is 4f1c2a9be0d7c3a1f2e9b8c7d6a5b4c3d2e1f0a9",
         ] {
-            assert!(scan_line("x", 1, line).is_empty(), "{line}");
+            assert!(scan_line("x", 1, line, &none()).is_empty(), "{line}");
         }
         let assigned = format!("client_secret = \"{}\"", "Zq8vR2kLm9Tx4Wp7Yb3N");
-        assert_eq!(scan_line("x", 1, &assigned)[0].rule, "assigned-secret");
+        assert_eq!(
+            scan_line("x", 1, &assigned, &none())[0].rule,
+            "assigned-secret"
+        );
     }
 
     #[test]
     fn a_fingerprint_follows_the_value_not_the_place() {
-        let a = scan_line("a.rs", 1, &format!("t = \"{}\"", fake_github()));
-        let b = scan_line("tests/b.rs", 40, &format!("x({})", fake_github()));
+        let a = scan_line("a.rs", 1, &format!("t = \"{}\"", fake_github()), &none());
+        let b = scan_line("tests/b.rs", 40, &format!("x({})", fake_github()), &none());
         assert_eq!(a[0].fingerprint, b[0].fingerprint);
     }
 
@@ -353,5 +406,69 @@ mod tests {
         .unwrap();
         assert_eq!(a.fingerprints(), vec!["0123456789abcdef".to_string()]);
         assert!(AllowedFindings::parse("").unwrap().allowed.is_empty());
+    }
+
+    fn own(patterns: &[(&str, &str)]) -> Compiled {
+        let list: Vec<_> = patterns
+            .iter()
+            .map(|(n, p)| crate::secret_patterns::SecretPattern {
+                name: n.to_string(),
+                pattern: p.to_string(),
+            })
+            .collect();
+        Compiled::new(&list).unwrap()
+    }
+
+    #[test]
+    fn own_patterns_are_found_by_name_and_never_shown() {
+        let own = own(&[("internal-host", r"(dev|prod)-db\d+\.corp\.example")]);
+        let line = "connect(\"prod-db7.corp.example\")";
+        let f = scan_line("src/db.rs", 4, line, &own);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].rule, "own:internal-host");
+        // The whole match, not the pattern's group, and not one letter of it.
+        assert_eq!(f[0].preview, "connect(\"[redacted]\")");
+        assert_eq!(
+            f[0].fingerprint,
+            fingerprint("own:internal-host", "prod-db7.corp.example")
+        );
+        assert!(scan_line("src/db.rs", 4, line, &none()).is_empty());
+        assert_eq!(scan_text(&format!("one\n{line}\n{line}"), &own).len(), 1);
+    }
+
+    #[test]
+    fn own_patterns_take_nothing_from_the_built_in_rules() {
+        // One that matches the middle of a token, and one named like a rule.
+        let own = own(&[("middle", "K9mN1pQ3"), ("github-token", "K9mN1pQ3rS")]);
+        let line = format!("t = \"{}\"", fake_github());
+        let f = scan_line("a.rs", 1, &line, &own);
+        let rules: Vec<&str> = f.iter().map(|f| f.rule.as_str()).collect();
+        assert_eq!(rules, ["github-token", "own:middle", "own:github-token"]);
+        assert_eq!(
+            f[0].fingerprint,
+            scan_line("a.rs", 1, &line, &none())[0].fingerprint,
+            "a finding allowed before the patterns stays allowed"
+        );
+        // Nothing of the token shows around the smaller match.
+        assert_eq!(f[0].preview, "t = \"[redacted]\"");
+    }
+
+    #[test]
+    fn overlapping_matches_are_masked_whole() {
+        // A token in a URL's password: two built-in rules, one in the other.
+        let line = format!(
+            "git clone https://me:x-{}-AbCdEf1234567890QrSty@git.example/a",
+            "glpat"
+        );
+        let f = scan_line("a.sh", 1, &line, &none());
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert_eq!(
+            f[0].preview,
+            "git clone https://me:x-gl…[redacted]@git.example/a"
+        );
+        assert_eq!(
+            redact(&line, &[]),
+            "git clone https://me:[redacted]@git.example/a"
+        );
     }
 }

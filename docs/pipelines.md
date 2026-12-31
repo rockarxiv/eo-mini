@@ -116,10 +116,32 @@ Two limits keep an item from looping without a person:
 |---|---|
 | `commit` | The commit changes something beyond the last verified commit. With nothing changed, a worker should answer its action's "no change" result instead. |
 | `staged-files` | New files, and binary files when a size limit is set, stay under `verify.size_limit_mb` in `eom/project.yaml` (lock files excepted). Without a limit it only warns about large files. |
-| `secret-scan` | Nothing the item changed looks like a secret, apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
+| `secret-scan` | Nothing the item changed looks like a secret, by EO Mini's built-in patterns or the repository's own (`secret_patterns`, below), apart from findings the person allowed (`allow_finding`, or `eom/allowed-findings.yaml`). |
 | `no-rule-edits` | The commit doesn't touch `eom/`, unless the item was made with `allow_rule_edits: true`. |
 | `agent-config-edits` | Never fails: notes changes to agent settings (like `.claude/` or `AGENTS.md`) for the reviewer and the person. |
 | `tests` | The item's tests pass, in the verify sandbox: the project's `test_cmd` from `eom/project.yaml`, or only the commands of the test profiles the item picked (below). |
+
+#### Your own secret patterns
+
+The secret scan knows the shape of common keys and tokens. `secret_patterns` adds what only you would know, like your company's token format or its internal host names: a name of yours and a regular expression each, in `eom/project.yaml` or `eom/repo.yaml`:
+
+```yaml
+secret_patterns:
+  acme-token: 'acme_[a-z0-9]{32}'
+  internal-host: '(?i)\b[a-z0-9-]+\.corp\.example\b'
+```
+
+or on this computer alone, with `repo_add`/`repo_update` (`secret_patterns`), or `--secret-pattern NAME=REGEX` on `eom repo add`/`update` (`NAME=` takes one out). That works with or without `eom/`, and an item is scanned for both.
+
+- **Which place.** Everyone who can read the repository can read the patterns in `eom/`. A token's format is usually fine there. A pattern that spells out an internal name gives that name away, so in a public repository keep it on this computer; `eom doctor` warns about patterns in a public repository's `eom/`. One kept on this computer has to be added on each computer that runs the repository's items.
+- **It only adds.** The built-in patterns always run, and nothing here can turn one off or take its name: a finding of yours is called `own:<name>`, as in `src/client.rs:12 (own:internal-host)`.
+- **What is scanned.** The same as for the built-in patterns: the lines an item adds, when they're committed and again before each push, the replies EO Mini posts, and the pull request description (a part or a link with a match is left out, and a pull request template that has one is passed over). File names, branch names, commit messages and pull request titles aren't scanned, for either kind.
+- **The value is never shown.** A finding has the pattern's name, the file and the line, with the whole match as `[redacted]`. If it isn't a secret after all, `allow_finding` works as for any finding. It goes by the pattern's name and the match, so renaming a pattern asks again.
+- **Logs on this computer** and an item's history are cleaned of the built-in patterns' matches, not of yours: an internal address there is often what a later step, or you, need to read.
+- **How it matches.** One line at a time, and the whole match counts, whatever groups it has. Upper and lower case count unless it starts with `(?i)`. Look-around (`(?=…)`) isn't supported. Write it in single quotes, so YAML leaves the backslashes alone.
+- **When it applies.** The patterns in `eom/` go to items filed after the change is committed, like the other settings there. Those kept on this computer count at once, also for items under way.
+
+A pattern that can't be read, can match nothing at all, matches ordinary text or holds a real secret is reported by `eom validate` and `eom doctor` as `secret-patterns`; `repo_add` and `repo_update` refuse it, and no item starts with it. Describe what a secret looks like; never write a real one out. A binary older than this setting refuses an `eom/` file that has it, and doesn't look for patterns kept on the computer, so update every computer first.
 
 #### Test profiles
 
@@ -349,7 +371,7 @@ This change builds on work in another repository:
 Nothing has to be set. It works between GitHub and GitLab too.
 
 - **Which ones.** Every item it waited for directly, in another repository, whose pull request is open or merged as this one opens. One with no pull request yet, one closed without being merged, and one whose item was abandoned aren't linked. Neither is one in the same repository.
-- **A repository fewer people can read is never named.** A link shows the other repository's name to everyone who can read the pull request. So a public repository's pull request links only to public ones, and an internal one's never to a private one. A private repository's pull request links to any the item waited for. A repository on a company's own server counts as public only for pull requests on that server. When EO Mini can't check, it leaves the link out. The description then says nothing about it.
+- **A repository fewer people can read is never named.** A link shows the other repository's name to everyone who can read the pull request. So a public repository's pull request links only to public ones, and an internal one's never to a private one. A private repository's pull request links to any the item waited for. A repository on a company's own server counts as public only for pull requests on that server. When EO Mini can't check, it leaves the link out. It also leaves out a link whose address one of your `secret_patterns` matches. The description then says nothing about it.
 - **Only as it opens.** EO Mini doesn't change the description of an open pull request, so the words after a link say how the other one stood when this one opened, and a pull request that opens later isn't added. A `new_pr` gets its links anew.
 - **What was left out.** `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list the links (`linked_prs`) and the items without one, with why (`linked_prs_left_off`). A link never holds up the pull request.
 - **Items from another computer.** An imported item doesn't bring along what it waited for, so a pull request it opens has no links.
@@ -481,6 +503,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
 | `pr-labels` | Each label in `pr_labels` has a name, on one line, without a comma. |
+| `secret-patterns` | Each name under `secret_patterns` is lowercase letters, digits, `-` and `_` (at most 40), and its pattern is a regular expression on one line, of at most 1,000 characters, that needs some text to match, doesn't match ordinary text, and doesn't hold a real token. |
 | `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |
 | `agent-extras-role` | (warning) A role under `agents` is one EO Mini ships or one `eom/roles/` defines; no step can name any other, so its extras reach no worker. |
