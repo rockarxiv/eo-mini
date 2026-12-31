@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     REGISTRY_V3,
     REGISTRY_V4,
     REGISTRY_V5,
+    REGISTRY_V6,
 ];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -128,6 +129,18 @@ CREATE TABLE timer_exclusions (
 ) STRICT;
 "#;
 
+const REGISTRY_V6: &str = r#"
+-- How hard the worker of each agent role thinks on each host, as the person
+-- chose it, apart from its model. No row: the host's own default.
+CREATE TABLE agent_efforts (
+    host    TEXT NOT NULL,
+    role    TEXT NOT NULL,
+    effort  TEXT NOT NULL,
+    set_at  INTEGER NOT NULL,
+    PRIMARY KEY (host, role)
+) STRICT;
+"#;
+
 /// A project as the registry has it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectRow {
@@ -143,7 +156,8 @@ pub struct ProjectRow {
 }
 
 /// The settings a repository without `eom/` runs on (plan §3): the rest
-/// come from the shipped defaults. A committed `eom/repo.yaml` wins.
+/// come from the shipped defaults. A committed `eom/repo.yaml` wins, but for
+/// `secret_patterns` and `reviewers`, which are this computer's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +182,12 @@ pub struct RepoSettings {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Patterns the secret scan looks for besides its built-in ones and
+    /// those in the repository's `eom/` (`crate::secret_patterns`). Kept
+    /// here, out of the repository, whether or not it has `eom/`, since a
+    /// pattern can give away what it guards.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secret_patterns: crate::secret_patterns::SecretPatterns,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -658,6 +678,7 @@ impl Registry {
         }
         crate::profiles::check_defined(&new.settings.test_profiles)?;
         check_pr_title(new.settings.pr_title.as_deref())?;
+        crate::secret_patterns::check(&new.settings.secret_patterns)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             if self.project(project_id)?.is_none() {
@@ -819,6 +840,11 @@ pub struct RepoChanges {
     /// The whole list; an empty one clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_labels: Option<Vec<String>>,
+    /// Secret patterns to set, by name; an empty one takes that name out.
+    /// Not among `file_settings`: these are kept on this computer beside
+    /// whatever the repository's file has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1083,6 +1109,9 @@ impl Registry {
         if let Some(v) = &c.pr_labels {
             row.settings.pr_labels = v.clone();
         }
+        if let Some(changes) = &c.secret_patterns {
+            crate::secret_patterns::change(&mut row.settings.secret_patterns, changes)?;
+        }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;
         }
@@ -1217,6 +1246,50 @@ impl Registry {
         Ok(())
     }
 
+    /// The efforts the person chose, by host and role.
+    pub fn agent_efforts(&self) -> Result<Vec<AgentEffort>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host, role, effort, set_at FROM agent_efforts ORDER BY host, role")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentEffort {
+                host: r.get(0)?,
+                role: r.get(1)?,
+                effort: r.get(2)?,
+                set_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The effort the person chose for `role` on `host`, if any.
+    pub fn agent_effort(&self, host: &str, role: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT effort FROM agent_efforts WHERE host = ?1 AND role = ?2",
+                params![host, role],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets the effort for `role` on `host`; `None` goes back to choosing none.
+    pub fn set_agent_effort(&self, host: &str, role: &str, effort: Option<&str>) -> Result<()> {
+        match effort {
+            Some(e) => self.conn.execute(
+                "INSERT INTO agent_efforts (host, role, effort, set_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (host, role) DO UPDATE SET effort = excluded.effort, set_at = excluded.set_at",
+                params![host, role, e, ids::now_ms()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM agent_efforts WHERE host = ?1 AND role = ?2",
+                params![host, role],
+            )?,
+        };
+        Ok(())
+    }
+
     /// The branch prefix set for exactly this scope: `("", "")` for every
     /// project, `(id, "")` for a project, `(id, repo)` for a repository.
     pub fn branch_prefix_at(&self, project_id: &str, repo: &str) -> Result<Option<String>> {
@@ -1290,6 +1363,15 @@ pub struct AgentModel {
     pub host: String,
     pub role: String,
     pub model: String,
+    pub set_at: i64,
+}
+
+/// An effort the person chose for an agent role on a host.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentEffort {
+    pub host: String,
+    pub role: String,
+    pub effort: String,
     pub set_at: i64,
 }
 

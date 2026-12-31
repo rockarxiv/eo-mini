@@ -9,6 +9,8 @@
 
 use serde_json::Value;
 
+use crate::secret_patterns::Compiled;
+
 /// What the item is called outside EO Mini: its outside ticket (a Jira key,
 /// say) when one is set, else its own key.
 pub fn reference<'a>(ticket: Option<&'a str>, key: &'a str) -> &'a str {
@@ -161,15 +163,18 @@ const LEFT_OUT: &str = "(Left out: it looks like it holds a secret.)";
 ///
 /// The implementer's answers carry `commit_message`, `notes` and the
 /// `verification` EO Mini ran on their commit; a reviewer's approval carries
-/// `summary`. Without any implementer commit message, the description is the
-/// item's text, as before.
+/// `summary`. A piece the secret scan flags, `own` patterns included, is left
+/// out. Without any implementer commit message, the description is the
+/// item's text, unless the scan flags it.
 pub fn describe(
     title: &str,
     body: &str,
     reference: &str,
     last_verified: Option<&str>,
     payloads: &[Value],
+    own: &Compiled,
 ) -> String {
+    let piece = |text: &str| piece(text, own);
     let commits: Vec<&str> = {
         let mut out: Vec<&str> = Vec::new();
         for p in payloads {
@@ -184,7 +189,11 @@ pub fn describe(
         out
     };
     if commits.is_empty() {
-        return body.trim().to_string();
+        let body = body.trim();
+        return match crate::scan::scan_text(body, own).is_empty() {
+            true => body.to_string(),
+            false => LEFT_OUT.to_string(),
+        };
     }
 
     let mut out = String::new();
@@ -301,8 +310,8 @@ pub fn describe(
 
 /// `text`, cut to the limit, or a line saying it was left out when the
 /// secret scan flags it.
-fn piece(text: &str) -> String {
-    if !crate::scan::scan_text(text).is_empty() {
+fn piece(text: &str, own: &Compiled) -> String {
+    if !crate::scan::scan_text(text, own).is_empty() {
         return LEFT_OUT.to_string();
     }
     if text.len() <= PIECE_LIMIT {
@@ -331,6 +340,10 @@ fn quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn none() -> Compiled {
+        Compiled::default()
+    }
     use serde_json::json;
 
     fn implemented(message: &str, commit: &str, notes: Option<&str>) -> Value {
@@ -459,7 +472,7 @@ mod tests {
     #[test]
     fn without_an_implementer_commit_it_is_the_items_text() {
         assert_eq!(
-            describe("Title", "  The body.\n", "APP-1", None, &[]),
+            describe("Title", "  The body.\n", "APP-1", None, &[], &none()),
             "The body."
         );
     }
@@ -473,7 +486,7 @@ mod tests {
             json!({ "result": "approved", "summary": "Second look." }),
             json!({ "result": "approved", "role": "security-reviewer", "summary": "Still none." }),
         ];
-        let d = describe("Add a greeting", "", "APP-1", None, &payloads);
+        let d = describe("Add a greeting", "", "APP-1", None, &payloads, &none());
         assert!(
             d.contains(
                 "## Review\n\nEO Mini's reviewer approved it:\n\n> Second look.\n\nEO Mini's security-reviewer approved it:\n\n> Still none."
@@ -502,6 +515,7 @@ mod tests {
             "APP-1",
             Some("abc123abc123abc123"),
             &payloads,
+            &none(),
         );
         assert!(
             d.starts_with("## What changed\n\nAdd a greeting\n\nWrites hello.txt"),
@@ -535,7 +549,7 @@ mod tests {
             implemented("Fix the review's point\n\nRenames the file.", "bbb", None),
             merge,
         ];
-        let d = describe("T", "", "APP-2", Some("fff000fff000"), &payloads);
+        let d = describe("T", "", "APP-2", Some("fff000fff000"), &payloads, &none());
         assert!(
             d.contains("- First try\n- Fix the review's point\n\n  Renames the file."),
             "{d}"
@@ -550,7 +564,7 @@ mod tests {
         let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b4C");
         let notes = format!("Used token {token} to test.");
         let payloads = vec![implemented("Add the client", "aaa", Some(&notes))];
-        let d = describe("T", "", "APP-3", Some("aaa"), &payloads);
+        let d = describe("T", "", "APP-3", Some("aaa"), &payloads, &none());
         assert!(!d.contains("ghp_"), "{d}");
         assert!(d.contains(LEFT_OUT), "{d}");
     }
@@ -579,5 +593,26 @@ mod tests {
             title("PROJ-1234 fix", "PROJ-123"),
             "PROJ-123: PROJ-1234 fix"
         );
+    }
+
+    #[test]
+    fn a_piece_with_a_match_of_the_persons_own_pattern_is_left_out() {
+        let own = Compiled::new(&[crate::secret_patterns::SecretPattern {
+            name: "internal-host".into(),
+            pattern: r"[a-z0-9]+\.corp\.example".into(),
+        }])
+        .unwrap();
+        let payloads = vec![implemented(
+            "Read the queue",
+            "aaa",
+            Some("Checked against queue1.corp.example."),
+        )];
+        let d = describe("T", "", "APP-3", Some("aaa"), &payloads, &own);
+        assert!(!d.contains("corp.example"), "{d}");
+        assert!(d.contains(LEFT_OUT) && d.contains("Read the queue"), "{d}");
+        let d = describe("T", "", "APP-3", Some("aaa"), &payloads, &none());
+        assert!(d.contains("queue1.corp.example"), "{d}");
+        let d = describe("T", "On queue1.corp.example.", "APP-3", None, &[], &own);
+        assert_eq!(d, LEFT_OUT);
     }
 }

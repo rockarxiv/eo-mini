@@ -256,6 +256,10 @@ fn read_repo(row: &RepoRow) -> Value {
         "pr_title": setting(pr_title, f),
         "act_on_comments_from": setting(act_on, f),
         "pr_labels": setting(labels, f),
+        "secret_patterns": {
+            "file": config.as_ref().map(|c| &c.secret_patterns),
+            "this_computer": s.secret_patterns,
+        },
         "pipelines": pipelines(row, f),
         "problems": problems,
     });

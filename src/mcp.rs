@@ -685,6 +685,7 @@ const WITHOUT_PROJECT: &[&str] = &[
     "repo_remove",
     "agent_models",
     "agent_model_set",
+    "agent_effort_set",
     "branch_prefix_set",
     "guide",
 ];
@@ -753,6 +754,19 @@ pub struct AgentModelSetParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentEffortSetParams {
+    /// The role, like implementer, reviewer or planner.
+    pub role: String,
+    /// How hard the worker thinks, as this host names it: low, medium, high, xhigh or max, and on Codex also none, minimal, ultra or persistent, as far as the worker's model has it. "default" chooses none.
+    pub effort: String,
+    /// The person's own words asking for it, quoted exactly.
+    pub quote: String,
+    /// "claude" or "codex". Defaults to this session's host.
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BranchPrefixSetParams {
     /// Where it applies: "global" (every project), "project" or "repo".
     pub scope: String,
@@ -809,6 +823,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: labels EO Mini puts on each pull request it opens, as the person said, like ["automated"]. Only labels the repository already has: EO Mini creates none.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Regular expressions the secret scan looks for besides its built-in ones, by name, as the person asked, like {"acme-token": "acme_[a-z0-9]{32}"}: their company's token format, or internal host names. Describe what a secret looks like; never put a real one in. Kept on this computer, never in the repository, whether or not it has eom/; patterns everyone who works on the repository should have go under secret_patterns in its eom/ file, unless they give away what they guard.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// For a repository without eom/: ask the person before each push. EO Mini pushes without asking unless they want this.
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -859,6 +876,9 @@ pub struct RepoUpdateParams {
     /// Labels for the pull requests EO Mini opens, as in repo_add. Give the whole list, with the labels that stay; [] clears it.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Secret patterns to add or change on this computer, by name, as in repo_add; "" removes that one. The others stay as they are. Works for a repository with eom/ too, beside the patterns its file has.
+    #[serde(default)]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     /// Ask the person before each push (a repository without eom/ only).
     #[serde(default)]
     pub ask_before_push: Option<bool>,
@@ -1286,6 +1306,21 @@ impl Server {
             .started_by_plugin(self.plugin)
             .with_plugin(self.plugin_installed)
             .with_codex_agents(self.place().codex_agents)
+    }
+
+    /// The host a model or an effort is chosen for: the one `named`, or this
+    /// session's.
+    fn chosen_host(&self, named: Option<&str>) -> anyhow::Result<&'static str> {
+        match named.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => crate::models::HOSTS
+                .iter()
+                .copied()
+                .find(|x| x.eq_ignore_ascii_case(h))
+                .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex")),
+            None => self.host().model_host().ok_or_else(|| {
+                anyhow::anyhow!("EO Mini can't tell which host this is; pass host: claude or codex")
+            }),
+        }
     }
 
     #[tool(
@@ -2259,6 +2294,7 @@ impl Server {
                             .transpose()?
                             .unwrap_or_default(),
                         pr_labels: crate::pr_labels::list(&p.pr_labels.unwrap_or_default())?,
+                        secret_patterns: p.secret_patterns.unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
                         reviewers: p
@@ -2280,7 +2316,7 @@ impl Server {
 
     #[tool(
         name = "repo_update",
-        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file.",
+        description = "Changes a repository's description, path or settings, on the person's yes, with their words as quote. A repository with an eom/ settings file keeps its settings there, so a change to them is refused with a note to edit the file; secret_patterns and reviewers are kept on this computer either way.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -2320,6 +2356,7 @@ impl Server {
                         .pr_labels
                         .map(|l| crate::pr_labels::list(&l))
                         .transpose()?,
+                    secret_patterns: p.secret_patterns,
                     ask_before_push: p.ask_before_push,
                     no_sandbox: p.no_sandbox,
                     reviewers: if p.ask_reviewers_again == Some(true) {
@@ -2367,7 +2404,7 @@ impl Server {
 
     #[tool(
         name = "agent_models",
-        description = "The model each agent role (implementer, reviewer, planner and any other) runs on, for Claude Code and for Codex. \"session\" means the session's own model.",
+        description = "The model each agent role (implementer, reviewer, planner and any other) runs on and the effort it thinks with, for Claude Code and for Codex. The model \"session\" means the session's own; the effort \"default\" means nobody chose one.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn agent_models(&self) -> Result<CallToolResult, McpError> {
@@ -2393,19 +2430,28 @@ impl Server {
         Parameters(p): Parameters<AgentModelSetParams>,
     ) -> Result<CallToolResult, McpError> {
         self.blocking(move |me| {
-            let host = match p.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                Some(h) => crate::models::HOSTS
-                    .iter()
-                    .copied()
-                    .find(|x| x.eq_ignore_ascii_case(h))
-                    .ok_or_else(|| anyhow::anyhow!("there's no host {h}; use claude or codex"))?,
-                None => me.host().model_host().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "EO Mini can't tell which host this is; pass host: claude or codex"
-                    )
-                })?,
-            };
+            let host = me.chosen_host(p.host.as_deref())?;
             crate::models::set(&[host], &p.role, &p.model, Some(&p.quote), Channel::Mcp)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "agent_effort_set",
+        description = "Chooses how hard a role's worker thinks (its reasoning effort), for this session's host unless host is given, on the person's yes, with their words as quote. \"default\" goes back to choosing none. The role's model stays as it is. The choice is the person's, kept outside any repository.",
+        annotations(
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn agent_effort_set(
+        &self,
+        Parameters(p): Parameters<AgentEffortSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.blocking(move |me| {
+            let host = me.chosen_host(p.host.as_deref())?;
+            crate::models::set_effort(&[host], &p.role, &p.effort, Some(&p.quote), Channel::Mcp)
         })
         .await
     }

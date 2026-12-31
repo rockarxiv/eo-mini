@@ -26,6 +26,7 @@ use crate::actions::Action;
 use crate::engine::{Engine, Item, ItemRules};
 use crate::pipeline::Step;
 use crate::scripts::{self, ScriptRef};
+use crate::secret_patterns::Compiled;
 use crate::shipped::forge::{Kind, Remote};
 
 /// The answer's field with the filled template.
@@ -59,9 +60,10 @@ pub struct Template {
 /// - GitLab: `Default.md` in `.gitlab/merge_request_templates/`, otherwise
 ///   the other `.md` files there.
 ///
-/// One that is empty, very long or looks like it holds a secret is passed over.
-pub fn find(top: &Path, commit: &str, kind: Kind) -> Vec<Template> {
-    let root = Folder::at(top, commit, "");
+/// One that is empty, very long or looks like it holds a secret, by the
+/// built-in rules or the `own` patterns, is passed over.
+pub fn find(top: &Path, commit: &str, kind: Kind, own: &Compiled) -> Vec<Template> {
+    let root = Folder::at(top, commit, "", own);
     let mut several: Vec<Template> = Vec::new();
     match kind {
         Kind::Github => {
@@ -122,6 +124,7 @@ pub fn find(top: &Path, commit: &str, kind: Kind) -> Vec<Template> {
 struct Folder<'a> {
     top: &'a Path,
     commit: &'a str,
+    own: &'a Compiled,
     /// Its path with a closing `/`, or nothing for the top folder.
     path: String,
     /// What's in it: the name, and whether it's a folder.
@@ -129,7 +132,7 @@ struct Folder<'a> {
 }
 
 impl<'a> Folder<'a> {
-    fn at(top: &'a Path, commit: &'a str, path: &str) -> Folder<'a> {
+    fn at(top: &'a Path, commit: &'a str, path: &str, own: &'a Compiled) -> Folder<'a> {
         let listing = crate::git::try_run(top, &["ls-tree", "-z", &format!("{commit}:{path}")])
             .unwrap_or_default();
         let entries = listing
@@ -147,6 +150,7 @@ impl<'a> Folder<'a> {
         Folder {
             top,
             commit,
+            own,
             path: path.to_string(),
             entries,
         }
@@ -156,7 +160,14 @@ impl<'a> Folder<'a> {
         self.entries
             .iter()
             .find(|(n, dir)| *dir && n.eq_ignore_ascii_case(name))
-            .map(|(n, _)| Folder::at(self.top, self.commit, &format!("{}{n}/", self.path)))
+            .map(|(n, _)| {
+                Folder::at(
+                    self.top,
+                    self.commit,
+                    &format!("{}{n}/", self.path),
+                    self.own,
+                )
+            })
     }
 
     fn files(&self) -> impl Iterator<Item = &str> {
@@ -172,7 +183,7 @@ impl<'a> Folder<'a> {
         let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         let usable = !text.trim().is_empty()
             && text.len() <= TEMPLATE_LIMIT
-            && crate::scan::scan_text(&text).is_empty();
+            && crate::scan::scan_text(&text, self.own).is_empty();
         usable.then_some(Template { path, text })
     }
 }
@@ -196,6 +207,8 @@ fn extension_ok(file: &str, allowed: &[&str]) -> bool {
 pub struct Ask {
     pub kind: Kind,
     pub templates: Vec<Template>,
+    /// The person's own patterns the filled template is scanned for.
+    pub own: Compiled,
 }
 
 impl Ask {
@@ -327,7 +340,7 @@ impl Ask {
         if text.trim().is_empty() {
             out.push(format!("{FIELD}/text: it's empty."));
         }
-        for f in crate::scan::scan_text(text) {
+        for f in crate::scan::scan_text(text, &self.own) {
             out.push(format!(
                 "{FIELD}/text: line {} looks like it holds a secret ({}). Take it out.",
                 f.line, f.rule
@@ -374,10 +387,10 @@ impl Ask {
 /// The filled template to open the pull request with, from the payloads of
 /// the item's entries, oldest first. Only one written since the implementer's
 /// last commit counts, as an older one describes other work.
-pub fn filled(payloads: &[Value]) -> Option<String> {
+pub fn filled(payloads: &[Value], own: &Compiled) -> Option<String> {
     for p in payloads.iter().rev() {
         if let Some(text) = p[FIELD]["text"].as_str().map(str::trim) {
-            return (!text.is_empty() && crate::scan::scan_text(text).is_empty())
+            return (!text.is_empty() && crate::scan::scan_text(text, own).is_empty())
                 .then(|| text.to_string());
         }
         if p["commit_message"].is_string() && p["verification"].is_object() {
@@ -490,13 +503,16 @@ impl Engine {
             return Ok(None);
         };
         let ctx = self.item_repo(item)?;
-        let Some(remote) = Remote::for_repo(&rules.rules.config()?, &ctx.repo) else {
+        let config = rules.rules.config()?;
+        let Some(remote) = Remote::for_repo(&config, &ctx.repo) else {
             return Ok(None);
         };
-        let templates = find(&ctx.top(), commit, remote.kind);
+        let own = Compiled::new(&ctx.secret_patterns(&config))?;
+        let templates = find(&ctx.top(), commit, remote.kind, &own);
         Ok((!templates.is_empty()).then_some(Ask {
             kind: remote.kind,
             templates,
+            own,
         }))
     }
 }
@@ -556,6 +572,10 @@ impl ItemRules {
 mod tests {
     use super::*;
 
+    fn none() -> Compiled {
+        Compiled::default()
+    }
+
     /// A repository with these files committed.
     fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -584,7 +604,7 @@ mod tests {
     }
 
     fn paths(files: &[(&str, &str)], kind: Kind) -> Vec<String> {
-        find(repo(files).path(), "main", kind)
+        find(repo(files).path(), "main", kind, &none())
             .into_iter()
             .map(|t| t.path)
             .collect()
@@ -607,7 +627,7 @@ mod tests {
             (".github/pull_request_template.md", "github"),
             (".github/PULL_REQUEST_TEMPLATE/release.md", "release"),
         ];
-        let found = find(repo(&files).path(), "main", Kind::Github);
+        let found = find(repo(&files).path(), "main", Kind::Github, &none());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, "github");
         // Names that only look alike, and GitLab's own folder.
@@ -656,10 +676,10 @@ mod tests {
         for text in ["  \n", &long, &secret] {
             assert!(paths(&[(".github/pull_request_template.md", text)], Kind::Github).is_empty());
         }
-        assert!(find(repo(&[]).path(), "nowhere", Kind::Github).is_empty());
+        assert!(find(repo(&[]).path(), "nowhere", Kind::Github, &none()).is_empty());
         // Windows line endings and a byte order mark aren't part of it.
         let dir = repo(&[("pull_request_template.md", "\u{feff}## What\r\n\r\nWhy\r\n")]);
-        let found = find(dir.path(), "main", Kind::Github);
+        let found = find(dir.path(), "main", Kind::Github, &none());
         assert_eq!(found[0].text, "## What\n\nWhy");
     }
 
@@ -673,6 +693,7 @@ mod tests {
                     text: t.to_string(),
                 })
                 .collect(),
+            own: none(),
         }
     }
 
@@ -780,14 +801,17 @@ mod tests {
         let review =
             json!({ "result": "approved", "summary": "Fine.", FIELD: { "text": " Filled \n" } });
         let merge = json!({ "result": "synced", "verification": { "commit": "bbb" } });
-        assert_eq!(filled(&[]), None);
-        assert_eq!(filled(std::slice::from_ref(&commit)), None);
+        assert_eq!(filled(&[], &none()), None);
+        assert_eq!(filled(std::slice::from_ref(&commit), &none()), None);
         assert_eq!(
-            filled(&[commit.clone(), review.clone(), merge]),
+            filled(&[commit.clone(), review.clone(), merge], &none()),
             Some("Filled".into())
         );
-        assert_eq!(filled(&[commit.clone(), review, commit]), None);
+        assert_eq!(filled(&[commit.clone(), review, commit], &none()), None);
         let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b4C");
-        assert_eq!(filled(&[json!({ FIELD: { "text": token } })]), None);
+        assert_eq!(
+            filled(&[json!({ FIELD: { "text": token } })], &none()),
+            None
+        );
     }
 }

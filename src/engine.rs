@@ -22,6 +22,7 @@ use crate::pipeline::{self, Kind, Pipeline, Step};
 use crate::proc;
 use crate::project::{EOM_DIR, Project, ProjectConfig, WORKTREES_DIR};
 use crate::scripts::{self, ScriptRef};
+use crate::secret_patterns::Compiled;
 use crate::shipped::{self, Input, ItemRef, RemoteInput, RepoRef, SandboxInput, VerifyInput};
 use crate::snapshot::{self, Rules};
 use crate::store::{ItemSummary, PendingDecision, Store};
@@ -1808,6 +1809,9 @@ impl Engine {
         let mut remote = self.remote_input(item, &ir.rules)?;
         if name == "publish" {
             remote.nonce = Some(self.outbox_nonce(item.id, "publish", &step.id)?);
+            if item.pr_number.is_none() {
+                remote.linked_items = self.linked_items(item, remote.forge.as_ref())?;
+            }
         }
         input.remote = Some(remote);
         self.queue_job(
@@ -1952,6 +1956,13 @@ impl Engine {
             }
         }
         let targets = self.targets(item, &config.base_branch)?;
+        let secret_patterns = ctx.secret_patterns(&config);
+        // With a pattern that can't be used, `publish` stops at its scan,
+        // before it needs a description, and says so; a watch goes on.
+        let body = match Compiled::new(&secret_patterns) {
+            Ok(own) => self.pr_description(item, &own)?,
+            Err(_) => String::new(),
+        };
         Ok(RemoteInput {
             name: if has_origin {
                 "origin".into()
@@ -1974,18 +1985,20 @@ impl Engine {
             new_reviewers,
             act_on_comments_from: config.act_on_comments_from.clone(),
             pr_labels: config.pr_labels.clone(),
+            linked_items: Vec::new(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
                 Self::reference(item),
             ),
-            body: self.pr_description(item)?,
+            body,
             // The project's id, which the registry keeps, whatever a
             // repository's settings file says.
             project_id: self.project.config.project_id.clone(),
             earlier_project_ids: self.earlier_projects(item.id)?,
             nonce: None,
             allowed_findings: allowed,
+            secret_patterns,
             size_limit_mb: Some(config.verify.size_limit_mb),
             agent_config,
             sign: config.commits.sign,
@@ -1995,6 +2008,44 @@ impl Engine {
             ignore_checks: item.ignore_checks.clone(),
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// The items in other repositories that `item` waited for, for the links
+    /// its new PR opens with (`linked_prs`). `forge` is where its own go.
+    fn linked_items(
+        &self,
+        item: &Item,
+        forge: Option<&crate::shipped::forge::Remote>,
+    ) -> Result<Vec<crate::linked_prs::LinkedItem>> {
+        let gates = self.gates(item.id)?;
+        if gates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let here = self.item_repo(item)?.name;
+        let mut out = Vec::new();
+        for (b, _) in gates {
+            // A repository that has left the project, or moved, has no forge
+            // here; the script says so.
+            let ctx = self.item_repo(&b).ok();
+            let name = match &ctx {
+                Some(c) => c.name.clone(),
+                None => b.repo.clone().unwrap_or_default(),
+            };
+            let there = ctx.and_then(|c| c.forge());
+            if name == here || (there.is_some() && there.as_ref() == forge) {
+                continue;
+            }
+            out.push(crate::linked_prs::LinkedItem {
+                key: b.key.clone(),
+                repo: name,
+                forge: there,
+                pr_number: b.pr_number,
+                pr_url: b.pr_url.clone(),
+                pr_state: b.pr_state.clone(),
+                abandoned: b.state == "done" && b.outcome.as_deref() != Some("success"),
+            });
+        }
+        Ok(out)
     }
 
     /// What the item is called outside EO Mini: its outside ticket, or else
@@ -2007,27 +2058,28 @@ impl Engine {
     /// as the reviewer filled it in (see `pr_template`), or else what
     /// changed, why and how it was tested, from its entries (see
     /// `pr_description`).
-    fn pr_description(&self, item: &Item) -> Result<String> {
+    fn pr_description(&self, item: &Item, own: &Compiled) -> Result<String> {
         let payloads = self.entry_payloads(item.id)?;
-        if let Some(filled) = crate::pr_template::filled(&payloads) {
+        if let Some(filled) = crate::pr_template::filled(&payloads, own) {
             return Ok(filled);
         }
-        Ok(self.describe(item, &item.body, &payloads))
+        Ok(self.describe(item, &item.body, &payloads, own))
     }
 
     /// What EO Mini recorded of the item's work, without the item's own
     /// text, for the reviewer who fills in the repository's template.
-    pub(crate) fn recorded_work(&self, item: &Item) -> Result<String> {
-        Ok(self.describe(item, "", &self.entry_payloads(item.id)?))
+    pub(crate) fn recorded_work(&self, item: &Item, own: &Compiled) -> Result<String> {
+        Ok(self.describe(item, "", &self.entry_payloads(item.id)?, own))
     }
 
-    fn describe(&self, item: &Item, body: &str, payloads: &[Value]) -> String {
+    fn describe(&self, item: &Item, body: &str, payloads: &[Value], own: &Compiled) -> String {
         crate::pr_description::describe(
             &item.title,
             body,
             Self::reference(item),
             item.last_verified_commit.as_deref(),
             payloads,
+            own,
         )
     }
 
@@ -2786,6 +2838,7 @@ impl Engine {
                 }
                 all
             },
+            secret_patterns: self.item_repo(item)?.secret_patterns(&config),
             size_limit_mb: Some(config.verify.size_limit_mb),
             recheck,
         });
@@ -4433,7 +4486,12 @@ impl Engine {
                 }
                 if opened {
                     let mut data = json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] });
-                    for k in ["labels", "labels_left_off"] {
+                    for k in [
+                        "labels",
+                        "labels_left_off",
+                        "linked_prs",
+                        "linked_prs_left_off",
+                    ] {
                         if !entry[k].is_null() {
                             data[k] = entry[k].clone();
                         }
@@ -4872,10 +4930,12 @@ pub(crate) fn check_pipeline(
     let file = format!("{EOM_DIR}/pipelines/{name}.yaml");
     let findings = validate::validate_pipeline(&file, src, &vctx);
     let pipeline = Pipeline::parse(src).map_err(anyhow::Error::from);
-    let runnable = match &pipeline {
-        Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
-        Err(_) => Ok(()),
-    };
+    let runnable = crate::secret_patterns::check(&config.secret_patterns)
+        .map_err(|e| anyhow!("the settings in {EOM_DIR}/ on the base branch have a problem: {e:#}"))
+        .and_then(|()| match &pipeline {
+            Ok(p) => check_runnable(name, p, rules, &ctx.eom_dir),
+            Err(_) => Ok(()),
+        });
     Ok((pipeline, findings, runnable))
 }
 
