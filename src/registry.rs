@@ -156,7 +156,8 @@ pub struct ProjectRow {
 }
 
 /// The settings a repository without `eom/` runs on (plan §3): the rest
-/// come from the shipped defaults. A committed `eom/repo.yaml` wins.
+/// come from the shipped defaults. A committed `eom/repo.yaml` wins, but for
+/// `secret_patterns` and `reviewers`, which are this computer's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +182,12 @@ pub struct RepoSettings {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Patterns the secret scan looks for besides its built-in ones and
+    /// those in the repository's `eom/` (`crate::secret_patterns`). Kept
+    /// here, out of the repository, whether or not it has `eom/`, since a
+    /// pattern can give away what it guards.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secret_patterns: crate::secret_patterns::SecretPatterns,
     /// The shipped `delivery` asks the person before each push (its
     /// `approve-push` step). Off by default: EO Mini pushes the verified,
     /// scanned commit on its own. (Before this setting, `push_without_asking`
@@ -671,6 +678,7 @@ impl Registry {
         }
         crate::profiles::check_defined(&new.settings.test_profiles)?;
         check_pr_title(new.settings.pr_title.as_deref())?;
+        crate::secret_patterns::check(&new.settings.secret_patterns)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             if self.project(project_id)?.is_none() {
@@ -832,6 +840,11 @@ pub struct RepoChanges {
     /// The whole list; an empty one clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_labels: Option<Vec<String>>,
+    /// Secret patterns to set, by name; an empty one takes that name out.
+    /// Not among `file_settings`: these are kept on this computer beside
+    /// whatever the repository's file has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_before_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1095,6 +1108,9 @@ impl Registry {
         }
         if let Some(v) = &c.pr_labels {
             row.settings.pr_labels = v.clone();
+        }
+        if let Some(changes) = &c.secret_patterns {
+            crate::secret_patterns::change(&mut row.settings.secret_patterns, changes)?;
         }
         if let Some(v) = c.ask_before_push {
             row.settings.ask_before_push = v;

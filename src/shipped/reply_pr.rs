@@ -35,10 +35,11 @@ fn reply(input: &Input) -> Result<Output> {
 
     // Scan every reply before posting any, so a blocked one doesn't leave
     // the others half posted in a different order than planned.
+    let own = crate::secret_patterns::Compiled::new(&remote.secret_patterns)?;
     let mut findings = Vec::new();
     let mut blocked = Vec::new();
     for r in &remote.replies {
-        let found: Vec<_> = crate::scan::scan_text(&r.body)
+        let found: Vec<_> = crate::scan::scan_text(&r.body, &own)
             .into_iter()
             .filter(|f| !remote.allowed_findings.contains(&f.fingerprint))
             .map(|mut f| {

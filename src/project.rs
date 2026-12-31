@@ -72,6 +72,14 @@ pub struct ProjectConfig {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Patterns the secret scan looks for besides its built-in ones
+    /// (`crate::secret_patterns`).
+    #[serde(
+        default,
+        deserialize_with = "crate::secret_patterns::deserialize",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub secret_patterns: crate::secret_patterns::SecretPatterns,
     /// Extra skills and MCP servers each role's worker agent gets
     /// (`crate::agents`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
