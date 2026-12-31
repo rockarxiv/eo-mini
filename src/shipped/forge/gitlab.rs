@@ -180,9 +180,12 @@ impl Forge for Glab {
         Kind::Gitlab
     }
 
-    fn is_public(&self) -> Result<bool> {
+    fn visibility(&self) -> Result<super::Visibility> {
         let v = self.api(&[&self.path("")])?;
-        Ok(v["visibility"] == "public")
+        v["visibility"]
+            .as_str()
+            .and_then(super::Visibility::parse)
+            .context("GitLab didn't say who can read the project")
     }
 
     fn login(&self) -> Result<String> {

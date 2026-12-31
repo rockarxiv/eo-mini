@@ -69,6 +69,13 @@ impl Github {
         gh
     }
 
+    /// Lets this repository's `gh` calls read `other`, another repository on
+    /// the same GitHub, as the signed-in account can.
+    pub fn can_read(&self, other: &Github) {
+        let slug = other.load()["repo"].as_str().unwrap().to_string();
+        self.set("elsewhere", json!({ slug: other.state }));
+    }
+
     pub fn load(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(&self.state).unwrap()).unwrap()
     }

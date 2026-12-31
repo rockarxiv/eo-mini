@@ -17,6 +17,10 @@
 //! one that was already open. A label that can't go on is noted in the entry
 //! and changes nothing else: the PR is open.
 //!
+//! A new PR opens with links to those of the items it waited for in other
+//! repositories (`linked_prs`); a PR that is already open keeps its
+//! description.
+//!
 //! It never pushes anything but the last verified commit, only as a
 //! fast-forward, and never opens a second PR for a branch that had one. Before
 //! a push it scans what the push would add that isn't on the remote yet,
@@ -32,6 +36,7 @@ use super::forge::{NewPr, Opened, Pr, marker};
 use super::verify::{LOCKFILES, binary_paths, item_paths, scan_item};
 use super::{Input, Output, RemoteInput};
 use crate::git::Safe;
+use crate::linked_prs::Links;
 use crate::pr_labels::Labels;
 
 pub fn run(input: &Input) -> Output {
@@ -205,8 +210,12 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                 .clone()
                 .unwrap_or_else(|| crate::ids::random_id("n_", 10));
             let as_draft = version < 3;
-            let body = pr_body(input, remote, &marker_id, as_draft);
-            let regular = pr_body(input, remote, &marker_id, false);
+            let links = match remote.remote() {
+                Some(here) => Links::look_up(&*gh, &here, &remote.linked_items),
+                None => Links::default(),
+            };
+            let body = pr_body(input, remote, &links, &marker_id, as_draft);
+            let regular = pr_body(input, remote, &links, &marker_id, false);
             let fallback = match version {
                 1 => Some(body.as_str()),
                 _ => remote.regular_pr.then_some(regular.as_str()),
@@ -234,6 +243,7 @@ fn publish(input: &Input, version: u32) -> Result<Output> {
                     return Ok(Output::ok("drafts_unsupported", entry));
                 }
             };
+            links.record(&mut entry);
             labels.put_on(&*gh, &pr);
             labels.record(&mut entry);
             if !draft && as_draft {
@@ -284,11 +294,18 @@ fn pr_entry(pr: &Pr, verified: &str) -> Value {
     })
 }
 
-fn pr_body(input: &Input, remote: &RemoteInput, marker_id: &str, draft: bool) -> String {
-    let mut body = input.item.title.clone();
-    if !remote.body.trim().is_empty() {
-        body = remote.body.trim().to_string();
-    }
+fn pr_body(
+    input: &Input,
+    remote: &RemoteInput,
+    links: &Links,
+    marker_id: &str,
+    draft: bool,
+) -> String {
+    let mut body = links.text();
+    body.push_str(match remote.body.trim() {
+        "" => &input.item.title,
+        text => text,
+    });
     if draft {
         body.push_str(&format!(
             "\n\n---\nOpened by EO Mini for {}. It stays a draft until you mark it ready.",

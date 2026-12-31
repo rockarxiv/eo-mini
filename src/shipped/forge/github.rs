@@ -224,11 +224,18 @@ impl Forge for Gh {
         Kind::Github
     }
 
-    /// Whether anyone can read the repository; `eom init` puts `approve-push`
-    /// in front of `publish` when they can.
-    fn is_public(&self) -> Result<bool> {
+    /// An old GitHub Enterprise answers only `private`.
+    fn visibility(&self) -> Result<super::Visibility> {
         let v = self.api(&[&format!("repos/{}", self.repo)])?;
-        Ok(v["private"] == Value::Bool(false))
+        v["visibility"]
+            .as_str()
+            .and_then(super::Visibility::parse)
+            .or(match v["private"] {
+                Value::Bool(true) => Some(super::Visibility::Private),
+                Value::Bool(false) => Some(super::Visibility::Public),
+                _ => None,
+            })
+            .context("GitHub didn't say who can read the repository")
     }
 
     fn login(&self) -> Result<String> {

@@ -121,6 +121,10 @@ When the variable is missing, EO Mini looks for the agent itself before it runs 
 
 `eom log <KEY>` says why, on the `pr_opened` line under `labels_left_off`. EO Mini only uses labels the repository already has: create the label there, or fix its name in `pr_labels` (on GitLab, upper and lower case count). If the forge refused it, the account `gh` or `glab` is signed in as may not set labels in that repository, or its token may not. Put the label on that pull request yourself; EO Mini doesn't relabel one that is open. Items filed after a change to `pr_labels` use it.
 
+## A pull request opened without a link to the other repository's
+
+`eom log <KEY>` says why, on the `pr_opened` line under `linked_prs_left_off`. The usual reasons: the other item had no pull request yet, its pull request was closed, or fewer people can read its repository than this one, so naming it here would give its name away. EO Mini doesn't change the description of an open pull request; add the link yourself if you want it there.
+
 ## `publish` found a secret or a large file
 
 `publish` scans every commit it would push that isn't already on GitHub. A `publish_blocked` entry names the file and line (never the value). Choose `rework` to have the worker remove it, or `allow_finding` if it isn't a real secret; nothing was pushed. Once the worker has removed it, the next `sync` rebuilds the unpushed commits as one, so the commit that held it isn't pushed. That doesn't happen if the commit was already pushed: then the secret is on GitHub, so revoke it.
