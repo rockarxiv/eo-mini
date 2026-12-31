@@ -194,6 +194,49 @@ impl Github {
         })
     }
 
+    /// Records a failed GitHub Actions job on commit `sha`: a check run with
+    /// no text of its own, whose log is `log`, or gone when it's `None`.
+    /// Answers the job's id.
+    pub fn failed_job(&self, sha: &str, name: &str, log: Option<&str>) -> i64 {
+        self.change(|st| {
+            let id = st["next_job"].as_i64().unwrap_or(7000);
+            st["next_job"] = json!(id + 1);
+            if !st["checks"].is_object() {
+                st["checks"] = json!({});
+            }
+            st["checks"]
+                .as_object_mut()
+                .unwrap()
+                .entry(sha.to_string())
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": id,
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "html_url": format!("https://github.com/{SLUG}/actions/runs/500/job/{id}"),
+                    "output": { "title": null, "summary": null, "text": null },
+                }));
+            if !st["job_logs"].is_object() {
+                st["job_logs"] = json!({});
+            }
+            st["job_logs"][id.to_string()] = json!(log);
+            id
+        })
+    }
+
+    /// How often a job's log was downloaded.
+    pub fn logs_read(&self) -> usize {
+        self.load()["calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c.to_string().contains("actions/jobs/"))
+            .count()
+    }
+
     /// Posts a commit status on `sha`, the older way CI reports a result:
     /// `state` is `pending`, `success`, `failure` or `error`. A later one
     /// for the same `context` replaces it.

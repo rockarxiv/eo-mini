@@ -296,6 +296,14 @@ def repo_api(st, method, rest, query, fields):
         state = ("failure" if states & {"failure", "error"}
                  else "success" if states == {"success"} else "pending")
         return {"state": state, "total_count": len(found), "statuses": on_page(found, query)}
+    if len(rest) == 4 and rest[:2] == ["actions", "jobs"] and rest[3] == "logs":
+        log = st.get("job_logs", {}).get(rest[2])
+        if log is None:
+            save(st)
+            fail("Server Error (HTTP 410)")
+        # The log itself, not JSON.
+        sys.stdout.buffer.write(log.encode())
+        return None
     if len(rest) == 2 and rest[0] == "pulls":
         pr = find(st, rest[1])
         if method == "PATCH":

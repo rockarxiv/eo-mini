@@ -13,8 +13,8 @@
 //!   no review body; what the reviewer wrote comes as ordinary notes.
 //! - Checks are the commit's statuses: the latest pipeline jobs and any
 //!   outside statuses. A failed job with `allow_failure` counts as neutral,
-//!   a manual job that never ran as skipped. A failed job's text is the end
-//!   of its log.
+//!   a manual job that never ran as skipped. A failed job comes with the end
+//!   of its log (`job_log`).
 //! - Reviewers are people only; GitLab can't ask a group to review an MR.
 //! - Labels go on with the MR, so a pipeline that looks at them sees them
 //!   from the start. GitLab drops them without a word when the account may
@@ -30,11 +30,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use super::{
-    Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name, repo_path,
+    Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, log_tail, not_found, plain_name,
+    repo_path,
 };
-
-/// The most of a failed job's log passed on, from its end.
-const LOG_TAIL: usize = 3500;
 
 /// Developer access: enough to push.
 const DEVELOPER: i64 = 30;
@@ -368,20 +366,16 @@ impl Forge for Glab {
             bail!("`{sha}` isn't a commit");
         }
         let statuses = self.list(&self.path(&format!("repository/commits/{sha}/statuses")))?;
-        let mut checks = latest_statuses(statuses)
-            .iter()
-            .map(check_of)
-            .collect::<Vec<_>>();
-        // A failed job's log says why; its end is where the error is.
-        for c in checks.iter_mut().filter(|c| c.failing()) {
-            if !c.url.contains("/-/jobs/") || !c.id.chars().all(|ch| ch.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(log) = self.api_text(&[&self.path(&format!("jobs/{}/trace", c.id))]) {
-                c.text = tail(&log, LOG_TAIL);
-            }
-        }
-        Ok(checks)
+        Ok(latest_statuses(statuses).iter().map(check_of).collect())
+    }
+
+    fn is_job(&self, check: &Check) -> bool {
+        check.url.contains("/-/jobs/") && check.id.chars().all(|c| c.is_ascii_digit())
+    }
+
+    fn job_log(&self, check: &Check) -> Result<String> {
+        let log = self.api_text(&[&self.path(&format!("jobs/{}/trace", check.id))])?;
+        Ok(log_tail(&log))
     }
 }
 
@@ -547,23 +541,6 @@ pub fn undraft(title: &str) -> String {
     }
 }
 
-/// The last `limit` bytes of a log, cut at a line.
-fn tail(log: &str, limit: usize) -> String {
-    if log.len() <= limit {
-        return log.to_string();
-    }
-    let mut start = log.len() - limit;
-    while !log.is_char_boundary(start) {
-        start += 1;
-    }
-    let rest = &log[start..];
-    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest);
-    format!(
-        "[… {} earlier bytes of the log cut]\n{rest}",
-        log.len() - rest.len()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,13 +639,5 @@ mod tests {
         );
         assert!(Glab::new("gitlab.com", "app").is_err());
         assert!(Glab::new("gitlab.com/x", "a/b").is_err());
-    }
-
-    #[test]
-    fn a_long_log_keeps_its_end() {
-        let log = format!("{}\nthe error\n", "x".repeat(5000));
-        let t = tail(&log, 100);
-        assert!(t.ends_with("the error\n"), "{t}");
-        assert!(t.starts_with("[… "));
     }
 }
