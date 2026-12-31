@@ -349,6 +349,90 @@ fn a_timed_out_script_is_stopped_with_everything_it_started() {
     }
 }
 
+/// `LINTED` without a worktree: its first job is the script's, run in the
+/// repository.
+#[cfg(unix)]
+const LINT_FIRST: &str = "name: Linted
+steps:
+  - id: lint
+    kind: script
+    run: lint
+    routes: { clean: done, dirty: done, failed: needs-attention }
+  - id: needs-attention
+    kind: person
+    results: [retry, abandon]
+    routes: { retry: $return, abandon: abandoned }
+  - id: done
+    kind: done
+    outcome: success
+  - id: abandoned
+    kind: done
+    outcome: abandoned
+";
+
+/// Freezes one of its own processes, says so, and runs into its time limit.
+/// It ignores a hang-up itself, so the only thing that could stop it before
+/// the limit is its runner going.
+#[cfg(unix)]
+const FROZEN: &str = "#!/bin/sh
+trap '' HUP
+sleep 600 &
+until ps -o stat= -p $! | grep -q T; do kill -STOP $!; sleep 0.1; done
+touch .frozen
+sleep 600
+";
+
+/// Not a test of its own: in a process of its own it creates the item for
+/// `a_runner_outlives_the_process_that_started_it`, which starts the item's
+/// script job, and ends once that script has frozen a process.
+#[cfg(unix)]
+#[test]
+fn starts_a_job_and_goes() {
+    let Some(dir) = std::env::var_os("EOM_TEST_STARTS_A_JOB_IN") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let eom::project::Found::Project(project) = eom::project::Project::find(&dir) else {
+        panic!("not a project");
+    };
+    let engine = eom::engine::Engine::open(*project, eom_bin()).unwrap();
+    engine.create_item(&item("Lint it")).unwrap();
+    eventually("the script to freeze a process", || {
+        dir.join(".frozen").exists()
+    });
+}
+
+/// Stopping a script at its time limit freezes its processes, which are in
+/// the runner's process group. When the process that started the runner ends
+/// just then, the system hangs that group up (SIGHUP), and that must not end
+/// the runner before it has recorded the timeout.
+#[cfg(unix)]
+#[test]
+fn a_runner_outlives_the_process_that_started_it() {
+    let repo = Repo::new(&[]);
+    write(&repo, "eom/pipelines/linted.yaml", LINT_FIRST);
+    write(
+        &repo,
+        "eom/scripts/lint.yaml",
+        "results: [clean, dirty]\ntime_limit: 4s\n",
+    );
+    write(&repo, "eom/scripts/lint", FROZEN);
+    git(&repo.dir, &["add", "eom"]);
+    git(&repo.dir, &["commit", "-q", "-m", "lint"]);
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "starts_a_job_and_goes", "--nocapture"])
+        .env("EOM_TEST_STARTS_A_JOB_IN", &repo.dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    let engine = repo.engine();
+    wait_for_step(&engine, "APP-1", "needs-attention");
+    let f = finished(&engine, "APP-1");
+    assert_eq!(f["cause"], "timeout", "PROBE {}", f["comment"].as_str().unwrap_or_default());
+}
+
 /// Reads the token from the input and answers with it in its comment.
 const ECHO_TOKEN: &str = r#"#!/bin/sh
 input=$(cat)
