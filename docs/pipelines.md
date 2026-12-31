@@ -242,7 +242,7 @@ On the hosts:
 - **Codex.** Nothing is ever installed for a role: its worker is EO Mini's Codex agent with the same access, which has the session's MCP servers and skills. A `read` role has no shell there, and Codex has no other built-in way to read files, so it works from its brief alone. Give a role that has to read the code `run`. Codex can't keep a `run` role's sandbox read-only either: it stays read-only by instruction, as the shipped reviewer does.
 - **Without EO Mini's agents installed**, any role's worker is a general agent with every tool the session has. The brief states the role's limits, and nothing else holds it to them.
 
-An item keeps the roles as they were on the base branch when it started, like the rest of its rules, so a role has to be committed there before an item can use it. The model a role runs on is each person's own choice, never in the repository: `eom models set security-reviewer <model>`. A binary older than own roles refuses a pipeline that names one (`unknown-role`).
+An item keeps the roles as they were on the base branch when it started, like the rest of its rules, so a role has to be committed there before an item can use it. The model a role runs on is each person's own choice, never in the repository: `eom models set security-reviewer <model>`. So is how hard it thinks: `eom effort set security-reviewer high`. A binary older than own roles refuses a pipeline that names one (`unknown-role`).
 
 The person doesn't have to write this by hand: asked for one ("add a security reviewer"), the `eom-agents` skill (the `agents` topic of `guide`) covers the role, its action and its step.
 

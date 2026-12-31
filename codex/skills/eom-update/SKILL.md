@@ -22,6 +22,8 @@ Items already running keep the copy of the rules they started with, so nothing h
 
 Then run `eom models`. Since December 2026 EO Mini's agents name no model, so a worker runs on the session's own model unless the person chose one for its role. If nothing is chosen yet, ask the person, one role at a time (implementer, reviewer, planner), which model it should run on, with "the same as my session" first, and record each other choice with `eom models set <role> <model>` (or the `agent_model_set` tool, with their words as `quote`).
 
+The agents name no effort either: a worker thinks as hard as the session does unless the person chose an effort for its role with `eom effort set <role> <effort>` (or `agent_effort_set`). Up to 0.5.0 the Codex agents fixed `medium`. When you update a Codex setup from there, tell the person that its workers now follow their chat's effort, and that `eom effort set <role> medium --host codex` for each role keeps it as it was. The old agent files hold until `eom install --agent codex` (above) replaces them.
+
 ## 2. Find the repositories
 
 Run `eom project list --json`, then `eom project show <project> --json` for each project (or the `project_list` and `project_read` tools). Each repository has a path. Only a repository with an `eom/` folder at that path needs the next step. One without `eom/` runs the shipped pipelines, so it already has the new ones.

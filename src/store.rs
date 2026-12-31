@@ -139,6 +139,13 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V22,
     },
+    // The effort a lease's worker was asked to run at. An older binary
+    // ignores it and may carry on with a worker whose effort has since
+    // changed, which only keeps the effort it had.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V23,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -372,6 +379,11 @@ CREATE TABLE attachments (
     added_with TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX attachments_item_name ON attachments(item_id, name);
+"#;
+
+/// Per lease: the effort EO Mini asked for, beside the `model` of schema 18.
+const SCHEMA_V23: &str = r#"
+ALTER TABLE leases ADD COLUMN effort TEXT;
 "#;
 
 /// The PR's checks an item ignores (`crate::ignore_checks`), as a JSON list;

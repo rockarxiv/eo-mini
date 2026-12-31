@@ -53,7 +53,7 @@ A role is a file, `eom/roles/<name>.yaml`: what the worker is for, what it may t
 5. Show the person all of it before you write it, and in a sentence what an item will now do differently. Write it only on their yes in chat.
 6. Run `eom validate`, and fix what it reports in your change.
 7. If the role has `skills` or `mcp_servers`, find their exact names and finish as steps 2, 5 and 6 of "How" above say. Without any, there is nothing to install on either host.
-8. Tell the person that items take roles, actions and pipelines from the base branch: only items created after they're committed there use them. Offer to commit them; don't commit or push unless they say so. If they want another model for the role, `agent_model_set` takes its name.
+8. Tell the person that items take roles, actions and pipelines from the base branch: only items created after they're committed there use them. Offer to commit them; don't commit or push unless they say so. If they want another model for the role, or a worker that thinks harder or less hard, `agent_model_set` and `agent_effort_set` take its name.
 
 ## Rules
 

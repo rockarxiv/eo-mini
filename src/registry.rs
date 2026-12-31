@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     REGISTRY_V3,
     REGISTRY_V4,
     REGISTRY_V5,
+    REGISTRY_V6,
 ];
 
 pub const REGISTRY_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -125,6 +126,18 @@ CREATE TABLE branch_prefixes (
 const REGISTRY_V5: &str = r#"
 CREATE TABLE timer_exclusions (
     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+) STRICT;
+"#;
+
+const REGISTRY_V6: &str = r#"
+-- How hard the worker of each agent role thinks on each host, as the person
+-- chose it, apart from its model. No row: the host's own default.
+CREATE TABLE agent_efforts (
+    host    TEXT NOT NULL,
+    role    TEXT NOT NULL,
+    effort  TEXT NOT NULL,
+    set_at  INTEGER NOT NULL,
+    PRIMARY KEY (host, role)
 ) STRICT;
 "#;
 
@@ -1217,6 +1230,50 @@ impl Registry {
         Ok(())
     }
 
+    /// The efforts the person chose, by host and role.
+    pub fn agent_efforts(&self) -> Result<Vec<AgentEffort>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host, role, effort, set_at FROM agent_efforts ORDER BY host, role")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentEffort {
+                host: r.get(0)?,
+                role: r.get(1)?,
+                effort: r.get(2)?,
+                set_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The effort the person chose for `role` on `host`, if any.
+    pub fn agent_effort(&self, host: &str, role: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT effort FROM agent_efforts WHERE host = ?1 AND role = ?2",
+                params![host, role],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets the effort for `role` on `host`; `None` goes back to choosing none.
+    pub fn set_agent_effort(&self, host: &str, role: &str, effort: Option<&str>) -> Result<()> {
+        match effort {
+            Some(e) => self.conn.execute(
+                "INSERT INTO agent_efforts (host, role, effort, set_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (host, role) DO UPDATE SET effort = excluded.effort, set_at = excluded.set_at",
+                params![host, role, e, ids::now_ms()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM agent_efforts WHERE host = ?1 AND role = ?2",
+                params![host, role],
+            )?,
+        };
+        Ok(())
+    }
+
     /// The branch prefix set for exactly this scope: `("", "")` for every
     /// project, `(id, "")` for a project, `(id, repo)` for a repository.
     pub fn branch_prefix_at(&self, project_id: &str, repo: &str) -> Result<Option<String>> {
@@ -1290,6 +1347,15 @@ pub struct AgentModel {
     pub host: String,
     pub role: String,
     pub model: String,
+    pub set_at: i64,
+}
+
+/// An effort the person chose for an agent role on a host.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentEffort {
+    pub host: String,
+    pub role: String,
+    pub effort: String,
     pub set_at: i64,
 }
 

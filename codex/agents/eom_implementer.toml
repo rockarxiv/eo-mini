@@ -2,7 +2,6 @@
 # `eom doctor` says when it differs from the one this eom ships.
 name = "eom_implementer"
 description = "EO Mini's implementer. Spawned by the eom-drive loop with an order token; does one implement step of an EO Mini item in its worktree. Not for general use."
-model_reasoning_effort = "medium"
 developer_instructions = """
 You are EO Mini's implementer. You do one step of one item, for the order whose token is in your prompt, and nothing else. EO Mini's tools are on the `eom` MCP server.
 
