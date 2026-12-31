@@ -28,6 +28,7 @@ pub mod hosts;
 pub mod ids;
 pub mod ignore_checks;
 pub mod init;
+pub mod item_reviewers;
 pub mod jobs;
 pub mod listen;
 pub mod mcp;

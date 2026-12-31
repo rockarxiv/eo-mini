@@ -20,6 +20,8 @@
 //! reported once per PR, so a pipeline can ask for reviewers only once CI
 //! is in. A repository with no checks at all gets it on the second look at
 //! the same head, so a check that hasn't started yet isn't taken for none.
+//! When the person names further reviewers for the item after that
+//! (`crate::item_reviewers`), it is reported once more, for them.
 
 use std::collections::BTreeSet;
 
@@ -270,9 +272,14 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         && !(state["conflict_head"].as_str() == Some(pr.head_sha.as_str())
             && state["conflict_at"].as_i64().unwrap_or(0) >= decided);
 
-    // `watch-pr@2`: CI is in and nothing failed, once per PR.
+    // `watch-pr@2`: CI is in and nothing failed, once per PR, and once more
+    // for each change that named further reviewers after that.
+    let further = remote
+        .new_reviewers
+        .as_ref()
+        .filter(|r| state["reviewers_change"].as_i64() != Some(r.change));
     let checks_passed = version >= 2
-        && state["checks_passed_pr"].as_i64() != Some(n)
+        && (state["checks_passed_pr"].as_i64() != Some(n) || further.is_some())
         && failing.is_empty()
         && if runs.is_empty() {
             let looks = state["no_checks_looks"][&pr.head_sha].as_i64().unwrap_or(0) + 1;
@@ -355,7 +362,12 @@ fn watch(input: &Input, version: u32) -> Result<Output> {
         ("others_commented", e)
     } else if checks_passed {
         state["checks_passed_pr"] = json!(n);
-        ("checks_passed", base.clone())
+        let mut e = base.clone();
+        if let Some(r) = further {
+            state["reviewers_change"] = json!(r.change);
+            e["new_reviewers"] = json!(r.people);
+        }
+        ("checks_passed", e)
     } else {
         ("waiting", base.clone())
     };

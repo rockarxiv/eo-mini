@@ -194,7 +194,7 @@ pub static SHIPPED: &[Manifest] = &[
         name: "request-reviewers",
         version: 1,
         used_as: Use::Step,
-        summary: "Asks the repository's chosen reviewers to review the PR; answers ask when the person hasn't chosen yet.",
+        summary: "Asks the reviewers the person chose, for the item or else for the repository, to review the PR; answers ask when the person hasn't chosen yet.",
         results: &["requested", "none", "ask"],
         outside_text_results: &[],
         safe_to_repeat: true,

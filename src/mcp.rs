@@ -63,6 +63,7 @@ To check what an item would start from before making it, call item_preview with 
 An item's branch is <prefix>/<KEY>; give item_create branch or ticket (an outside key like PROJ-123) only when the person asks for that name, and base_branch only when they name the branch it starts from and its PR targets. \
 Pick item_create's test_profiles yourself from the repository's test profiles (item_preview lists them): the ones covering what the item changes, none for docs-only work, and leave it out when unsure or the change is broad, which runs the whole suite. \
 When the person says to ignore a failing check on an item's pull request, call item_update with ignore_checks, the check's exact name and their words; never decide that yourself. \
+When the person names who should review one item's pull request, pass reviewers to item_create or item_update, for that item only; repo_update is for every item of the repository. \
 blocked_by {item, step} waits until that item reaches the step, and stacks this item's branch and PR on it in the same repository. \
 Change the branch prefix with branch_prefix_set only on the person's yes, with their words as quote. \
 Add or change projects and repositories only on the person's yes, with their words as quote. \
@@ -103,6 +104,9 @@ pub struct ItemCreateParams {
     /// Checks on this item's pull request whose failure shouldn't send it back, by the exact name GitHub or GitLab shows. Only when the person says to ignore a check for this item; never your own idea. Every other check still counts.
     #[serde(default)]
     pub ignore_checks: Vec<String>,
+    /// Who reviews this item's pull request, in place of the repository's reviewers: GitHub logins or GitLab usernames, or a GitHub org/team; ["none"] for nobody. Only when the person names them for this item; never your own idea. Leave it out for the repository's reviewers.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
     /// Files the person gave for this work (screenshots, logs, specs), copied into EO Mini now; its workers read them with attachment_read. At most 8, 20 MiB each.
     #[serde(default)]
     pub attachments: Vec<AttachmentParam>,
@@ -409,6 +413,9 @@ pub struct ItemUpdateParams {
     /// The checks on its pull request whose failure shouldn't send it back, by the exact name GitHub or GitLab shows (a failed check's name is in the item's checks_failed entry). The whole list: it replaces the one the item has, and [] ignores none. Only when the person says to ignore a check. Any time before it ends, also after the check failed.
     #[serde(default)]
     pub ignore_checks: Option<Vec<String>>,
+    /// Who reviews its pull request, as in item_create: the whole list, for this item only; ["none"] for nobody, [] goes back to the repository's reviewers. Only when the person says so. Any time before it ends, also once others were asked: the new names are asked too, and nobody is asked twice.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
     /// Files to add, as in item_create's attachments; the ones it has stay. Like the title and body, until it ends, but not while a worker holds an order on it or it's in review.
     #[serde(default)]
     pub add_attachments: Vec<AttachmentParam>,
@@ -1283,7 +1290,7 @@ impl Server {
 
     #[tool(
         name = "item_create",
-        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. attachments copies files the person gave (screenshots, logs, specs) onto it for its workers. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out). ignore_checks names pull request checks to ignore, only on the person's words.",
+        description = "Create a work item and start it on its pipeline. Returns its key, its branch and what it waits on. attachments copies files the person gave (screenshots, logs, specs) onto it for its workers. Its branch is <prefix>/<KEY> unless branch or ticket says otherwise; base_branch sets where it starts and where its PR goes. test_profiles picks which tests its checks run (the whole suite when left out). ignore_checks names pull request checks to ignore, and reviewers who reviews this item's pull request in place of the repository's reviewers, both only on the person's words.",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,
@@ -1313,6 +1320,7 @@ impl Server {
                 base_branch: p.base_branch,
                 test_profiles: p.test_profiles,
                 ignore_checks: p.ignore_checks,
+                reviewers: p.reviewers,
                 attachments,
             })?;
             Ok(serde_json::to_value(created)?)
@@ -1642,7 +1650,7 @@ impl Server {
 
     #[tool(
         name = "item_update",
-        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\", \"add this screenshot to EOM-12\"). Its title and body, and files added with add_attachments, can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles and ignore_checks can change until it ends; an item sent back only by checks it now ignores goes back to watching its pull request. The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
+        description = "Change a filed item on the person's words (\"retitle EOM-12\", \"EOM-14 should wait for EOM-13 too\", \"add this screenshot to EOM-12\"). Its title and body, and files added with add_attachments, can change until it ends, but not while a worker holds an order on it or it's in review; later briefs show the new text. What it waits for (add_blocked_by, remove_blocked_by), its branch or ticket and its base_branch can change only while it waits to start; one left with nothing to wait for starts. Its test_profiles and ignore_checks can change until it ends; an item sent back only by checks it now ignores goes back to watching its pull request. So can who reviews its pull request (reviewers). The whole change is checked first, and nothing is written if any part is refused. Fields left out stay as they are.",
         annotations(
             destructive_hint = false,
             idempotent_hint = true,
@@ -1670,6 +1678,7 @@ impl Server {
                     base_branch: p.base_branch,
                     test_profiles: p.test_profiles,
                     ignore_checks: p.ignore_checks,
+                    reviewers: p.reviewers,
                     add_attachments,
                 },
                 &p.quote,

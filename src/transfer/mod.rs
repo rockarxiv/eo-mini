@@ -157,6 +157,8 @@ struct ItemData {
     test_profiles: Option<Vec<String>>,
     #[serde(default)]
     ignore_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewers: Option<Vec<String>>,
     created_at: i64,
 }
 
@@ -410,7 +412,7 @@ fn contents(m: &Manifest) -> Vec<String> {
 const NOT_IN_FILE: &[&str] = &[
     "secrets kept with `eom secret`",
     "files git ignores, such as .env, the files `verify.copy` brings in, and what setup installed",
-    "the reviewers, models, reviewer choices and other settings of the computer it came from",
+    "the repository's reviewers, the models, reviewer choices and other settings of the computer it came from",
     "the workers' chats, the call log and the job logs",
 ];
 
