@@ -146,6 +146,12 @@ const MIGRATIONS: &[Migration] = &[
         contract: 2,
         sql: SCHEMA_V23,
     },
+    // Who reviews an item's pull request, when it isn't the repository's
+    // reviewers. An older binary ignores the list and asks the repository's.
+    Migration {
+        contract: 2,
+        sql: SCHEMA_V24,
+    },
 ];
 
 /// SQL, over `item_blockers b JOIN items bi ON bi.id = b.blocker_id`: the
@@ -390,6 +396,12 @@ ALTER TABLE leases ADD COLUMN effort TEXT;
 /// none for the usual, where every check counts.
 const SCHEMA_V22: &str = r#"
 ALTER TABLE items ADD COLUMN ignore_checks TEXT;
+"#;
+
+/// Who reviews the item's PR (`crate::item_reviewers`), as a JSON list, in
+/// place of the repository's reviewers: none for those, `[]` for nobody.
+const SCHEMA_V24: &str = r#"
+ALTER TABLE items ADD COLUMN reviewers TEXT;
 "#;
 
 /// Files an item's workers added (`crate::worker_files`): results and

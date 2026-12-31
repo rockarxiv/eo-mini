@@ -142,12 +142,21 @@ pub struct RemoteInput {
     /// The item's pull request, once there is one.
     #[serde(default)]
     pub pr_number: Option<i64>,
-    /// For `request-reviewers@1`: who the person said reviews this
-    /// repository's PRs (GitHub logins or GitLab usernames, or a GitHub
-    /// `org/team`). Missing when they
-    /// haven't said yet; empty when they said nobody.
+    /// For `request-reviewers@1`: who the person said reviews this item's
+    /// PR, or else this repository's PRs (GitHub logins or GitLab usernames,
+    /// or a GitHub `org/team`). Missing when they haven't said yet; empty
+    /// when they said nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// `reviewers` were named for this item alone (`crate::item_reviewers`),
+    /// not for the repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewers_of_item: bool,
+    /// The people the person added after reviewers were asked on this PR:
+    /// `watch-pr@2` says `checks_passed` again for them, and
+    /// `request-reviewers@1` asks only them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_reviewers: Option<NewReviewers>,
     /// For `watch-pr`: usernames whose comments and reviews turn into work
     /// besides those of everyone who can push (`crate::commenters`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -224,6 +233,16 @@ pub struct RemoteInput {
     /// after that item merges, so its PR can be moved off it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacked_on_branch: Option<String>,
+}
+
+/// Reviewers to ask beyond the ones asked already.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewReviewers {
+    pub people: Vec<String>,
+    /// The change that named them, by its event's id: a watch reports each
+    /// change once.
+    #[serde(default)]
+    pub change: i64,
 }
 
 /// A reply the person approved, for `reply-pr`.

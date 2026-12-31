@@ -23,6 +23,10 @@
 //!   until it ends: an item one of them already sent back goes back to its
 //!   PR watch, unless a worker is on it.
 //!
+//! - **Who reviews its pull request** (`crate::item_reviewers`), until it
+//!   ends: they are asked once its checks pass, also when others were asked
+//!   before.
+//!
 //! The whole change is checked before anything is written: an item that
 //! isn't there, the item itself as its own blocker, a blocker to remove that
 //! isn't one, a loop of items waiting on each other, a step the blocker's
@@ -40,6 +44,7 @@ use serde_json::{Value, json};
 use crate::branches::{Wanted, branch_commit, check_name, clash};
 use crate::engine::{Engine, Item};
 use crate::ignore_checks::Moved;
+use crate::item_reviewers::Heeded;
 use crate::pipeline::Kind;
 
 /// How many of an item's edits a brief shows.
@@ -69,6 +74,9 @@ pub struct ItemEdit {
     pub test_profiles: Option<Vec<String>>,
     /// The PR's checks it ignores, by name, in full; empty ignores none.
     pub ignore_checks: Option<Vec<String>>,
+    /// Who reviews its PR in place of the repository's reviewers, in full;
+    /// `none` for nobody, empty goes back to the repository's.
+    pub reviewers: Option<Vec<String>>,
     /// Files to attach (`crate::attachments`), already read. Like the title
     /// and body, they are what the item asks for.
     pub add_attachments: Vec<crate::attachments::NewAttachment>,
@@ -125,9 +133,10 @@ impl Engine {
             && edit.base_branch.is_none()
             && edit.test_profiles.is_none()
             && edit.ignore_checks.is_none()
+            && edit.reviewers.is_none()
         {
             bail!(
-                "say what to change: title, body, add_attachments, add_blocked_by, remove_blocked_by, branch, ticket, base_branch, test_profiles or ignore_checks"
+                "say what to change: title, body, add_attachments, add_blocked_by, remove_blocked_by, branch, ticket, base_branch, test_profiles, ignore_checks or reviewers"
             );
         }
         let item = self.item(key)?;
@@ -276,6 +285,14 @@ impl Engine {
             }
             None => None,
         };
+        // Who reviews its pull request: any time before it ends.
+        let reviewers = match &edit.reviewers {
+            Some(asked) => {
+                let own = crate::item_reviewers::choose(asked)?;
+                (own != item.reviewers).then_some(own)
+            }
+            None => None,
+        };
         // Whether its worktree holds nothing beyond the last verified
         // commit, so it can leave a worker's step without one.
         let clean = ignored.is_none()
@@ -365,6 +382,13 @@ impl Engine {
                 json!({ "from": item.ignore_checks, "to": names }),
             );
         }
+        if let Some(own) = &reviewers {
+            let text = crate::item_reviewers::shown;
+            changes.insert(
+                "reviewers".into(),
+                json!({ "from": text(item.reviewers.as_ref()), "to": text(own.as_ref()) }),
+            );
+        }
         if changes.is_empty() {
             return Ok(json!({
                 "status": "unchanged",
@@ -375,7 +399,7 @@ impl Engine {
         }
         let changed_fields: Vec<String> = changes.keys().cloned().collect();
 
-        let moved = self.tx(|| {
+        let (moved, heeded) = self.tx(|| {
             // Checked again under the write lock: a worker may have taken
             // an order, or the item may have started, since the checks above.
             let now_item = self.item_by_id(item.id)?;
@@ -427,6 +451,12 @@ impl Engine {
                     params![crate::ignore_checks::column(names), item.id],
                 )?;
             }
+            if let Some(own) = &reviewers {
+                self.conn().execute(
+                    "UPDATE items SET reviewers = ?1 WHERE id = ?2",
+                    params![crate::item_reviewers::column(own.as_ref()), item.id],
+                )?;
+            }
             if gates != before {
                 self.conn()
                     .execute("DELETE FROM item_blockers WHERE item_id = ?1", [item.id])?;
@@ -457,10 +487,15 @@ impl Engine {
                 "item_edited",
                 json!({ "changes": changes, "quote": quote, "channel": channel }),
             )?;
-            match &ignored {
-                Some(_) => self.heed_ignored(item.id, clean),
-                None => Ok(Moved::No),
-            }
+            let moved = match &ignored {
+                Some(_) => self.heed_ignored(item.id, clean)?,
+                None => Moved::No,
+            };
+            let heeded = match &reviewers {
+                Some(_) => self.heed_reviewers(item.id)?,
+                None => Heeded::No,
+            };
+            Ok((moved, heeded))
         })?;
 
         if matches!(moved, Moved::Back(_)) {
@@ -468,9 +503,13 @@ impl Engine {
             self.drop_empty_leftovers(&item)?;
         }
         let mut notes: Vec<String> = Vec::new();
-        if gates != before || matches!(moved, Moved::LooksNow | Moved::Back(_)) {
+        if gates != before
+            || matches!(moved, Moved::LooksNow | Moved::Back(_))
+            || heeded != Heeded::No
+        {
             // A blocked item that no longer waits for anything starts now,
-            // and so does a look at the PR that's due.
+            // and so does a look at the PR, or a request for reviews, that's
+            // due.
             if let Err(e) = self.tick() {
                 notes.push(format!("It couldn't start yet: {e:#}"));
             }
@@ -567,6 +606,10 @@ impl Engine {
                         .into(),
                 ),
             }
+        }
+        if reviewers.is_some() {
+            out["reviewers"] = crate::item_reviewers::shown(after.reviewers.as_ref());
+            notes.extend(self.reviewers_notes(&after, heeded)?);
         }
         if !notes.is_empty() {
             out["notes"] = json!(notes);

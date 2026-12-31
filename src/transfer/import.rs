@@ -274,6 +274,16 @@ impl Engine {
         if !item.ignore_checks.is_empty() {
             notes.push(crate::ignore_checks::meaning(&item.ignore_checks));
         }
+        // An empty list is nobody, as the file's own item had it.
+        item.reviewers = match item.reviewers.take() {
+            Some(own) if own.is_empty() => Some(own),
+            Some(own) => crate::item_reviewers::choose(&own)?,
+            None => None,
+        };
+        notes.extend(crate::item_reviewers::meaning(
+            item.reviewers.as_ref(),
+            &here.pipeline,
+        ));
         let step = here
             .pipeline
             .step(&item.step)
@@ -888,9 +898,9 @@ impl Engine {
             "INSERT INTO items (key, title, body, fields, pipeline, snapshot_id, state, step, return_step,
                 step_attempts, cycles, parked, branch, worktree_path, base_commit, last_verified_commit,
                 last_reviewed_commit, approved_commit, pushed_commit, pr_number, pr_url, pr_state, pr_branch,
-                base_branch, ticket, test_profiles, repo, paused_at, paused_quote, created_at, updated_at, ignore_checks)
+                base_branch, ticket, test_profiles, repo, paused_at, paused_quote, created_at, updated_at, ignore_checks, reviewers)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?27, ?30)",
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?27, ?30, ?31)",
             params![
                 key,
                 item.title.trim(),
@@ -925,6 +935,7 @@ impl Engine {
                 format!("imported from {file_name}; it waits for the person's word to start"),
                 item.created_at.clamp(0, now),
                 crate::ignore_checks::column(&item.ignore_checks),
+                crate::item_reviewers::column(item.reviewers.as_ref()),
             ],
         )?;
         Ok(self.conn().last_insert_rowid())
