@@ -325,7 +325,8 @@ fn a_script_stopped_by_a_signal_is_failed_and_says_so() {
 }
 
 /// Everything a timed-out script started stops with it, before its item
-/// moves on, so nothing it left behind races the cleanup.
+/// moves on, so nothing it left behind races the cleanup. On macOS this is
+/// also where a runner could be hung up by its script's own processes.
 #[cfg(unix)]
 #[test]
 fn a_timed_out_script_is_stopped_with_everything_it_started() {
@@ -336,9 +337,7 @@ fn a_timed_out_script_is_stopped_with_everything_it_started() {
     let engine = repo.engine();
     let key = engine.create_item(&item("Lint it")).unwrap().key;
     wait_for_step(&engine, &key, "needs-attention");
-    let f = finished(&engine, &key);
-    let evs: String = events(&engine, &key).iter().map(|(k, d)| format!("{k} {d}\n")).collect();
-    assert_eq!(f["cause"], "timeout", "PROBE {}\nEVENTS {evs}", f["comment"].as_str().unwrap_or_default());
+    assert_eq!(finished(&engine, &key)["cause"], "timeout");
     for file in [".bg-pid", ".bg-pid2"] {
         let pid: u32 = std::fs::read_to_string(repo.worktree(&key).join(file))
             .unwrap()
@@ -371,8 +370,7 @@ steps:
 ";
 
 /// Freezes one of its own processes, says so, and runs into its time limit.
-/// It ignores a hang-up itself, so the only thing that could stop it before
-/// the limit is its runner going.
+/// It ignores a hang-up itself, so only its runner's end could cut it short.
 #[cfg(unix)]
 const FROZEN: &str = "#!/bin/sh
 trap '' HUP
@@ -405,7 +403,8 @@ fn starts_a_job_and_goes() {
 /// Stopping a script at its time limit freezes its processes, which are in
 /// the runner's process group. When the process that started the runner ends
 /// just then, the system hangs that group up (SIGHUP), and that must not end
-/// the runner before it has recorded the timeout.
+/// the runner before it has recorded the timeout. Here the script does the
+/// freezing, so it doesn't hang on the moment.
 #[cfg(unix)]
 #[test]
 fn a_runner_outlives_the_process_that_started_it() {
@@ -430,7 +429,7 @@ fn a_runner_outlives_the_process_that_started_it() {
     let engine = repo.engine();
     wait_for_step(&engine, "APP-1", "needs-attention");
     let f = finished(&engine, "APP-1");
-    assert_eq!(f["cause"], "timeout", "PROBE {}", f["comment"].as_str().unwrap_or_default());
+    assert_eq!(f["cause"], "timeout", "{f}");
 }
 
 /// Reads the token from the input and answers with it in its comment.

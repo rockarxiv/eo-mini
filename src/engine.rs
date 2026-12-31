@@ -3767,7 +3767,6 @@ impl Engine {
                     None => now - started > UNRECORDED_GRACE_MS,
                 });
             if gone {
-                crate::jobs::probe(&format!("GONE {} lock {:?} pid {:?} info {:?} now-started {}", job.id, jobs::runner_gone(&self.data_dir, &job.id), job.pid, job.pid.map(|p| proc::info(p as u32)), now - started));
                 // It may have written its result just before exiting.
                 if let Some(res) = jobs::read_result(&self.data_dir, &job.id) {
                     if self.finish_job(&job, &res)? {
@@ -4760,7 +4759,7 @@ impl Engine {
         // printed anything (a script's own output goes to its run log).
         let said = fs::read_to_string(jobs::log_path(&self.data_dir, &job.id))
             .ok()
-            .map(|l| crate::shipped::tail(l.trim(), 5000))
+            .map(|l| crate::shipped::tail(l.trim(), 500))
             .filter(|l| !l.is_empty());
         let res = JobResult::failure(
             &job.id,
@@ -4892,9 +4891,7 @@ impl Engine {
         let start = proc::start_time(pid);
         // Reap it when it ends, so a long-lived process doesn't collect zombies.
         let reaper = std::thread::spawn(move || {
-            let pid = child.id();
-            let w = child.wait();
-            crate::jobs::probe(&format!("REAPED runner {pid}: {w:?}"));
+            let _ = child.wait();
         });
         if std::env::var_os("EOM_TIMER_WAIT").as_deref() == Some(std::ffi::OsStr::new("1")) {
             runners.0.push(reaper);

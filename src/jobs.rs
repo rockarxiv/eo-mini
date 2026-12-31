@@ -225,11 +225,11 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     }
     // Everything this job starts stops with it (on Windows, a job object).
     proc::enter_job_group();
+    // Stopping a script at its time limit can hang up this runner's own group.
+    proc::outlive_hang_up();
     let me = proc::me();
     let start = proc::start_time(me);
     paths::ensure_private_dir(&dir(&data_dir))?;
-    probe_signals();
-    probe(&format!("runner start {id}"));
     // Held until this runner has written the job's result and returns (or
     // ends some other way): while it's held, nobody takes the job for dead.
     let _running = hold_lock(&data_dir, id);
@@ -288,7 +288,6 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         input_value["secrets"] = serde_json::json!(secrets);
     }
     drop(store);
-    probe("locked and recorded");
     let input = input_value.to_string();
     let limit = Duration::from_secs(limit.unwrap_or(3600).max(1) as u64);
     // The run log starts with what the script got, its secrets left out.
@@ -324,7 +323,6 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
         }
     };
     let ran = run_script(cmd, &label, &input, limit);
-    probe("run_script returned");
     crate::runlog::append(
         &run_log,
         &match &ran {
@@ -539,11 +537,8 @@ fn read_bounded(mut r: impl Read, max: usize, keep_end: bool) -> (Vec<u8>, bool)
 fn stop(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        probe("stopping");
         let tree = proc::kill_tree(child.id());
-        probe(&format!("killed {tree:?}"));
-        let w = child.wait();
-        probe(&format!("waited {w:?}"));
+        let _ = child.wait();
         let until = Instant::now() + Duration::from_secs(5);
         while tree.iter().any(|p| proc::alive(*p, None)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
@@ -554,40 +549,6 @@ fn stop(child: &mut std::process::Child) {
         // On Windows the runner's job object ends the rest with the runner.
         let _ = child.kill();
         let _ = child.wait();
-    }
-}
-
-#[cfg(unix)]
-pub fn probe(what: &str) {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1_000_000;
-    let (pid, ppid, pg, sid) = unsafe { (libc::getpid(), libc::getppid(), libc::getpgrp(), libc::getsid(0)) };
-    eprintln!("[{t} {pid} ppid {ppid} pg {pg} sid {sid}] {what}");
-}
-
-#[cfg(unix)]
-extern "C" fn probe_handler(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-    unsafe {
-        let from = (*info).si_pid();
-        let code = (*info).si_code;
-        let line = format!("PROBE SIGNAL {sig} code {code} from pid {from}, my ppid {}\n", libc::getppid());
-        libc::write(2, line.as_ptr().cast(), line.len());
-        if sig != libc::SIGCONT {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn probe_signals() {
-    for sig in 1..32 {
-        if [libc::SIGKILL, libc::SIGSTOP, libc::SIGCHLD, libc::SIGPIPE].contains(&sig) { continue; }
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = probe_handler as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
-        }
     }
 }
 

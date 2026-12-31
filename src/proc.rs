@@ -242,6 +242,29 @@ pub fn enter_job_group() {
     crate::win::enter_job_group();
 }
 
+/// Lets this process, a job's runner, live through a hang-up (SIGHUP).
+///
+/// Unix hangs up a whole process group when the group is orphaned while a
+/// process in it is stopped, and `kill_tree` stops processes in the runner's
+/// own group. Without this, the runner could be ended in the middle of
+/// stopping a script at its time limit, before it wrote that down, and its
+/// job was taken for dead. The group is orphaned when the process that started
+/// the runner ends, which is often another runner. On macOS it also happened
+/// with that process still there, as the stopped script's own processes ended,
+/// when all of them ran in launchd's session.
+///
+/// It's a handler that does nothing, not `SIG_IGN`: the scripts a runner
+/// starts would inherit an ignored signal, and a handler they don't.
+pub fn outlive_hang_up() {
+    #[cfg(unix)]
+    {
+        extern "C" fn nothing(_: libc::c_int) {}
+        let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler does nothing, which is async-signal-safe.
+        unsafe { libc::signal(libc::SIGHUP, handler) };
+    }
+}
+
 /// Sets how `cmd` starts a job's runner so it leads a group of its own: its
 /// own process group on Unix, so a signal reaches its whole tree; on Windows
 /// a new console process group without a window, out of the caller's job
