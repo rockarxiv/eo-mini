@@ -624,6 +624,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         pr_title: None,
         act_on_comments_from: Vec::new(),
         pr_labels: Vec::new(),
+        pr_assignees: None,
         secret_patterns: Default::default(),
         agents: Default::default(),
     };
@@ -929,6 +930,33 @@ fn pull_request_labels_are_a_list_of_names() {
     );
     let f = check("[automated, \"bug, ui\"]").1;
     has_message(&f, "pr-labels", "bug, ui");
+    assert_eq!(f.len(), 1, "{f:?}");
+}
+
+#[test]
+fn pull_request_assignees_are_a_list_of_usernames() {
+    let check = |list: &str| {
+        validate::validate_project_config(
+            "repo.yaml",
+            &format!("base_branch: main\npr_assignees: {list}\n"),
+        )
+    };
+    for (given, kept) in [
+        ("[\"@me\", jane.doe]", Some(vec!["@me", "jane.doe"])),
+        // Nobody isn't the same as not set, which is the person.
+        ("[]", Some(vec![])),
+        ("null", None),
+    ] {
+        let (c, f) = check(given);
+        assert!(f.is_empty(), "{f:?}");
+        let c = c.unwrap().pr_assignees;
+        assert_eq!(
+            c.as_ref().map(|l| l.iter().map(String::as_str).collect()),
+            kept
+        );
+    }
+    let f = check("[jane, acme/web-team]").1;
+    has_message(&f, "pr-assignees", "acme/web-team");
     assert_eq!(f.len(), 1, "{f:?}");
 }
 

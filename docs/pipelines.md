@@ -344,6 +344,25 @@ pr_labels:
 
 A label that can't be one is reported by `eom validate` and `eom doctor` as `pr-labels`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Who a pull request is assigned to
+
+`publish` assigns each pull request it opens to the person, with nobody in the chat: to the account `gh` or `glab` is signed in as on the computer that opens it. `pr_assignees` names other people, in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--pr-assignees "jane.doe, @me"` on `eom repo add`/`update`, for a repository without `eom/`):
+
+```yaml
+pr_assignees:
+  - "@me"        # the account gh or glab is signed in as; keep the quotes, YAML needs them
+  - jane.doe
+```
+
+- **Not set, or nobody.** Without the setting (or with `null`), it's `["@me"]`. `[]` leaves new pull requests to nobody; on the command line that is `none`, and `""` clears the setting.
+- **Who can be named.** Up to 10 people, by username; not a team, a group or an app. GitHub can assign those with access to the repository. On GitLab, EO Mini assigns only the project's members, its groups' included. GitLab Free keeps one assignee on a merge request; EO Mini sends them in the order of the list.
+- **Nobody holds up the pull request.** Assigning comes right after it opens. Somebody who has no access, or whom the account `gh` or `glab` is signed in as may not assign, is left off, and the others go on. `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list who was assigned (`assignees`) and who wasn't, with why (`assignees_left_off`). `eom doctor` says who new pull requests are assigned to, and names somebody who can't be.
+- **A bot's account.** When `gh` or `glab` is signed in with an app's token, there's no person behind `@me`, so the pull request opens with nobody assigned; a bot that is an ordinary account is assigned like a person. Name the people instead, or `[]`.
+- **Only as it opens.** A pull request that is already open keeps the assignees it has, and so does one somebody else opened from the item's branch. If `publish` was cut short right after it opened the pull request, its retry assigns it.
+- **When it applies.** To items filed after the change: an open item keeps the settings it started with, from its base commit. Without the setting, an item that was open before EO Mini assigned pull requests gets its own assigned to the person too.
+
+It isn't the list of `reviewers`, whom EO Mini asks for a review. A name that can't be a username is reported by `eom validate` and `eom doctor` as `pr-assignees`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
+
 ### What a failed check brings back
 
 `watch-pr`'s `checks_failed` sends the item back with each failing check on the pull request's head commit: its name, how it ended, what its CI wrote on it and its address. For a job of the forge's own CI (GitHub Actions, GitLab CI) the end of its log, up to 3,500 bytes, goes with it, so the worker sees the error without opening the page.
@@ -516,6 +535,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `test-profile` | Each name under `test_profiles` is lowercase letters, digits, `-` and `_` (at most 40), isn't `all` or `none` (built in), and has at least one command. |
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
 | `pr-labels` | Each label in `pr_labels` has a name, on one line, without a comma. |
+| `pr-assignees` | `pr_assignees` has at most 10 names, each a GitHub or GitLab username or `"@me"`; not a team, a group or an app. |
 | `secret-patterns` | Each name under `secret_patterns` is lowercase letters, digits, `-` and `_` (at most 40), and its pattern is a regular expression on one line, of at most 1,000 characters, that needs some text to match, doesn't match ordinary text, and doesn't hold a real token. |
 | `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |

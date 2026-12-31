@@ -823,6 +823,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: labels EO Mini puts on each pull request it opens, as the person said, like ["automated"]. Only labels the repository already has: EO Mini creates none.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// For a repository without eom/: whom EO Mini assigns each pull request it opens to, as the person said: GitHub or GitLab usernames, not teams or apps; [] for nobody. Unset, it's the person: the account gh or glab is signed in as, which a list can name as "@me", as in ["@me", "jane.doe"].
+    #[serde(default)]
+    pub pr_assignees: Option<Vec<String>>,
     /// Regular expressions the secret scan looks for besides its built-in ones, by name, as the person asked, like {"acme-token": "acme_[a-z0-9]{32}"}: their company's token format, or internal host names. Describe what a secret looks like; never put a real one in. Kept on this computer, never in the repository, whether or not it has eom/; patterns everyone who works on the repository should have go under secret_patterns in its eom/ file, unless they give away what they guard.
     #[serde(default)]
     pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
@@ -876,6 +879,9 @@ pub struct RepoUpdateParams {
     /// Labels for the pull requests EO Mini opens, as in repo_add. Give the whole list, with the labels that stay; [] clears it.
     #[serde(default)]
     pub pr_labels: Option<Vec<String>>,
+    /// Whom EO Mini assigns the pull requests it opens to, as in repo_add. Give the whole list, with the names that stay; ["@me"] is the person again, [] nobody.
+    #[serde(default)]
+    pub pr_assignees: Option<Vec<String>>,
     /// Secret patterns to add or change on this computer, by name, as in repo_add; "" removes that one. The others stay as they are. Works for a repository with eom/ too, beside the patterns its file has.
     #[serde(default)]
     pub secret_patterns: Option<crate::secret_patterns::SecretPatterns>,
@@ -2294,6 +2300,10 @@ impl Server {
                             .transpose()?
                             .unwrap_or_default(),
                         pr_labels: crate::pr_labels::list(&p.pr_labels.unwrap_or_default())?,
+                        pr_assignees: p
+                            .pr_assignees
+                            .map(|l| crate::pr_assignees::list(&l))
+                            .transpose()?,
                         secret_patterns: p.secret_patterns.unwrap_or_default(),
                         ask_before_push: p.ask_before_push.unwrap_or(false),
                         no_sandbox: p.no_sandbox.unwrap_or(false),
@@ -2355,6 +2365,10 @@ impl Server {
                     pr_labels: p
                         .pr_labels
                         .map(|l| crate::pr_labels::list(&l))
+                        .transpose()?,
+                    pr_assignees: p
+                        .pr_assignees
+                        .map(|l| crate::pr_assignees::list(&l).map(Some))
                         .transpose()?,
                     secret_patterns: p.secret_patterns,
                     ask_before_push: p.ask_before_push,

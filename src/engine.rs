@@ -1985,6 +1985,7 @@ impl Engine {
             new_reviewers,
             act_on_comments_from: config.act_on_comments_from.clone(),
             pr_labels: config.pr_labels.clone(),
+            pr_assignees: crate::pr_assignees::wanted(config.pr_assignees.as_deref()),
             linked_items: Vec::new(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
@@ -4489,6 +4490,8 @@ impl Engine {
                     for k in [
                         "labels",
                         "labels_left_off",
+                        "assignees",
+                        "assignees_left_off",
                         "linked_prs",
                         "linked_prs_left_off",
                     ] {

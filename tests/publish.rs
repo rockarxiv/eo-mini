@@ -112,10 +112,19 @@ fn project() -> (Repo, Github) {
 
 /// The project with these labels in its `pr_labels`.
 fn labelled_project(labels: &[&str]) -> (Repo, Github) {
+    project_with(|c| c.pr_labels = labels.iter().map(|l| l.to_string()).collect())
+}
+
+/// The project with these people in its `pr_assignees`.
+fn assigned_project(people: &[&str]) -> (Repo, Github) {
+    project_with(|c| c.pr_assignees = Some(people.iter().map(|p| p.to_string()).collect()))
+}
+
+fn project_with(set: impl FnOnce(&mut eom::project::ProjectConfig)) -> (Repo, Github) {
     let repo = Repo::with(&[("test.sh", "echo fine\n")], |c| {
         c.test_cmd = Some("sh test.sh".into());
         c.github_repo = Some(common::github::SLUG.into());
-        c.pr_labels = labels.iter().map(|l| l.to_string()).collect();
+        set(c);
     });
     std::fs::write(repo.dir.join("eom/pipelines/pr.yaml"), PR).unwrap();
     std::fs::write(repo.dir.join("eom/pipelines/hold.yaml"), HOLD).unwrap();
@@ -1328,7 +1337,7 @@ fn a_retry_labels_the_pr_the_try_before_it_opened() {
 }
 
 #[test]
-fn a_pr_someone_opened_by_hand_is_not_labelled() {
+fn a_pr_someone_opened_by_hand_is_not_labelled_or_assigned() {
     let (repo, gh) = labelled_project(&["automated"]);
     gh.set("labels", json!(["automated"]));
     let engine = repo.engine();
@@ -1356,4 +1365,120 @@ fn a_pr_someone_opened_by_hand_is_not_labelled() {
     assert_eq!(gh.prs().len(), 1);
     assert!(gh.pr(1)["labels"].is_null(), "{}", gh.pr(1));
     assert!(entry["labels"].is_null(), "{entry}");
+    assert!(gh.pr(1)["assignees"].is_null(), "{}", gh.pr(1));
+    assert!(entry["assignees"].is_null(), "{entry}");
+}
+
+/// Publishes an item's first pull request: the item, and what `publish`
+/// noted.
+fn publish_one(repo: &Repo) -> (Engine, Driver, String, Value) {
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = ready_to_publish(&engine, &driver, repo);
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "opened", "{entry}");
+    (engine, driver, key, entry)
+}
+
+#[test]
+fn a_new_pr_is_assigned_to_the_person_unless_the_setting_says_otherwise() {
+    let (repo, gh) = project();
+    let (engine, _driver, key, entry) = publish_one(&repo);
+    assert_eq!(gh.pr(1)["assignees"], json!(["me"]));
+    assert_eq!(entry["assignees"], json!(["me"]), "{entry}");
+    assert!(entry["assignees_left_off"].is_null(), "{entry}");
+
+    // Someone hands the PR over; a later push leaves that alone.
+    gh.set_pr(1, |p| p["assignees"] = json!(["sam"]));
+    decide(&engine, &key, "again");
+    wait_for_step(&engine, &key, "look");
+    let (result, entry) = published(&engine, &key);
+    assert_eq!(result, "unchanged_draft", "{entry}");
+    assert_eq!(gh.pr(1)["assignees"], json!(["sam"]));
+    assert!(entry["assignees"].is_null(), "{entry}");
+}
+
+#[test]
+fn a_new_pr_is_assigned_to_nobody_when_the_setting_is_empty() {
+    let (repo, gh) = assigned_project(&[]);
+    let (_engine, _driver, _key, entry) = publish_one(&repo);
+    assert!(gh.pr(1)["assignees"].is_null());
+    assert!(entry["assignees"].is_null(), "{entry}");
+    assert!(entry["assignees_left_off"].is_null(), "{entry}");
+    assert!(!gh.load()["calls"].to_string().contains("assignees"));
+}
+
+#[test]
+fn a_new_pr_is_assigned_to_those_named_who_can_be() {
+    let (repo, gh) = assigned_project(&["sam", "stranger", "@me", "ann"]);
+    gh.set("collaborators", json!(["sam", "ann"]));
+    // As where a repository takes fewer people than are named.
+    gh.set("assignee_limit", json!(2));
+    let (engine, _driver, _key, entry) = publish_one(&repo);
+    let set = json!(["sam", "me"]);
+    assert_eq!(gh.pr(1)["assignees"], set);
+    assert_eq!(entry["assignees"], set, "{entry}");
+    let off = &entry["assignees_left_off"];
+    let why = |i: usize| off[i]["why"].as_str().unwrap();
+    assert_eq!(off.as_array().unwrap().len(), 2, "{entry}");
+    assert_eq!(off[0]["assignee"], "stranger", "{entry}");
+    assert!(why(0).contains("no access to the repository"), "{entry}");
+    assert_eq!(off[1]["assignee"], "ann", "{entry}");
+    assert!(why(1).contains("GitHub didn't assign them"), "{entry}");
+    // The history of the item says so too.
+    let opened: String = engine
+        .store
+        .conn()
+        .query_row(
+            "SELECT data FROM events WHERE kind = 'pr_opened'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let opened: Value = serde_json::from_str(&opened).unwrap();
+    assert_eq!(opened["assignees"], set, "{opened}");
+    assert_eq!(&opened["assignees_left_off"], off, "{opened}");
+}
+
+#[test]
+fn a_pr_opens_with_nobody_when_nobody_can_be_assigned() {
+    // A token that may not assign people.
+    let (repo, gh) = project();
+    gh.set("assignees_forbidden", json!(true));
+    let (engine, _driver, key, entry) = publish_one(&repo);
+    assert_recorded_open(&engine, &gh, &key);
+    assert!(entry["assignees"].is_null(), "{entry}");
+    let why = entry["assignees_left_off"][0]["why"].as_str().unwrap();
+    assert!(
+        why.contains("GitHub refused it") && why.contains("HTTP 403"),
+        "{entry}"
+    );
+
+    // An app's token, which has no person's account behind it.
+    let (repo, gh) = project();
+    gh.set("app_token", json!(true));
+    let (engine, _driver, key, entry) = publish_one(&repo);
+    assert_recorded_open(&engine, &gh, &key);
+    let off = &entry["assignees_left_off"][0];
+    assert_eq!(off["assignee"], "@me", "{entry}");
+    let why = off["why"].as_str().unwrap();
+    assert!(why.contains("name somebody in `pr_assignees`"), "{entry}");
+}
+
+#[test]
+fn a_retry_assigns_the_pr_the_try_before_it_opened() {
+    let (repo, gh) = project();
+    gh.set("lose_next_open", json!(true));
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = ready_to_publish(&engine, &driver, &repo);
+    wait_for_step(&engine, &key, "needs-attention");
+    assert!(gh.pr(1)["assignees"].is_null());
+    decide(&engine, &key, "retry");
+    wait_for_step(&engine, &key, "look");
+    assert_eq!(gh.prs().len(), 1);
+    assert_eq!(gh.pr(1)["assignees"], json!(["me"]));
+    let (_, entry) = published(&engine, &key);
+    assert_eq!(entry["assignees"], json!(["me"]), "{entry}");
 }

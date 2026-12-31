@@ -402,6 +402,64 @@ fn a_repository_without_eom_keeps_its_pr_labels_in_the_registry() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_its_pr_assignees_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Assign", "description": "Assignees", "key_prefix": "ASG", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |extra: Value| {
+        let mut v = json!({
+            "project": "Assign", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "add the web client"
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let e = refused(
+        &mut c,
+        "repo_add",
+        add(json!({ "pr_assignees": ["acme/web-team"] })),
+    );
+    assert!(e.contains("pr_assignees"), "{e}");
+    ok(&mut c, "repo_add", add(json!({})));
+    ok(&mut c, "project_use", json!({ "project": "Assign" }));
+    let shown = |c: &mut Client| {
+        ok(c, "project_read", json!({}))["repos"][0]["pr_assignees"]["value"].clone()
+    };
+    assert_eq!(shown(&mut c), json!(["@me"]), "the person when not set");
+    for (given, kept) in [
+        (json!(["@me", "@jane.doe"]), json!(["@me", "jane.doe"])),
+        (json!([]), json!([])),
+    ] {
+        ok(
+            &mut c,
+            "repo_update",
+            json!({ "repo": "web", "quote": "assign them so", "pr_assignees": given }),
+        );
+        assert_eq!(shown(&mut c), kept);
+    }
+
+    // On the command line `none` is nobody and "" clears it; a change to
+    // something else leaves it.
+    let mut change = |args: &[&str], want: Value| {
+        let out = eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(shown(&mut c), want, "{args:?}");
+    };
+    change(&["--pr-assignees", "sam, @me"], json!(["sam", "@me"]));
+    change(&["--reviewers", "none"], json!(["sam", "@me"]));
+    change(&["--pr-assignees", "none"], json!([]));
+    change(&["--pr-assignees", ""], json!(["@me"]));
+}
+
+#[test]
 fn a_repository_without_eom_keeps_whose_comments_count_in_the_registry() {
     let parent = tempfile::tempdir().unwrap();
     let host = Host::start();

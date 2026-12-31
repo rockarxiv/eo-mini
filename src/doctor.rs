@@ -934,6 +934,7 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
         checks.push(ok(format!("Pull requests go to {}", remote.describe())));
         pr_template_check(p, remote.kind, checks);
         pr_labels_check(p, &remote, checks);
+        pr_assignees_check(p, &remote, checks);
         secret_patterns_check(p, Some(&remote), checks);
         return;
     }
@@ -962,6 +963,7 @@ fn forge_checks(p: &Project, checks: &mut Vec<Check>) {
     pr_template_check(p, remote.kind, checks);
     if installed {
         pr_labels_check(p, &remote, checks);
+        pr_assignees_check(p, &remote, checks);
     }
     secret_patterns_check(p, installed.then_some(&remote), checks);
 }
@@ -1042,6 +1044,45 @@ fn pr_labels_check(p: &Project, remote: &crate::shipped::forge::Remote, checks: 
     for (label, why) in labels.left_off {
         checks.push(warn(
             format!("New {word}s open without the label `{label}` that `pr_labels` names"),
+            why,
+        ));
+    }
+}
+
+/// Whom new pull requests are assigned to, so a name that can't be shows
+/// before one opens. What can't be a username at all is `eom validate`'s. An
+/// account that can't be told is only worth a word where the setting asks
+/// for it: other checks say when nobody is signed in.
+fn pr_assignees_check(
+    p: &Project,
+    remote: &crate::shipped::forge::Remote,
+    checks: &mut Vec<Check>,
+) {
+    let setting = p.config.pr_assignees.as_deref();
+    let wanted: Vec<String> = crate::pr_assignees::wanted(setting)
+        .into_iter()
+        .filter(|n| crate::pr_assignees::problem(n).is_none())
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let Ok(forge) = remote.open() else {
+        return;
+    };
+    let word = remote.kind.pr_word();
+    let people = crate::pr_assignees::Assignees::look_up(&*forge, &wanted);
+    if !people.known.is_empty() {
+        checks.push(ok(format!(
+            "New {word}s are assigned to {}",
+            people.known.join(", ")
+        )));
+    }
+    if setting.is_none() {
+        return;
+    }
+    for (name, why) in people.left_off {
+        checks.push(warn(
+            format!("New {word}s open without the assignee `{name}` that `pr_assignees` names"),
             why,
         ));
     }

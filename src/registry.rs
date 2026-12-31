@@ -182,6 +182,11 @@ pub struct RepoSettings {
     /// (`crate::pr_labels`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_labels: Vec<String>,
+    /// Whom `publish` assigns the pull requests it opens to: `@me`, the
+    /// account it opens them with, when not set, and nobody when empty
+    /// (`crate::pr_assignees`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_assignees: Option<Vec<String>>,
     /// Patterns the secret scan looks for besides its built-in ones and
     /// those in the repository's `eom/` (`crate::secret_patterns`). Kept
     /// here, out of the repository, whether or not it has `eom/`, since a
@@ -840,6 +845,10 @@ pub struct RepoChanges {
     /// The whole list; an empty one clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_labels: Option<Vec<String>>,
+    /// `Some(Some(list))` sets the assignees (an empty list for nobody);
+    /// `Some(None)` clears the setting, which means `@me` again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_assignees: Option<Option<Vec<String>>>,
     /// Secret patterns to set, by name; an empty one takes that name out.
     /// Not among `file_settings`: these are kept on this computer beside
     /// whatever the repository's file has.
@@ -885,6 +894,9 @@ impl RepoChanges {
         }
         if self.pr_labels.is_some() {
             v.push("pr_labels");
+        }
+        if self.pr_assignees.is_some() {
+            v.push("pr_assignees");
         }
         if self.no_sandbox.is_some() {
             v.push("no_sandbox");
@@ -1108,6 +1120,9 @@ impl Registry {
         }
         if let Some(v) = &c.pr_labels {
             row.settings.pr_labels = v.clone();
+        }
+        if let Some(v) = &c.pr_assignees {
+            row.settings.pr_assignees = v.clone();
         }
         if let Some(changes) = &c.secret_patterns {
             crate::secret_patterns::change(&mut row.settings.secret_patterns, changes)?;

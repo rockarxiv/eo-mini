@@ -230,6 +230,7 @@ pub fn settings_config(row: &RepoRow) -> Result<ProjectConfig> {
     c.pr_title = row.settings.pr_title.clone();
     c.act_on_comments_from = row.settings.act_on_comments_from.clone();
     c.pr_labels = row.settings.pr_labels.clone();
+    c.pr_assignees = row.settings.pr_assignees.clone();
     // Not `secret_patterns`: a scan takes those from the row itself, for
     // every repository (`RepoCtx::secret_patterns`).
     c.verify.sandbox = !row.settings.no_sandbox;

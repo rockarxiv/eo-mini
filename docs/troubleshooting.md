@@ -123,6 +123,10 @@ When the variable is missing, EO Mini looks for the agent itself before it runs 
 
 `eom log <KEY>` says why, on the `pr_opened` line under `labels_left_off`. EO Mini only uses labels the repository already has: create the label there, or fix its name in `pr_labels` (on GitLab, upper and lower case count). If the forge refused it, the account `gh` or `glab` is signed in as may not set labels in that repository, or its token may not. Put the label on that pull request yourself; EO Mini doesn't relabel one that is open. Items filed after a change to `pr_labels` use it.
 
+## A pull request opened with nobody assigned, or the wrong person
+
+Without `pr_assignees`, EO Mini assigns a new pull request to the account `gh` or `glab` is signed in as (`gh auth status`, `glab auth status`). Name other people there, or set it to `[]` for nobody; items filed after the change use it. `eom log <KEY>` says who was left off and why, on the `pr_opened` line under `assignees_left_off`: somebody without access to the repository, an account that may not assign people there, or more people than the forge takes (one on GitLab Free). Assign that pull request yourself; EO Mini doesn't change one that is open.
+
 ## A pull request opened without a link to the other repository's
 
 `eom log <KEY>` says why, on the `pr_opened` line under `linked_prs_left_off`. The usual reasons: the other item had no pull request yet, its pull request was closed, fewer people can read its repository than this one, so naming it here would give its name away, or its address matches one of your `secret_patterns`. EO Mini doesn't change the description of an open pull request; add the link yourself if you want it there.
