@@ -1,38 +1,27 @@
-# Temporary: how often one macOS test fails with and without PR 137. Deleted with this branch.
+# Temporary: why one macOS test fails now and then. Not for merging.
 name: probe
 on: push
 permissions:
   contents: read
 jobs:
   probe:
-    name: ${{ matrix.what }} ${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
-        what: [without, with]
-        n: [1, 2]
-        include:
-          - what: without
-            ref: 23f03adef4d601001db04456e1f37c3d10ff2183
-          - what: with
-            ref: 63e92560c410f381ab57a55ad028d7ae8c6a140a
+        n: [1, 2, 3, 4]
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ matrix.ref }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Say what the job recorded
-        run: |
-          perl -0pi -e 's/assert_eq!\(finished\(&engine, &key\)\["cause"\], "timeout"\);/let f = finished(&engine, &key);\n    assert_eq!(f["cause"], "timeout", "PROBE {f} EVENTS {:?}", events(&engine, &key));/' tests/scripts.rs
-          grep -c PROBE tests/scripts.rs
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sw_vers; uname -a; sysctl hw.ncpu
       - run: cargo test --locked --test scripts --no-run
       - name: Run the file again and again
         run: |
-          end=$((SECONDS + 780)); n=0; bad=0
+          end=$((SECONDS + 720)); n=0; bad=0
           while [ $SECONDS -lt $end ]; do
             n=$((n+1))
-            cargo test --locked --test scripts > out.txt 2>&1 || { bad=$((bad+1)); grep -E "FAILED|PROBE" out.txt | cut -c1-3000; }
+            cargo test --locked --test scripts > out.txt 2>&1 || { bad=$((bad+1)); echo "=== run $n"; grep -A60 "^---- a_timed_out" out.txt | cut -c1-6000; grep " FAILED" out.txt; }
           done
-          echo "RESULT ${{ matrix.what }}: $bad of $n runs failed"
+          echo "RESULT ${{ matrix.n }}: $bad of $n runs failed"

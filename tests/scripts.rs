@@ -336,7 +336,9 @@ fn a_timed_out_script_is_stopped_with_everything_it_started() {
     let engine = repo.engine();
     let key = engine.create_item(&item("Lint it")).unwrap().key;
     wait_for_step(&engine, &key, "needs-attention");
-    assert_eq!(finished(&engine, &key)["cause"], "timeout");
+    let f = finished(&engine, &key);
+    let evs: String = events(&engine, &key).iter().map(|(k, d)| format!("{k} {d}\n")).collect();
+    assert_eq!(f["cause"], "timeout", "PROBE {}\nEVENTS {evs}", f["comment"].as_str().unwrap_or_default());
     for file in [".bg-pid", ".bg-pid2"] {
         let pid: u32 = std::fs::read_to_string(repo.worktree(&key).join(file))
             .unwrap()
