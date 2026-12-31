@@ -1785,6 +1785,9 @@ impl Engine {
         let mut remote = self.remote_input(item, &ir.rules)?;
         if name == "publish" {
             remote.nonce = Some(self.outbox_nonce(item.id, "publish", &step.id)?);
+            if item.pr_number.is_none() {
+                remote.linked_items = self.linked_items(item, remote.forge.as_ref())?;
+            }
         }
         input.remote = Some(remote);
         self.queue_job(
@@ -1956,6 +1959,7 @@ impl Engine {
             },
             act_on_comments_from: config.act_on_comments_from.clone(),
             pr_labels: config.pr_labels.clone(),
+            linked_items: Vec::new(),
             title: crate::pr_description::title_as(
                 config.pr_title.as_deref(),
                 &item.title,
@@ -1978,6 +1982,44 @@ impl Engine {
             ignore_checks: item.ignore_checks.clone(),
             replies: self.pending_replies(item.id)?,
         })
+    }
+
+    /// The items in other repositories that `item` waited for, for the links
+    /// its new PR opens with (`linked_prs`). `forge` is where its own go.
+    fn linked_items(
+        &self,
+        item: &Item,
+        forge: Option<&crate::shipped::forge::Remote>,
+    ) -> Result<Vec<crate::linked_prs::LinkedItem>> {
+        let gates = self.gates(item.id)?;
+        if gates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let here = self.item_repo(item)?.name;
+        let mut out = Vec::new();
+        for (b, _) in gates {
+            // A repository that has left the project, or moved, has no forge
+            // here; the script says so.
+            let ctx = self.item_repo(&b).ok();
+            let name = match &ctx {
+                Some(c) => c.name.clone(),
+                None => b.repo.clone().unwrap_or_default(),
+            };
+            let there = ctx.and_then(|c| c.forge());
+            if name == here || (there.is_some() && there.as_ref() == forge) {
+                continue;
+            }
+            out.push(crate::linked_prs::LinkedItem {
+                key: b.key.clone(),
+                repo: name,
+                forge: there,
+                pr_number: b.pr_number,
+                pr_url: b.pr_url.clone(),
+                pr_state: b.pr_state.clone(),
+                abandoned: b.state == "done" && b.outcome.as_deref() != Some("success"),
+            });
+        }
+        Ok(out)
     }
 
     /// What the item is called outside EO Mini: its outside ticket, or else
@@ -4392,7 +4434,12 @@ impl Engine {
                 }
                 if opened {
                     let mut data = json!({ "pr": entry["pr_number"], "url": entry["pr_url"], "draft": entry["draft"] });
-                    for k in ["labels", "labels_left_off"] {
+                    for k in [
+                        "labels",
+                        "labels_left_off",
+                        "linked_prs",
+                        "linked_prs_left_off",
+                    ] {
                         if !entry[k].is_null() {
                             data[k] = entry[k].clone();
                         }

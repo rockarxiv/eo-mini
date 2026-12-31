@@ -29,6 +29,7 @@ pub mod ids;
 pub mod ignore_checks;
 pub mod init;
 pub mod jobs;
+pub mod linked_prs;
 pub mod listen;
 pub mod mcp;
 pub mod models;
