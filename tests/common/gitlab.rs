@@ -72,6 +72,22 @@ impl Gitlab {
         gl
     }
 
+    /// The same GitLab as another clone sees it: its merge requests as they
+    /// are now, in the clone at `dir`.
+    pub fn seen_from(&self, dir: &Path) -> Gitlab {
+        let common = git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let gl = Gitlab {
+            _tmp: tempfile::tempdir().unwrap(),
+            remote: self.remote.clone(),
+            state: Path::new(&common).join("fake-gitlab.json"),
+        };
+        gl.save(&self.load());
+        gl
+    }
+
     pub fn load(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(&self.state).unwrap()).unwrap()
     }

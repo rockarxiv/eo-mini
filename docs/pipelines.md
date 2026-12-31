@@ -327,6 +327,26 @@ act_on_comments_from:
 
 It isn't the list of `reviewers`, whom EO Mini asks for a review and which is kept on each computer. A name that can't be a username is reported by `eom validate` and `eom doctor` as `act-on-comments-from`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Links to pull requests in other repositories
+
+When an item waited for one in another repository of the project (`blocked_by`), its pull request opens with a link to that item's pull request, above the description or the filled-in template, so a reviewer sees both:
+
+```markdown
+This change builds on work in another repository:
+
+- https://github.com/acme/api/pull/12 (not merged yet when this one opened)
+```
+
+Nothing has to be set. It works between GitHub and GitLab too.
+
+- **Which ones.** Every item it waited for directly, in another repository, whose pull request is open or merged as this one opens. One with no pull request yet, one closed without being merged, and one whose item was abandoned aren't linked. Neither is one in the same repository.
+- **A repository fewer people can read is never named.** A link shows the other repository's name to everyone who can read the pull request. So a public repository's pull request links only to public ones, and an internal one's never to a private one. A private repository's pull request links to any the item waited for. A repository on a company's own server counts as public only for pull requests on that server. When EO Mini can't check, it leaves the link out. The description then says nothing about it.
+- **Only as it opens.** EO Mini doesn't change the description of an open pull request, so the words after a link say how the other one stood when this one opened, and a pull request that opens later isn't added. A `new_pr` gets its links anew.
+- **What was left out.** `publish`'s entry and the `pr_opened` line in `eom log <KEY>` list the links (`linked_prs`) and the items without one, with why (`linked_prs_left_off`). A link never holds up the pull request.
+- **Items from another computer.** An imported item doesn't bring along what it waited for, so a pull request it opens has no links.
+
+The link closes and merges nothing. GitHub and GitLab may note in the other pull request that this one mentions it.
+
 ### The repository's own pull request template
 
 When the repository has a pull request template (a merge request template on GitLab), the pull request opens with it filled in, in place of the description above. EO Mini calls no model, so the reviewer fills it in as part of its approval; no extra agent runs. Nothing has to be set, and no action file has to change: EO Mini adds this to the brief and the answer itself.
@@ -336,7 +356,7 @@ When the repository has a pull request template (a merge request template on Git
 - **What EO Mini checks.** `submit` refuses an approval whose text ticks a box that `ticked` doesn't account for, looks like it holds a secret or, on GitLab, has a slash command (like `/merge`) that the template doesn't have. It can't tell whether the words are true: the brief tells the reviewer to say only what the record or the change shows, to write "not recorded" otherwise, and to leave unticked every box that speaks for a person, like an agreement or a check by hand.
 - **When it isn't used.** A pipeline without a reviewer, and a new pull request (`new_pr`) for work committed after the first one opened, get EO Mini's own description. Later pushes never rewrite an open pull request's description.
 
-EO Mini's own line and hidden marker still come after the text. `eom doctor` names the template it found on the base branch.
+EO Mini's own line and hidden marker still come after the text, and links to pull requests in other repositories (above) before it. `eom doctor` names the template it found on the base branch.
 
 ## Routing rules
 

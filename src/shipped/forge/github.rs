@@ -14,7 +14,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Check, Comment, Forge, Kind, NewPr, Opened, Pr, encode, not_found, plain_name};
+use super::{
+    Check, Comment, Forge, Kind, NewPr, Opened, Pr, Visibility, encode, not_found, plain_name,
+};
 
 #[derive(Deserialize)]
 struct RawRef {
@@ -220,11 +222,18 @@ impl Forge for Gh {
         Kind::Github
     }
 
-    /// Whether anyone can read the repository; `eom init` puts `approve-push`
-    /// in front of `publish` when they can.
-    fn is_public(&self) -> Result<bool> {
+    /// An old GitHub Enterprise answers only `private`.
+    fn visibility(&self) -> Result<Visibility> {
         let v = self.api(&[&format!("repos/{}", self.repo)])?;
-        Ok(v["private"] == Value::Bool(false))
+        v["visibility"]
+            .as_str()
+            .and_then(Visibility::parse)
+            .or(match v["private"] {
+                Value::Bool(true) => Some(Visibility::Private),
+                Value::Bool(false) => Some(Visibility::Public),
+                _ => None,
+            })
+            .context("GitHub didn't say who can read the repository")
     }
 
     fn login(&self) -> Result<String> {

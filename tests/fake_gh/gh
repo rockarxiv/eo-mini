@@ -28,6 +28,7 @@ def fail(msg, code=1):
 
 STATE = os.path.join(common_dir(), "fake-github.json")
 LOCK = STATE + ".lock"
+HELD = []
 
 
 def lock():
@@ -38,15 +39,32 @@ def lock():
     while True:
         try:
             os.mkdir(LOCK)
+            HELD.append(LOCK)
             break
         except FileExistsError:
             if time.time() > deadline:
                 fail("the fake GitHub stayed locked")
             time.sleep(0.01)
-    atexit.register(lambda: os.rmdir(LOCK))
 
 
+def unlock():
+    while HELD:
+        os.rmdir(HELD.pop())
+
+
+atexit.register(unlock)
 lock()
+
+
+def look_elsewhere(path):
+    """Turns to another fake GitHub repository's own state, for a call that
+    names that repository. One lock at a time, so two can't wait for each
+    other."""
+    global STATE, LOCK
+    unlock()
+    STATE, LOCK = path, path + ".lock"
+    lock()
+    return load()
 
 
 def load():
@@ -137,6 +155,10 @@ def api(args):
     elif parts[:1] == ["repos"] and "/".join(parts[1:3]) == st["repo"]:
         rest = parts[3:]
         out = repo_api(st, method, rest, query, fields)
+    elif parts[:1] == ["repos"] and method == "GET" and "/".join(parts[1:3]) in st.get("elsewhere", {}):
+        save(st)
+        st = look_elsewhere(st["elsewhere"]["/".join(parts[1:3])])
+        out = repo_api(st, method, parts[3:], query, fields)
     else:
         save(st)
         fail(f"Not Found (HTTP 404): {path}")
@@ -156,7 +178,7 @@ def find(st, n):
 def repo_api(st, method, rest, query, fields):
     if rest == []:
         return {"full_name": st["repo"], "private": st.get("private", True),
-                "visibility": "private" if st.get("private", True) else "public"}
+                "visibility": st.get("visibility", "private" if st.get("private", True) else "public")}
     if rest == ["pulls"] and method == "GET":
         head = query.get("head", [None])[0]
         state = query.get("state", ["open"])[0]
