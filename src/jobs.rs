@@ -225,6 +225,8 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     }
     // Everything this job starts stops with it (on Windows, a job object).
     proc::enter_job_group();
+    // Stopping a script at its time limit can hang up this runner's own group.
+    proc::outlive_hang_up();
     let me = proc::me();
     let start = proc::start_time(me);
     paths::ensure_private_dir(&dir(&data_dir))?;
