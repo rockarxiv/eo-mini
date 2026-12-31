@@ -178,6 +178,10 @@ pub struct RemoteInput {
     /// For the scans before a push: allowed fingerprints and the size limit.
     #[serde(default)]
     pub allowed_findings: Vec<String>,
+    /// What the secret scan looks for besides its built-in rules
+    /// (`crate::secret_patterns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<crate::secret_patterns::SecretPattern>,
     #[serde(default)]
     pub size_limit_mb: Option<u64>,
     /// Agent settings the item's change edits, for the PR's description.
@@ -354,6 +358,10 @@ pub struct VerifyInput {
     /// item and in `eom/allowed-findings.yaml`.
     #[serde(default)]
     pub allowed_findings: Vec<String>,
+    /// What the secret scan looks for besides its built-in rules
+    /// (`crate::secret_patterns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<crate::secret_patterns::SecretPattern>,
     /// New and binary files over this many megabytes fail `staged-files`.
     /// A job queued without it only warns, as phase 1 did.
     #[serde(default)]

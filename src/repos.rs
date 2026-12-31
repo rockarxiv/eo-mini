@@ -62,6 +62,19 @@ impl RepoCtx {
             .is_some_and(|r| r.settings.ask_before_push)
     }
 
+    /// What the secret scan looks for in an item of this repository besides
+    /// the built-in rules: the patterns in the item's rules, and those kept
+    /// on this computer as they are now.
+    pub fn secret_patterns(
+        &self,
+        rules: &ProjectConfig,
+    ) -> Vec<crate::secret_patterns::SecretPattern> {
+        crate::secret_patterns::for_item(
+            &rules.secret_patterns,
+            self.row.as_ref().map(|r| &r.settings.secret_patterns),
+        )
+    }
+
     /// Who reviews the PRs EO Mini opens here, as the person said: missing
     /// until they say, empty for nobody.
     pub fn reviewers(&self) -> Option<Vec<String>> {
@@ -217,6 +230,8 @@ pub fn settings_config(row: &RepoRow) -> Result<ProjectConfig> {
     c.pr_title = row.settings.pr_title.clone();
     c.act_on_comments_from = row.settings.act_on_comments_from.clone();
     c.pr_labels = row.settings.pr_labels.clone();
+    // Not `secret_patterns`: a scan takes those from the row itself, for
+    // every repository (`RepoCtx::secret_patterns`).
     c.verify.sandbox = !row.settings.no_sandbox;
     Ok(c)
 }

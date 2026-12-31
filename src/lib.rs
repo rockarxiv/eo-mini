@@ -54,6 +54,7 @@ pub mod runlog;
 pub mod sandbox;
 pub mod scan;
 pub mod scripts;
+pub mod secret_patterns;
 pub mod secrets;
 pub mod shell;
 pub mod shipped;
