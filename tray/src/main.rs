@@ -156,9 +156,10 @@ fn main() {
 
     let theme = Theme::native();
     let window = build_window(&event_loop, theme, windowed);
-    let webview = {
+    probe("web view begins");
+    let webview = build_webview(&window, || {
         let p = proxy.clone();
-        let builder = WebViewBuilder::new()
+        WebViewBuilder::new()
             .with_html(panel::page(theme, windowed))
             .with_transparent(!windowed)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -166,12 +167,9 @@ fn main() {
                 if let Some(m) = Message::parse(req.body()) {
                     let _ = p.send_event(UserEvent::Page(m));
                 }
-            });
-        probe("web view begins");
-        let w = build_webview(builder, &window);
-        probe("web view made");
-        w
-    };
+            })
+    });
+    probe("web view made");
 
     #[cfg(windows)]
     {
@@ -496,14 +494,26 @@ fn build_window(
         .expect("eom-tray can't open its window")
 }
 
-fn build_webview(builder: WebViewBuilder, window: &Window) -> WebView {
-    #[cfg(not(target_os = "linux"))]
-    let webview = builder.build(window);
+/// Makes the web view in `window`, each try from a new `builder`.
+fn build_webview(window: &Window, builder: impl Fn() -> WebViewBuilder<'static>) -> WebView {
+    // The web view's own processes outlive the tray that started them for a
+    // moment, and until they're gone a new one can't have their folder. A
+    // tray that an update or the other kind starts again comes in just then.
+    #[cfg(windows)]
+    let webview = single::once_free(single::FREED, win::folder_in_use, || {
+        builder().build(window).inspect_err(|e| {
+            probe(&format!("no web view: {e}"));
+            // The next try makes its own.
+            win::remove_children(window);
+        })
+    });
+    #[cfg(target_os = "macos")]
+    let webview = builder().build(window);
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
-        builder.build_gtk(window.default_vbox().expect("tao's GTK box"))
+        builder().build_gtk(window.default_vbox().expect("tao's GTK box"))
     };
     webview.expect("eom-tray can't start its web view")
 }
@@ -699,13 +709,13 @@ fn position(state: &State, window: &Window) {
 #[cfg(windows)]
 mod win {
     use tao::platform::windows::WindowExtWindows;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{ERROR_BUSY, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY,
+        DestroyWindow, GW_CHILD, GetWindow, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -759,6 +769,33 @@ mod win {
                 _ => {}
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    /// Whether the web view couldn't start because another one's processes
+    /// still have its folder (`eom-tray.exe.WebView2`, beside the program).
+    pub fn folder_in_use(e: &wry::Error) -> bool {
+        // HRESULT_FROM_WIN32, which windows-sys doesn't have.
+        const BUSY: u32 = 0x8007_0000 | ERROR_BUSY;
+        matches!(
+            e,
+            wry::Error::WebView2Error(webview2_com::Error::WindowsError(e))
+                if e.code().0 as u32 == BUSY
+        )
+    }
+
+    /// Removes what's in `window`: wry leaves the empty window it made for a
+    /// web view that then didn't start. Call it on the window's own thread.
+    pub fn remove_children(window: &tao::window::Window) {
+        // SAFETY: the window is alive and this is its thread, and its
+        // children's.
+        unsafe {
+            loop {
+                let child = GetWindow(window.hwnd() as HWND, GW_CHILD);
+                if child.is_null() || DestroyWindow(child) == 0 {
+                    break;
+                }
+            }
         }
     }
 

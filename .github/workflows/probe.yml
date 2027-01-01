@@ -4,23 +4,98 @@ permissions:
   contents: read
   actions: read
 env:
-  BUILT: "53173264557"   # the run whose build job made the instrumented tray
+  BEFORE: "53173264557"   # the run that built main with log lines
   CARGO_TERM_COLOR: always
 jobs:
-  loop:
-    name: loop ${{ matrix.mode }} ${{ matrix.n }}
+  build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc
+      - shell: bash
+        run: .github/scripts/build-release.sh x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built
+          path: |
+            eom-x86_64-pc-windows-msvc/
+            eom-x86_64-pc-windows-msvc.zip
+            eom-x86_64-pc-windows-msvc.zip.sha256
+  controls:
+    name: ${{ matrix.from }} to ${{ matrix.to }} ${{ matrix.mode }} own=${{ matrix.own }} ${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
+        n: [1, 2]
         mode: [early, settled]
-        n: [1, 2, 3, 4]
+        from: [published, before]
+        include:
+          - {from: published, to: published, own: 0, secs: 600}
+          - {from: before, to: before, own: 1, secs: 600}
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$BUILT" -R "$GITHUB_REPOSITORY" -n built
+        run: |
+          mkdir before published fixed
+          gh run download "$BEFORE" -R "$GITHUB_REPOSITORY" -n built -D before
+          gh release download v0.5.0 -R "$GITHUB_REPOSITORY" -p '*windows*' -D published
+          (cd published && /c/Windows/System32/tar.exe -xf eom-x86_64-pc-windows-msvc.zip && ls -R)
+          [ "${{ matrix.to }}" != fixed ] || gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n built -D fixed
       - shell: bash
-        run: probe/loop.sh ${{ matrix.mode }} 1200
+        run: OWN=${{ matrix.own }} probe/loop.sh ${{ matrix.mode }} ${{ matrix.secs }} ${{ matrix.from }}/eom-x86_64-pc-windows-msvc ${{ matrix.to }}/eom-x86_64-pc-windows-msvc.zip
+  loop:
+    needs: build
+    name: ${{ matrix.from }} to ${{ matrix.to }} ${{ matrix.mode }} ${{ matrix.n }}
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+        mode: [early, settled]
+        from: [published, fixed]
+        to: [fixed]
+        own: [0]
+        secs: [1200]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir before published fixed
+          gh run download "$BEFORE" -R "$GITHUB_REPOSITORY" -n built -D before
+          gh release download v0.5.0 -R "$GITHUB_REPOSITORY" -p '*windows*' -D published
+          (cd published && /c/Windows/System32/tar.exe -xf eom-x86_64-pc-windows-msvc.zip && ls -R)
+          [ "${{ matrix.to }}" != fixed ] || gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n built -D fixed
+      - shell: bash
+        run: OWN=${{ matrix.own }} probe/loop.sh ${{ matrix.mode }} ${{ matrix.secs }} ${{ matrix.from }}/eom-x86_64-pc-windows-msvc ${{ matrix.to }}/eom-x86_64-pc-windows-msvc.zip
+  test:
+    name: the test, ${{ matrix.fix }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fix: [with, without]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - if: matrix.fix == 'without'
+        shell: bash
+        run: sed -i 's/single::FREED, win/Duration::ZERO, win/' tray/src/main.rs && git diff --exit-code && exit 1 || true
+      - run: cargo test --locked -p eom-tray --test windows_restart -- --ignored
+        env:
+          EOM_TRAY_PROBE: probe.log
+      - if: always()
+        shell: bash
+        run: find . -name probe.log | xargs cat | head -50

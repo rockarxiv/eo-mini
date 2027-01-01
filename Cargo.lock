@@ -973,6 +973,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tray-icon",
+ "webview2-com",
  "windows-sys 0.101.0",
  "wry",
 ]

@@ -20,7 +20,7 @@ required-features = ["gui"]
 default = ["gui"]
 # The tray icon and its panel. Without it the crate is the panel's HTML and
 # the icon's pixels only, which the tests check on any machine.
-gui = ["dep:tray-icon", "dep:tao", "dep:wry", "dep:gtk", "dep:gdkx11"]
+gui = ["dep:tray-icon", "dep:tao", "dep:wry", "dep:gtk", "dep:gdkx11", "dep:webview2-com"]
 
 [dependencies]
 eom = { path = ".." }
@@ -42,6 +42,8 @@ gdkx11 = { version = "0.19", optional = true }
 # start telling the tray that runs.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The one wry uses, for the error that says its folder is still in use.
+webview2-com = { version = "0.39", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
