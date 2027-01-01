@@ -146,10 +146,8 @@ fn create(input: &Input) -> Result<Output> {
             .with_context(|| format!("can't run the setup command `{cmd}`"))?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
-        // Before it's cut: half a value wouldn't be recognised.
-        if !secrets.is_empty() {
-            text = secrets.redact(&text);
-        }
+        // Before it's cut: half a secret wouldn't be recognised.
+        text = secrets.redact(&super::strip_ansi(&text));
         let taken_out = secrets.take_out(std::slice::from_ref(path), started)?;
         if !out.status.success() {
             let code = out

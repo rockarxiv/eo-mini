@@ -119,6 +119,15 @@ pub struct LogFile {
     pub path: PathBuf,
 }
 
+/// The log at `path` as `eom logs --last` prints it: without terminal codes,
+/// and redacted once more, since `eom` 0.5.0 and older kept a failed
+/// command's output as it came.
+pub fn to_show(path: &Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    let text = crate::shipped::strip_ansi(&String::from_utf8_lossy(&bytes));
+    Ok(crate::scan::redact(&text, &[]))
+}
+
 pub(crate) fn modified_ms(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()

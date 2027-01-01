@@ -205,7 +205,8 @@ enum Command {
     Logs {
         /// The item, like EOM-12.
         item: String,
-        /// Print the newest log, without terminal color codes.
+        /// Print the newest log, without terminal color codes and with what
+        /// looks like a secret hidden.
         #[arg(long)]
         last: bool,
         /// Show the output of the item's tests while they run, until the run
@@ -1778,12 +1779,9 @@ fn run() -> ExitCode {
                 });
             match found {
                 Ok(logs) if last => match logs.last() {
-                    Some(l) => match std::fs::read(&l.path) {
-                        Ok(bytes) => {
-                            print!(
-                                "{}",
-                                eom::shipped::strip_ansi(&String::from_utf8_lossy(&bytes))
-                            );
+                    Some(l) => match eom::runlog::to_show(&l.path) {
+                        Ok(text) => {
+                            print!("{text}");
                             ExitCode::SUCCESS
                         }
                         Err(e) => fail(e.into()),

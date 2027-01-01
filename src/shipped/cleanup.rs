@@ -217,6 +217,8 @@ fn clean(input: &Input) -> Result<Output> {
                 .with_context(|| format!("can't remove {}", build.display()))?;
             removed.push("build_folder");
         }
+        // What its last run printed stays, without the secrets in it.
+        super::verify::clean_logs(vc);
     }
     if input.remove.iter().any(|r| r == "worktree") {
         if let Some(admin) = &admin {

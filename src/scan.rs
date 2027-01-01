@@ -271,24 +271,82 @@ fn mask(secret: &str, own: bool) -> String {
 }
 
 /// Replaces secret-looking text and the given secret values with
-/// `[redacted]`.
+/// `[redacted]`, also where the text is JSON or quotes some.
 pub fn redact(text: &str, values: &[String]) -> String {
     let mut out = text.to_string();
     for v in values {
         if v.len() >= 4 {
             out = out.replace(v.as_str(), "[redacted]");
+            let quoted = serde_json::Value::from(v.as_str()).to_string();
+            out = out.replace(&quoted[1..quoted.len() - 1], "[redacted]");
         }
     }
-    let none = Compiled::default();
-    let found = matches(&out, &none);
+    let found = to_hide(&out);
     replace(&out, &found, |_, _| "[redacted]".to_string())
+}
+
+/// What the built-in rules find in `text` as it stands, and with its
+/// escapes read as what they stand for: in `"…\nghp_…"` the `n` would
+/// otherwise run into the token, and hide it from its rule.
+fn to_hide(text: &str) -> Vec<Match<'static>> {
+    fn spans(text: &str) -> Vec<Match<'static>> {
+        matches(text, &Compiled::default())
+            .iter()
+            .map(|m| Match {
+                rule: "",
+                start: m.start,
+                end: m.end,
+                own: false,
+            })
+            .collect()
+    }
+    let mut out = spans(text);
+    if let Some(plain) = without_escapes(text) {
+        out.extend(spans(&plain));
+    }
+    out
+}
+
+/// `text` with spaces in place of its JSON escapes, and quotes in place of
+/// escaped ones, every other byte staying where it was. `None` when it has
+/// none. JSON inside JSON escapes its backslashes too, so any number of them
+/// counts.
+fn without_escapes(text: &str) -> Option<String> {
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    if !text.contains('\\') {
+        return None;
+    }
+    let escape = ESCAPE.get_or_init(|| {
+        // A color code is one escape with the letters that end it.
+        Regex::new(r#"\\+(?:u001[bB]\[[0-9;?]*[@-~]|u[0-9a-fA-F]{4}|[bfnrt/"])"#)
+            .expect("the pattern for escapes")
+    });
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for m in escape.find_iter(text) {
+        out.push_str(&text[done..m.start()]);
+        let blank = " ".repeat(m.len() - 1);
+        if !m.as_str().ends_with('"') {
+            out.push_str(&blank);
+            out.push(' ');
+        } else if out.ends_with(|c: char| c.is_whitespace() || matches!(c, ':' | '=')) {
+            // It opens a value: the quote stands right before it.
+            out.push_str(&blank);
+            out.push('"');
+        } else {
+            out.push('"');
+            out.push_str(&blank);
+        }
+        done = m.end();
+    }
+    out.push_str(&text[done..]);
+    (done > 0).then_some(out)
 }
 
 /// What `redact` makes of the part of `text` from `from` on, read with what
 /// comes before it: output shown in pieces is hidden as it would be whole.
 pub(crate) fn redact_from(text: &str, from: usize) -> String {
-    let none = Compiled::default();
-    let found: Vec<Match> = matches(text, &none)
+    let found: Vec<Match> = to_hide(text)
         .into_iter()
         .filter(|m| m.end > from)
         .map(|m| Match {
@@ -412,6 +470,57 @@ mod tests {
         assert_eq!(out, "token [redacted] and [redacted] here");
         let v = serde_json::json!({ "a": [text] });
         assert!(!redact_json(&v, &[]).to_string().contains("ghp_"));
+    }
+
+    /// A job's run log and the call log hold JSON, where what comes before a
+    /// token is often the letter of an escape.
+    #[test]
+    fn redaction_reads_escaped_text_too() {
+        let token = fake_github();
+        let said = format!("used:\n{token}\n\u{1b}[31m{token}\u{1b}[0m\tend");
+        let once = serde_json::Value::from(said.as_str()).to_string();
+        assert!(once.contains(r"\nghp_"), "{once}");
+        assert_eq!(
+            redact(&once, &[]),
+            r#""used:\n[redacted]\n\u001b[31m[redacted]\u001b[0m\tend""#
+        );
+        // JSON in JSON.
+        let twice = serde_json::Value::from(once.as_str()).to_string();
+        let out = redact(&twice, &[]);
+        assert!(!out.contains("ghp_"), "{out}");
+        assert!(out.contains("end"), "{out}");
+        // A value in quotes of its own, each of them escaped.
+        let value = "q7Rt2Vx9Lm4Kp8Zw3Nc6";
+        for line in [
+            format!("api_key = \"{value}\" # ours"),
+            format!("{{\"api_key\": \"{value}\"}}"),
+            format!("api_key:\n  \"{value}\"\n"),
+        ] {
+            let out = redact(&serde_json::Value::from(line.as_str()).to_string(), &[]);
+            assert!(!out.contains(value), "{out}");
+            assert!(out.contains("api_key"), "{out}");
+        }
+        // A declared value that JSON writes another way.
+        let declared = "two\"parts\\here".to_string();
+        let text = serde_json::json!({ "said": format!("got {declared}") }).to_string();
+        assert_eq!(redact(&text, &[declared]), r#"{"said":"got [redacted]"}"#);
+        // What isn't a secret stays as it was, whatever its backslashes mean.
+        for plain in [r"C:\new\table\bin", r#"{"a":"one\ntwo \"three\" \u00e9"}"#] {
+            assert_eq!(redact(plain, &[]), plain);
+        }
+    }
+
+    #[test]
+    fn escapes_keep_every_byte_where_it_was() {
+        let text = r#"é\n\\n\u001b[1;31mx\u00e9 = \"y\" \q\"#;
+        let plain = without_escapes(text).unwrap();
+        assert_eq!(plain.len(), text.len());
+        for c in ["é", "x", "y", r"\q\"] {
+            assert_eq!(plain.find(c), text.find(c), "{c} in {plain}");
+        }
+        assert!(plain.contains(r#" "y" "#), "{plain}");
+        assert_eq!(without_escapes("nothing here"), None);
+        assert_eq!(without_escapes(r"C:\dir"), None);
     }
 
     #[test]

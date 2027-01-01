@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::{Input, Output, SandboxInput, VerifyInput, check_pointer, find_admin_dir, tail};
+use super::{
+    Input, Output, SandboxInput, VerifyInput, check_pointer, find_admin_dir, strip_ansi, tail,
+};
 use crate::git::Safe;
 use crate::sandbox;
 use crate::setup_secrets::SetupSecrets;
@@ -76,21 +78,72 @@ pub(crate) fn command_log(setup_state: &Path, key: &str, what: &str) -> PathBuf 
 const KEEP_FAILED: usize = 10;
 /// The most of a failed log that is kept: its last 4 MiB.
 const KEEP_BYTES: u64 = 4 << 20;
+/// How much before that is read with it, so that a secret the cut falls in
+/// is still recognised.
+const CUT_CONTEXT: u64 = 4 << 10;
+
+/// A command's log as it may stay on disk: its last [`KEEP_BYTES`], without
+/// terminal codes, which can split a secret, and with what looks like a
+/// secret replaced by `[redacted]`.
+fn fit_to_keep(log: &Path) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut from = fs::File::open(log)?;
+    let cut = from.metadata()?.len().saturating_sub(KEEP_BYTES);
+    let before = cut.min(CUT_CONTEXT);
+    from.seek(SeekFrom::Start(cut - before))?;
+    let mut bytes = Vec::new();
+    from.take(before + KEEP_BYTES).read_to_end(&mut bytes)?;
+    let plain = |b: &[u8]| strip_ansi(&String::from_utf8_lossy(b));
+    let text = plain(&bytes);
+    let mut start = plain(&bytes[..bytes.len().min(before as usize)])
+        .len()
+        .min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let kept = crate::scan::redact_from(&text, start);
+    Ok(if cut > 0 {
+        format!("[… the first {cut} bytes aren't kept]\n{kept}")
+    } else {
+        kept
+    })
+}
+
+/// Makes the files the commands of `checkout`'s last run wrote fit to stay,
+/// once no run comes after it. Until then they hold the output as it came,
+/// which `eom logs --follow` reads by its place in the file.
+pub(crate) fn clean_logs(checkout: &Path) {
+    let (Some(dir), Some(key)) = (
+        checkout.parent(),
+        checkout.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{key}.");
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".log"));
+        if ours && let Ok(text) = fit_to_keep(&e.path()) {
+            let _ = crate::paths::write_atomic(&e.path(), &text);
+        }
+    }
+}
 
 /// Keeps a copy of a failed command's log in `logs/` beside it, named for
 /// the log and the time, so the next run can't overwrite it, and keeps only
-/// the newest [`KEEP_FAILED`] for that log name. Returns the copy's path.
+/// the newest [`KEEP_FAILED`] for that log name. The copy is redacted
+/// ([`fit_to_keep`]). Returns its path.
 ///
 /// A copy's number is never below one already kept for that log name, even
 /// when several copies land in the same millisecond or the clock steps back:
 /// a reused, older number would sort the new copy first and remove it at once.
 pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
-    use std::io::{Seek, SeekFrom};
     let dir = log.parent()?.join("logs");
     let stem = log.file_stem()?.to_str()?.to_string();
     fs::create_dir_all(&dir).ok()?;
-    let mut from = fs::File::open(log).ok()?;
-    let len = from.metadata().ok()?.len();
+    let text = fit_to_keep(log).ok()?;
     let kept_copies = |dir: &Path| -> Option<Vec<(i64, PathBuf)>> {
         let prefix = format!("{stem}.");
         let mut copies: Vec<(i64, PathBuf)> = fs::read_dir(dir)
@@ -130,11 +183,7 @@ pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
             Err(_) => return None,
         }
     };
-    if len > KEEP_BYTES {
-        from.seek(SeekFrom::Start(len - KEEP_BYTES)).ok()?;
-        writeln!(to, "[… the first {} bytes aren't kept]", len - KEEP_BYTES).ok()?;
-    }
-    std::io::copy(&mut from.take(KEEP_BYTES), &mut to).ok()?;
+    to.write_all(text.as_bytes()).ok()?;
     let olds = kept_copies(&dir)?;
     let extra = olds.len().saturating_sub(KEEP_FAILED);
     for (_, p) in olds.into_iter().take(extra) {
@@ -1181,7 +1230,8 @@ impl Runner<'_> {
                 .map_err(anyhow::Error::from)
         }
         .with_context(|| format!("can't run `{cmd}`"))?;
-        let text = log_tail(log, LOG_READ);
+        // Before anyone cuts it: half a secret wouldn't be recognised.
+        let text = crate::scan::redact(&strip_ansi(&log_tail(log, LOG_READ)), &[]);
         let code = status
             .code()
             .map(|c| format!("exit status {c}"))
@@ -1685,6 +1735,7 @@ pub fn dry_run(
     let _ = fs::remove_dir_all(&checkout);
     let _ = repo.try_run(&["worktree", "prune"]);
     let _ = fs::remove_file(&state);
+    clean_logs(&checkout);
     match result {
         Ok(r) => r,
         Err(e) => DryRun {
@@ -1760,12 +1811,9 @@ mod tests {
             fs::write(&log, format!("\u{1b}[31mrun {i}\u{1b}[0m failed")).unwrap();
             kept.push(keep_failed(&log).unwrap());
         }
-        // The copy is the raw log, colors and all.
+        // The copy is the log without its color codes.
         let last = fs::read_to_string(kept.last().unwrap()).unwrap();
-        assert_eq!(
-            last,
-            format!("\u{1b}[31mrun {}\u{1b}[0m failed", KEEP_FAILED + 2)
-        );
+        assert_eq!(last, format!("run {} failed", KEEP_FAILED + 2));
         let names: Vec<String> = fs::read_dir(dir.join("logs"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1788,6 +1836,69 @@ mod tests {
             &big[..60]
         );
         assert!(big.ends_with("why it failed"));
+    }
+
+    /// Built at run time, so this file doesn't look like it holds one.
+    fn fake_token() -> String {
+        format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b4C")
+    }
+
+    #[test]
+    fn a_kept_log_shows_no_token_wherever_it_stands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("APP-1.tests.log");
+        let token = fake_token();
+        let (half, rest) = token.split_at(12);
+        fs::write(
+            &log,
+            format!("{token}\r\n\u{1b}[32m{token}\u{1b}[0m\n{half}\u{1b}[1m{rest}\n{{\"a\":\"b\\n{token}\"}}\nthe end"),
+        )
+        .unwrap();
+        let kept = fs::read_to_string(keep_failed(&log).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            "[redacted]\n[redacted]\n[redacted]\n{\"a\":\"b\\n[redacted]\"}\nthe end"
+        );
+
+        // Where the cut falls in the middle of one, its end doesn't show.
+        let after = "\nwhy it failed";
+        let fill = KEEP_BYTES as usize - after.len() - rest.len();
+        fs::write(
+            &log,
+            format!("one\n{token} {}{after}", "x".repeat(fill - 1)),
+        )
+        .unwrap();
+        let kept = fs::read_to_string(keep_failed(&log).unwrap()).unwrap();
+        assert!(
+            kept.starts_with("[… the first 16 bytes aren't kept]\n[redacted] xxx"),
+            "{}",
+            &kept[..80]
+        );
+        assert!(kept.ends_with(after));
+    }
+
+    #[test]
+    fn cleaned_logs_are_the_items_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let raw = format!("with {} here\n", fake_token());
+        let (ours, others) = (
+            ["APP-1.log", "APP-1.tests.log", "APP-1.pre-commit.log"],
+            ["APP-10.tests.log", "APP-1.setup"],
+        );
+        for name in ours.iter().chain(&others) {
+            fs::write(dir.join(name), &raw).unwrap();
+        }
+        fs::create_dir(dir.join("APP-1.build")).unwrap();
+        clean_logs(&dir.join("APP-1"));
+        for name in ours {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(text, "with [redacted] here\n", "{name}");
+        }
+        for name in others {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), raw, "{name}");
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 6);
     }
 
     /// Copies kept within one millisecond, or after the clock stepped back,
