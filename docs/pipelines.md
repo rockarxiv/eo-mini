@@ -390,6 +390,30 @@ act_on_comments_from:
 
 It isn't the list of `reviewers`, whom EO Mini asks for a review and which is kept on each computer. A name that can't be a username is reported by `eom validate` and `eom doctor` as `act-on-comments-from`, and `repo_add` and `repo_update` refuse it. A binary older than this setting refuses an `eom/` file that has it.
 
+### Replies in a review thread
+
+"Same here" says nothing without the thread it stands in. So a new comment that answers in a review thread reaches the worker with the messages before it there. On GitLab that holds for every discussion; GitHub's conversation has no threads, so a comment there comes alone. In the brief:
+
+```text
+## ann on src/greet.rs:12 [comment i1007]
+Earlier in this thread, oldest first:
+> rev:
+> This breaks when the name is empty.
+>
+> EO Mini, in the person's name:
+> Fixed: an empty name now greets "there".
+>
+> [1 left out here, from stranger: EO Mini doesn't pass on their comments]
+The new comment:
+Same here.
+```
+
+- **Only the new comment is work.** The quoted messages are background, and the brief says so. They never bring an item back by themselves, and a comment that was reported once isn't reported again.
+- **Whose messages are passed on.** The same people's whose comments turn into work (above), as it stands at that look, and EO Mini's own replies. Of anyone else's message the brief says only that there was one and from whom, never what it said; a worker that can't understand the new comment without it asks the person.
+- **Several new replies in one thread** each come as a comment of their own. The first carries the thread, and each later one says which comment it follows.
+- **Long threads.** A thread's first message and its newest are passed on, at most 10 in all, each up to 2,000 bytes, and at most 30,000 bytes for all threads in one report. The brief says how many it skipped.
+- **Later briefs** of the item don't repeat the thread: its history has each reported comment, and the earlier messages only for the newest report.
+
 ### Links to pull requests in other repositories
 
 When an item waited for one in another repository of the project (`blocked_by`), its pull request opens with a link to that item's pull request, above the description or the filled-in template, so a reviewer sees both:

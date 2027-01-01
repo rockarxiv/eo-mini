@@ -459,6 +459,7 @@ impl Forge for Gh {
                 review_state: None,
                 path: None,
                 line: None,
+                thread: None,
                 url: text(&c, "html_url"),
             });
         }
@@ -475,10 +476,14 @@ impl Forge for Gh {
                 review_state: Some(state),
                 path: None,
                 line: None,
+                thread: None,
                 url: text(&r, "html_url"),
             });
         }
         for c in self.review_comments(number)? {
+            // Every reply names the thread's first comment, also when that
+            // one was deleted.
+            let first = c["in_reply_to_id"].as_i64().or(c["id"].as_i64());
             out.push(Comment {
                 id: format!("i{}", c["id"]),
                 kind: "review_comment",
@@ -487,6 +492,7 @@ impl Forge for Gh {
                 review_state: None,
                 path: c["path"].as_str().map(str::to_string),
                 line: c["line"].as_i64().or(c["original_line"].as_i64()),
+                thread: first.map(|id| id.to_string()),
                 url: text(&c, "html_url"),
             });
         }
