@@ -60,7 +60,8 @@ fn save(repo: &Repo, name: &str, value: &str) {
     assert!(out.status.success(), "{}", text(&out));
 }
 
-/// The files under `dir` that hold the token.
+/// The files under `dir` that hold the token, apart from the store: reading
+/// it while this process has it open would drop SQLite's locks on it.
 fn holding(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -70,7 +71,7 @@ fn holding(dir: &Path) -> Vec<PathBuf> {
         };
         if meta.is_dir() {
             found.extend(holding(&path));
-        } else if meta.is_file() {
+        } else if meta.is_file() && !is_store(&path) {
             let bytes = std::fs::read(&path).unwrap_or_default();
             if bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) {
                 found.push(path);
@@ -78,6 +79,11 @@ fn holding(dir: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+fn is_store(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("store.db"))
 }
 
 #[test]
@@ -145,6 +151,20 @@ fn setup_gets_the_secret_and_nothing_else_keeps_it() {
         "{payload}"
     );
     only_the_secret_store("after a setup that failed");
+
+    // The store itself, once nothing here has it open.
+    let data = engine.data_dir.clone();
+    drop(engine);
+    for e in std::fs::read_dir(&data).unwrap().flatten() {
+        if is_store(&e.path()) {
+            let bytes = std::fs::read(e.path()).unwrap_or_default();
+            assert!(
+                !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                "{} has the token",
+                e.path().display()
+            );
+        }
+    }
 }
 
 #[test]
