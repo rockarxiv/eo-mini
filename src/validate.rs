@@ -1310,6 +1310,17 @@ pub fn validate_settings(
             out.error(None, "secret-patterns", why);
         }
     }
+    for name in &c.setup_secrets {
+        if let Some(why) = crate::setup_secrets::problem(name) {
+            out.error(None, "setup-secrets", why);
+        } else if c.verify.env.contains(name) {
+            out.error(
+                None,
+                "setup-secrets",
+                format!("`{name}` is in both `setup_secrets` and `verify.env`, which is for the tests too; take it out of `verify.env`, since the tests never get a setup secret"),
+            );
+        }
+    }
     for p in crate::agents::problems(&c.agents) {
         out.error(None, "agent-extras", p);
     }

@@ -615,6 +615,7 @@ fn tests_check_warns_when_the_project_has_no_test_command() {
         default_pipeline: "minimal".into(),
         test_cmd: None,
         setup_cmd: None,
+        setup_secrets: Vec::new(),
         test_profiles: Default::default(),
         verify: Default::default(),
         commits: Default::default(),
@@ -957,6 +958,27 @@ fn pull_request_assignees_are_a_list_of_usernames() {
     }
     let f = check("[jane, acme/web-team]").1;
     has_message(&f, "pr-assignees", "acme/web-team");
+    assert_eq!(f.len(), 1, "{f:?}");
+}
+
+#[test]
+fn setup_secrets_are_names_the_tests_never_get() {
+    let check = |rest: &str| {
+        validate::validate_project_config("repo.yaml", &format!("base_branch: main\n{rest}"))
+    };
+    let (c, f) = check("setup_secrets: [NPM_TOKEN]\n");
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!(c.unwrap().setup_secrets, ["NPM_TOKEN"]);
+    let f = check("setup_secrets: [npm-made-up-value, PATH]\n").1;
+    has_message(&f, "setup-secrets", "isn't a secret name");
+    has_message(&f, "setup-secrets", "`PATH`");
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(
+        !format!("{f:?}").contains("npm-made-up-value"),
+        "what may be the value isn't said back: {f:?}"
+    );
+    let f = check("setup_secrets: [NPM_TOKEN]\nverify: { env: [NPM_TOKEN] }\n").1;
+    has_message(&f, "setup-secrets", "take it out of `verify.env`");
     assert_eq!(f.len(), 1, "{f:?}");
 }
 

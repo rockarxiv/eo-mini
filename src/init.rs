@@ -292,6 +292,7 @@ pr_assignees: {pr_assignees}   # who the pull requests EO Mini opens are assigne
 secret_patterns: {secret_patterns}   # regular expressions the secret scan looks for too, besides its built-in ones, by a name of yours, like {{acme-token: 'acme_[a-z0-9]{{32}}'}}; anyone who can read this file can read them, so keep one that gives away what it guards on this computer instead: eom repo update <name> --secret-pattern NAME=REGEX
 test_cmd: {test}   # run by the `tests` check on every commit EO Mini makes
 setup_cmd: {setup}   # run in a new worktree and in the verify checkout (installs dependencies)
+setup_secrets: {setup_secrets}   # names of secrets setup gets as environment variables, to install private packages, like [NPM_TOKEN]; save each value on every computer with `eom secret set NPM_TOKEN`, never here; the tests don't get them
 test_profiles: {profiles}   # named test commands an item can pick in place of the whole suite, like {{core: cargo test -p core}}; `all` (test_cmd) and `none` are built in
 agents: {agents}   # more skills and MCP servers for a worker role, by the names your agent host knows, like {{implementer: {{skills: [rust-style], mcp_servers: [context7]}}}}; on Claude Code, run `eom install --agent claude` after a change
 verify:
@@ -333,6 +334,7 @@ commits:
         secret_patterns = serde_json::to_string(&c.secret_patterns).unwrap_or_else(|_| "{}".into()),
         test = yaml_scalar(c.test_cmd.as_deref()),
         setup = yaml_scalar(c.setup_cmd.as_deref()),
+        setup_secrets = yaml_list(&c.setup_secrets),
         profiles = serde_json::to_string(&c.test_profiles).unwrap_or_else(|_| "{}".into()),
         agents = serde_json::to_string(&c.agents).unwrap_or_else(|_| "{}".into()),
         copy = yaml_list(&c.verify.copy),
@@ -519,6 +521,7 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
             default_pipeline: "delivery".to_string(),
             test_cmd,
             setup_cmd,
+            setup_secrets: Vec::new(),
             test_profiles: Default::default(),
             agents: Default::default(),
             verify: VerifyConfig {
@@ -628,7 +631,28 @@ pub fn run(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
-                let r = crate::shipped::verify::dry_run(&top, &repo.common_dir, &data_dir, &config, &commit);
+                let r = if config.setup_secrets.is_empty() {
+                    Ok(Default::default())
+                } else {
+                    let names: Vec<&str> = config.setup_secrets.iter().map(String::as_str).collect();
+                    crate::secrets::SecretStore {
+                        conn: store.conn(),
+                        project_id: store.meta("project_id")?.unwrap_or_default(),
+                        data_dir: data_dir.clone(),
+                    }
+                    .values(&names)
+                };
+                let r = match r {
+                    Ok(kept) => {
+                        let secrets = crate::setup_secrets::SetupSecrets::new(&config.setup_secrets, &kept);
+                        crate::shipped::verify::dry_run(&top, &repo.common_dir, &data_dir, &config, &commit, secrets)
+                    }
+                    Err(e) => crate::shipped::verify::DryRun {
+                        setup: None,
+                        tests: None,
+                        error: Some(format!("{e:#}")),
+                    },
+                };
                 notes.push(dry_run_note(&r));
                 dry_run = Some(r);
             }

@@ -32,6 +32,8 @@ EO Mini runs scripts (making a worktree, committing and verifying a worker's cha
 
 The item goes to `needs-attention` and the worktree stays. `eom log <KEY>` shows the end of the command's output. Fix the command (`setup_cmd` in `eom/project.yaml`, committed on the base branch for new items) or what it needs, then answer the decision with `retry`: the worktree is reused as it is and the setup runs again.
 
+"The setup command needs the secret …" means that `setup_secrets` lists a secret this computer doesn't have. Run the `eom secret set` it names in a terminal in the repository, then `retry`. When the setup ran and the registry refused it, the saved token may have expired: `eom secret set` with the same name replaces it.
+
 ## The checks failed on the worker's commit
 
 When a worker submits, EO Mini commits the worktree with the worker's message, then runs the step's checks on that commit (`verify:` in the pipeline). If one fails, the item goes back to the implementer with the failing output, and the commit stays in the worktree for it to build on. After the step's `max_attempts` it waits for you at `needs-attention`. `eom log <KEY>` shows each check and the end of the test output; the full output is in `<data folder>/projects/<project>/verify/<KEY>.tests.log`.
@@ -50,9 +52,9 @@ A finding named `own:…` comes from a pattern you added (`secret_patterns`), in
 
 `staged-files` refuses new or changed files over `verify.size_limit_mb` (5 MB unless set; lockfiles are exempt). Large data belongs outside the repository or in Git LFS; raise the limit in `eom/project.yaml` if this project really needs bigger files.
 
-## Secrets for scripts
+## Secrets for scripts and setup
 
-`eom secret set NAME` reads a value from the terminal (or standard input) and keeps it in the macOS keychain, the Secret Service on Linux, or, when neither is there, a file only you can read in the project's data folder (`EOM_SECRET_STORE=file` chooses the file). EO Mini's store keeps only the name. `eom secret list` shows the names and where each is kept, and `eom secret remove NAME` deletes one. A script gets only the secrets its manifest declares, and every job's output is redacted of those values and of anything shaped like a token.
+`eom secret set NAME` reads a value from the terminal (or standard input) and keeps it in the macOS keychain, the Secret Service on Linux, or, when neither is there, a file only you can read in the project's data folder (`EOM_SECRET_STORE=file` chooses the file). EO Mini's store keeps only the name. `eom secret list` shows the names and where each is kept, and `eom secret remove NAME` deletes one. A script gets only the secrets its manifest declares, the setup command only those in `setup_secrets`, and every job's output is redacted of those values and of anything shaped like a token.
 
 ## The item's branch moved back at `done`
 
@@ -141,7 +143,7 @@ Without `pr_assignees`, EO Mini assigns a new pull request to the account `gh` o
 
 An item on a `watch` step waits for GitHub. `eom log <KEY>` shows each check; the next one runs when it's due, on the next tick (`eom wait`, a session's `next`, or the poller from slice 6). Comments from people who can't push to the repository are recorded as news (`eom log <KEY>`, `pr_news`) and never turn into work; add them as collaborators on GitHub if their comments should. When three checks in a row fail (usually `gh` signed out or missing access to the repository, or a fine-grained token without read access to commit statuses), the item goes to the person with the last error; fix `gh auth status` and choose `retry`. When a failed GitHub Actions job brings the item back with only a link and no log, the log has expired or `gh`'s token can't read it (a fine-grained one needs read access to Actions); `eom logs <KEY>` has GitHub's answer. While `eom log <KEY>` shows CI as pending, reviewers aren't asked yet: every check run and commit status on the PR's head commit has to finish first. After `give_up_after` with nothing happening on the PR, the item goes to the person with `timed_out`. If the PR was closed, the person can `reopen` it or ask for a `new_pr` on a fresh branch; if it was merged while they decided, `finish` ends the item.
 
-A person or a bot can also be named in the repository's `act_on_comments_from` setting, without giving them access: their comments then turn into work like a collaborator's, for items filed after that. `docs/pipelines.md` says how the names are written.
+A person or a bot can also be named in the repository's `act_on_comments_from` setting, without giving them access: their comments then turn into work like a collaborator's, for items filed after that. `docs/pipelines.md` says how the names are written. Naming them also lets their earlier messages through in a review thread somebody else answers in, where a brief otherwise says `left out here`.
 
 ## A reply wasn't posted
 

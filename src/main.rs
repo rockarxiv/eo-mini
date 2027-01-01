@@ -265,8 +265,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Hand an item to another computer, carry on one that was handed to
-    /// this one, or open the files an item carries.
+    /// Find items by their text or state, open the files an item carries, hand
+    /// one to another computer, or carry on one that was handed to this one.
     Item {
         #[command(subcommand)]
         command: ItemCommand,
@@ -372,7 +372,7 @@ enum Command {
         #[arg(long, value_name = "PROJECT")]
         project: Option<String>,
     },
-    /// Keep secrets for this project's scripts, in the OS keyring.
+    /// Keep secrets for this project's scripts and setup, in the OS keyring.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
@@ -433,6 +433,33 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ItemCommand {
+    /// List the project's items, newest first, or only the ones that hold
+    /// some text in their key, title, description or plan.
+    List {
+        /// The text to look for, as one phrase; case and line breaks are
+        /// ignored.
+        text: Option<String>,
+        /// Only items in this repository, by its name in the project.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
+        /// open, blocked, done, active (open or blocked) or any.
+        #[arg(long)]
+        state: Option<String>,
+        /// Only ended items with this outcome: success or abandoned.
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Only items with a pull request (true) or without one (false).
+        #[arg(long, value_name = "true|false")]
+        has_pr: Option<bool>,
+        /// How many items to show, 100 at most.
+        #[arg(long, default_value_t = eom::browse::PAGE_DEFAULT)]
+        limit: usize,
+        /// Read on from where the page before ended, as it says.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Write an item to a file: its history, attached files, branch and the
     /// edits in its worktree. The item is paused here, so it isn't worked in
     /// two places. The file can be read by anyone who has it.
@@ -623,6 +650,12 @@ enum RepoCommand {
         /// The setup command a fresh worktree runs, for a repository without eom/.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Secrets the setup command gets as environment variables, so it
+        /// can install private packages, for a repository without eom/:
+        /// names separated by commas, like NPM_TOKEN. Save each value with
+        /// `eom secret set NPM_TOKEN`. The tests don't get them.
+        #[arg(long, value_name = "NAMES")]
+        setup_secrets: Option<String>,
         /// A test profile an item can pick in place of the whole suite, as
         /// NAME=COMMAND, for a repository without eom/. Repeatable; a name
         /// given twice runs both commands in turn.
@@ -702,6 +735,12 @@ enum RepoCommand {
         /// "" clears it.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Secrets the setup command gets as environment variables, so it
+        /// can install private packages: names separated by commas, like
+        /// NPM_TOKEN, each saved with `eom secret set NPM_TOKEN`. The tests
+        /// don't get them. Give the whole list; "" clears it.
+        #[arg(long, value_name = "NAMES")]
+        setup_secrets: Option<String>,
         /// Add or change a test profile, as NAME=COMMAND; NAME= removes it.
         /// Repeatable; a name given twice runs both commands in turn.
         #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
@@ -2049,6 +2088,7 @@ fn run() -> ExitCode {
                     github_repo,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets,
                     test_profile,
                     pr_title,
                     act_on_comments_from,
@@ -2082,6 +2122,14 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let setup_secrets = match setup_secrets
+                .as_deref()
+                .map(eom::setup_secrets::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
                 Ok(l) => l,
                 Err(e) => return fail(e),
@@ -2108,6 +2156,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets: setup_secrets.unwrap_or_default(),
                     test_profiles,
                     pr_title: pr_title.filter(|f| !f.trim().is_empty()),
                     act_on_comments_from: act_on_comments_from.unwrap_or_default(),
@@ -2150,6 +2199,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets,
                     test_profile,
                     pr_title,
                     act_on_comments_from,
@@ -2185,6 +2235,14 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let setup_secrets = match setup_secrets
+                .as_deref()
+                .map(eom::setup_secrets::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
                 Ok(l) => l,
                 Err(e) => return fail(e),
@@ -2209,6 +2267,7 @@ fn run() -> ExitCode {
                 default_pipeline,
                 test_cmd,
                 setup_cmd,
+                setup_secrets,
                 test_profiles,
                 pr_title,
                 act_on_comments_from,
@@ -2354,6 +2413,43 @@ fn run() -> ExitCode {
 
         Command::Item {
             command:
+                ItemCommand::List {
+                    text,
+                    repo,
+                    state,
+                    outcome,
+                    has_pr,
+                    limit,
+                    cursor,
+                    json,
+                },
+        } => {
+            let out = current_exe()
+                .and_then(|bin| Engine::open_read_only(commands::require_project(&cwd)?, bin));
+            let engine = match out {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            let filter = eom::browse::ItemFilter {
+                repo,
+                state,
+                outcome,
+                has_pr,
+                text,
+            };
+            match engine.item_list(&filter, cursor.as_deref(), Some(limit)) {
+                Ok(v) if json => print_json(&v),
+                Ok(v) => print!("{}", eom::browse::describe(&v)),
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    return ExitCode::from(exit::PROBLEMS as u8);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+
+        Command::Item {
+            command:
                 ItemCommand::Files {
                     item,
                     file,
@@ -2435,7 +2531,9 @@ fn run() -> ExitCode {
                     },
                     json,
                 ),
-                ItemCommand::Files { .. } => unreachable!("handled above"),
+                ItemCommand::List { .. } | ItemCommand::Files { .. } => {
+                    unreachable!("handled above")
+                }
             };
             match out {
                 Ok(v) if json => print_json(&v),

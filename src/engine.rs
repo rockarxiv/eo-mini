@@ -1904,6 +1904,7 @@ impl Engine {
             branch: item.branch.clone().unwrap_or_default(),
             base_commit: item.base_commit.clone(),
             setup_cmd: config.setup_cmd.clone(),
+            setup_secrets: config.setup_secrets.clone(),
             copy: config.verify.copy.clone(),
             remove,
             reason: reason.map(str::to_string),
@@ -2406,7 +2407,8 @@ impl Engine {
         Ok(rows)
     }
 
-    /// The comments of the item's latest `pr_comments` entry.
+    /// The comments of the item's latest `pr_comments` entry, without the
+    /// messages before them in their threads: that entry keeps those.
     fn latest_comments(&self, item_id: i64) -> Result<Vec<Value>> {
         let payload: Option<String> = self
             .conn()
@@ -2419,7 +2421,13 @@ impl Engine {
             .optional()?;
         Ok(payload
             .and_then(|p| serde_json::from_str::<Value>(&p).ok())
-            .and_then(|p| p["entry"]["comments"].as_array().cloned())
+            .map(|mut p| {
+                crate::orders::drop_earlier(&mut p);
+                p["entry"]["comments"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
             .unwrap_or_default())
     }
 

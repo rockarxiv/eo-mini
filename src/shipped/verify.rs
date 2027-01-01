@@ -16,9 +16,10 @@
 //! commit already made and checks it.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use super::{Input, Output, SandboxInput, VerifyInput, check_pointer, find_admin_dir, tail};
 use crate::git::Safe;
 use crate::sandbox;
+use crate::setup_secrets::SetupSecrets;
 
 /// New files above this size get a warning, for jobs queued without a size
 /// limit (as phase 1 did).
@@ -83,7 +85,7 @@ const KEEP_BYTES: u64 = 4 << 20;
 /// when several copies land in the same millisecond or the clock steps back:
 /// a reused, older number would sort the new copy first and remove it at once.
 pub(crate) fn keep_failed(log: &Path) -> Option<PathBuf> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom};
     let dir = log.parent()?.join("logs");
     let stem = log.file_stem()?.to_str()?.to_string();
     fs::create_dir_all(&dir).ok()?;
@@ -975,7 +977,13 @@ pub(crate) struct Runner<'a> {
     /// `verify.env`: the variables whose own value the commands get, a job
     /// limit among them.
     pub env: Vec<String>,
+    /// What setup gets, and no other command (`setup_secrets`).
+    pub secrets: SetupSecrets,
 }
+
+/// How a command ended: whether it passed, its exit, the end of its output,
+/// and where a failed run's whole log is kept.
+type Ended = (bool, String, String, Option<String>);
 
 impl Runner<'_> {
     pub(crate) fn new<'a>(
@@ -983,6 +991,7 @@ impl Runner<'_> {
         common_dir: &Path,
         key: &str,
         sb: &'a SandboxInput,
+        secrets: SetupSecrets,
     ) -> Result<Runner<'a>> {
         // Windows has no verify sandbox yet: the commands run as they are
         // there, and `eom doctor` says so (`sandbox::NONE_ON_WINDOWS`).
@@ -999,10 +1008,24 @@ impl Runner<'_> {
             build: sb.build_dir.clone(),
             jobs: sandbox::resolve_jobs(sb.jobs),
             env: sb.env.clone(),
+            secrets,
         })
     }
 
-    fn command(&self, cmd: &str, network: bool) -> Result<Command> {
+    /// The command, with setup's secrets when it's `setup`, and without any
+    /// variable of their names when it isn't.
+    fn command(&self, cmd: &str, network: bool, setup: bool) -> Result<Command> {
+        let mut c = self.plain_command(cmd, network)?;
+        for name in self.secrets.names() {
+            c.env_remove(name);
+        }
+        if setup {
+            c.envs(self.secrets.vars());
+        }
+        Ok(c)
+    }
+
+    fn plain_command(&self, cmd: &str, network: bool) -> Result<Command> {
         let extra = [
             ("EOM_ITEM", self.key.clone()),
             ("EOM_WORKTREE", self.checkout.to_string_lossy().to_string()),
@@ -1079,7 +1102,7 @@ impl Runner<'_> {
             fs::remove_dir_all(&tmp).with_context(|| format!("can't empty {}", tmp.display()))?;
         }
         let out = self
-            .command("true", false)?
+            .command("true", false, false)?
             .stdin(Stdio::null())
             .output()
             .context("the verify sandbox can't start")?;
@@ -1092,27 +1115,72 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Runs a command, its output (both streams) to `log`. Returns whether it
-    /// passed, how it exited, the output, and where a failed run's whole log
-    /// is kept.
-    pub(crate) fn run(
-        &self,
-        cmd: &str,
-        log: &Path,
-        network: bool,
-    ) -> Result<(bool, String, String, Option<String>)> {
+    /// Runs the tests or a hook, its output (both streams) to `log`.
+    pub(crate) fn run(&self, cmd: &str, log: &Path, network: bool) -> Result<Ended> {
+        self.run_logged(cmd, log, network, false)
+    }
+
+    /// Runs the setup command, with the network and the secrets it's given.
+    /// Their values never reach `log`, and are taken out of the files setup
+    /// leaves where the tests can read them; returns those files too.
+    pub(crate) fn run_setup(&self, cmd: &str, log: &Path) -> Result<(Ended, Vec<PathBuf>)> {
+        if self.secrets.is_empty() {
+            return Ok((self.run_logged(cmd, log, true, true)?, Vec::new()));
+        }
+        // One at a time in a project: the items' setups share the sandbox's
+        // home folder, and this one's files are looked through when it ends.
+        // The file isn't empty while one is running, so when that one was
+        // stopped halfway, this one looks from its start.
+        let lock = log.with_file_name("setup-secrets.lock");
+        if let Some(parent) = lock.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut held = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .with_context(|| format!("can't open {}", lock.display()))?;
+        held.lock()
+            .with_context(|| format!("can't lock {}", lock.display()))?;
+        let now = SystemTime::now();
+        let before = held.metadata()?;
+        let since = if before.len() > 0 {
+            before.modified().unwrap_or(now)
+        } else {
+            held.write_all(b"running\n")?;
+            now
+        };
+        let ended = self.run_logged(cmd, log, true, true);
+        let mut dirs = vec![self.checkout.clone()];
+        dirs.extend(self.build.clone());
+        if let Some((_, sb)) = &self.sandbox {
+            let own = sandbox::Dirs::new(&sb.data_dir, &self.key);
+            dirs.extend([own.home, own.tmp, own.caches]);
+        }
+        let taken_out = self.secrets.take_out(&dirs, since)?;
+        held.set_len(0)?;
+        Ok((ended?, taken_out))
+    }
+
+    fn run_logged(&self, cmd: &str, log: &Path, network: bool, setup: bool) -> Result<Ended> {
         if let Some(parent) = log.parent() {
             fs::create_dir_all(parent)?;
         }
         let file =
             fs::File::create(log).with_context(|| format!("can't create {}", log.display()))?;
-        let status = self
-            .command(cmd, network)?
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file.try_clone()?))
-            .stderr(Stdio::from(file))
-            .status()
-            .with_context(|| format!("can't run `{cmd}`"))?;
+        let mut c = self.command(cmd, network, setup)?;
+        c.stdin(Stdio::null());
+        let status = if setup && !self.secrets.is_empty() {
+            redacted_status(c, file, self.secrets.clone())
+        } else {
+            c.stdout(Stdio::from(file.try_clone()?))
+                .stderr(Stdio::from(file))
+                .status()
+                .map_err(anyhow::Error::from)
+        }
+        .with_context(|| format!("can't run `{cmd}`"))?;
         let text = log_tail(log, LOG_READ);
         let code = status
             .code()
@@ -1131,6 +1199,31 @@ impl Runner<'_> {
             .as_ref()
             .and_then(|_| sandbox::blocked_by(output, network))
     }
+}
+
+/// Runs `c` to its end, both its streams going to `file` without the values
+/// of `secrets`, in the order they come.
+fn redacted_status(
+    mut c: Command,
+    file: fs::File,
+    secrets: SetupSecrets,
+) -> Result<std::process::ExitStatus> {
+    let (from, to) = std::io::pipe()?;
+    let mut child = c
+        .stdout(Stdio::from(to.try_clone()?))
+        .stderr(Stdio::from(to))
+        .spawn()?;
+    // It holds this process's own ends of the pipe open.
+    drop(c);
+    let copy = std::thread::spawn(move || secrets.copy_redacted(from, file));
+    let status = child.wait()?;
+    // A process setup left running can hold its output open; don't wait on
+    // it past a moment.
+    let grace = Instant::now() + Duration::from_secs(2);
+    while !copy.is_finished() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(status)
 }
 
 /// Makes the verify checkout (a linked worktree on a detached `HEAD`) or moves
@@ -1229,7 +1322,8 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
     if new && let Some(build) = &v.sandbox.build_dir {
         empty_build_dir(build)?;
     }
-    let runner = match Runner::new(&checkout, common, &input.item.key, &v.sandbox)
+    let secrets = SetupSecrets::new(&input.setup_secrets, &input.secrets);
+    let runner = match Runner::new(&checkout, common, &input.item.key, &v.sandbox, secrets)
         .and_then(|r| r.start().map(|_| r))
     {
         Ok(r) => r,
@@ -1256,8 +1350,16 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         let last = fs::read_to_string(&v.setup_state).ok();
         let needed = new || last.as_deref().map(str::trim) != Some(print.as_str());
         if needed {
+            if let Some(why) = runner.secrets.missing() {
+                return Ok(Tests::SetupFailed {
+                    item_changed_inputs: false,
+                    message: why,
+                    output: String::new(),
+                    log: None,
+                });
+            }
             let log = setup_log(&v.setup_state);
-            let (ok, code, output, kept) = runner.run(cmd, &log, true)?;
+            let ((ok, code, output, kept), taken_out) = runner.run_setup(cmd, &log)?;
             if !ok {
                 let _ = fs::remove_file(&v.setup_state);
                 if let Some(why) = runner.blocked(&output, true) {
@@ -1296,6 +1398,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
             fs::write(&v.setup_state, &print).context("can't record the setup")?;
             setup_note =
                 json!({ "command": cmd, "ran": true, "new_checkout": new, "network": true });
+            super::note_secrets(&mut setup_note, &runner.secrets, &taken_out);
         } else {
             setup_note = json!({ "command": cmd, "ran": false });
         }
@@ -1384,7 +1487,8 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
         .base_commit
         .clone()
         .unwrap_or_else(|| commit.to_string());
-    let runner = Runner::new(&checkout, common, &input.item.key, &v.sandbox)?;
+    let secrets = SetupSecrets::new(&input.setup_secrets, &input.secrets);
+    let runner = Runner::new(&checkout, common, &input.item.key, &v.sandbox, secrets)?;
     let hooks_dir = match crate::git::repo_config(common, "core.hooksPath") {
         Some(p) if Path::new(&p).is_relative() => checkout.join(p),
         Some(p) => PathBuf::from(p),
@@ -1483,6 +1587,7 @@ pub fn dry_run(
     data_dir: &Path,
     config: &crate::project::ProjectConfig,
     commit: &str,
+    secrets: SetupSecrets,
 ) -> DryRun {
     let checkout = data_dir.join("verify").join("_init");
     let state = data_dir.join("verify").join("_init.setup");
@@ -1512,7 +1617,7 @@ pub fn dry_run(
             build_dir: None,
             jobs: config.verify.jobs,
         };
-        let runner = Runner::new(&checkout, common, "init", &sb)?;
+        let runner = Runner::new(&checkout, common, "init", &sb, secrets)?;
         runner.start()?;
         let mut out = DryRun {
             setup: None,
@@ -1526,7 +1631,12 @@ pub fn dry_run(
             .or(config.setup_cmd.clone())
             .filter(|c| !c.trim().is_empty());
         if let Some(cmd) = setup {
-            let (ok, code, output, _) = runner.run(&cmd, &state.with_extension("log"), true)?;
+            if let Some(why) = runner.secrets.missing() {
+                out.setup = Some((false, why));
+                return Ok(out);
+            }
+            let ((ok, code, output, _), _) =
+                runner.run_setup(&cmd, &state.with_extension("log"))?;
             let mut note = format!(
                 "`{cmd}` {}",
                 if ok {
@@ -1727,8 +1837,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let build = tmp.path().join("APP-1.build");
         let env_of = |sb: &SandboxInput| {
-            let runner = Runner::new(tmp.path(), tmp.path(), "APP-1", sb).unwrap();
-            let c = runner.command("true", false).unwrap();
+            let runner =
+                Runner::new(tmp.path(), tmp.path(), "APP-1", sb, Default::default()).unwrap();
+            let c = runner.command("true", false, false).unwrap();
             c.get_envs()
                 .map(|(k, v)| {
                     (
@@ -1770,6 +1881,30 @@ mod tests {
             assert_eq!(get(&env, var), Some(None), "{var}");
         }
         assert_eq!(get(&env, "CMAKE_BUILD_PARALLEL_LEVEL"), None);
+    }
+
+    /// Not even where `verify.env` or the environment EO Mini runs in would
+    /// hand the tests a variable of that name.
+    #[test]
+    fn only_setup_gets_the_setup_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = vec!["ACME_TOKEN".to_string()];
+        let kept =
+            std::collections::BTreeMap::from([(names[0].clone(), "a-made-up-value".to_string())]);
+        let sb = SandboxInput {
+            env: names.clone(),
+            ..SandboxInput::default()
+        };
+        let secrets = SetupSecrets::new(&names, &kept);
+        let runner = Runner::new(tmp.path(), tmp.path(), "APP-1", &sb, secrets).unwrap();
+        let token = |setup: bool| {
+            let c = runner.command("true", true, setup).unwrap();
+            c.get_envs()
+                .find(|(k, _)| *k == "ACME_TOKEN")
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(token(true), Some(Some("a-made-up-value".into())));
+        assert_eq!(token(false), Some(None), "taken out, not left alone");
     }
 
     #[test]

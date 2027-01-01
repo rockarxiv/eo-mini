@@ -279,7 +279,7 @@ def repo_api(st, method, rest, query, fields):
             fail("Not Found (HTTP 404)")
         c = {"id": st.get("next_comment", 1000), "kind": "inline", "pr": int(rest[1]),
              "user": st["login"], "body": fields.get("body", ""), "path": to.get("path"),
-             "line": to.get("line"), "in_reply_to": to["id"]}
+             "line": to.get("line"), "in_reply_to": to.get("in_reply_to", to["id"])}
         st["next_comment"] = c["id"] + 1
         st.setdefault("comments", []).append(c)
         return comment_view(st, c)
@@ -358,6 +358,9 @@ def comment_view(st, c):
     if c["kind"] == "inline":
         v["path"] = c.get("path")
         v["line"] = c.get("line")
+        if c.get("in_reply_to"):
+            # GitHub names the thread's first comment, whichever was answered.
+            v["in_reply_to_id"] = c["in_reply_to"]
     return v
 
 

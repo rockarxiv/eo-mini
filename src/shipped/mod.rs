@@ -54,6 +54,10 @@ pub struct Input {
     /// `project.yaml`'s setup command, run in the worktree.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// The secrets setup gets, by name, for `worktree` and `verify`
+    /// (`crate::setup_secrets`); their values come in `secrets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_secrets: Vec<String>,
     /// Untracked files copied from the main checkout (`verify.copy`).
     #[serde(default)]
     pub copy: Vec<String>,
@@ -73,8 +77,8 @@ pub struct Input {
     /// For the commit and verify job.
     #[serde(default)]
     pub verify: Option<VerifyInput>,
-    /// The secrets the script declares, filled in by the job runner when it
-    /// starts the script; never stored with the job.
+    /// The secrets the script declares, or setup's, filled in by the job
+    /// runner when it starts the script; never stored with the job.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
     /// For the scripts that talk to the remote and GitHub (phase 2).
@@ -439,6 +443,21 @@ pub struct Output {
     /// A watch script's state, handed back on its next run (plan §10).
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub state: serde_json::Value,
+}
+
+/// Adds to what a job records of its setup which secrets it got, by name,
+/// and the files their values were taken out of.
+fn note_secrets(
+    setup: &mut serde_json::Value,
+    secrets: &crate::setup_secrets::SetupSecrets,
+    taken_out: &[PathBuf],
+) {
+    if !secrets.is_empty() {
+        setup["secrets"] = serde_json::json!(secrets.names());
+    }
+    if !taken_out.is_empty() {
+        setup["secrets_taken_out_of"] = serde_json::json!(taken_out);
+    }
 }
 
 impl Output {

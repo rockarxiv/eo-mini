@@ -268,12 +268,23 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
     };
     // The secrets the script declares go in with its input, never into the
     // job's stored spec, and its output is redacted with their values.
-    let declared: Vec<String> = match &custom {
+    let mut declared: Vec<String> = match &custom {
         Some(c) => c.secrets.clone(),
         None => crate::scripts::shipped(&script, version as u32)
             .map(|m| m.secrets.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default(),
     };
+    // The two scripts that run setup get the ones it's given
+    // (`crate::setup_secrets`), named in the item's rules.
+    if custom.is_none() && matches!(script.as_str(), "worktree" | "verify") {
+        declared.extend(
+            spec["input"]["setup_secrets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(str::to_string)),
+        );
+    }
     let declared: Vec<&str> = declared.iter().map(String::as_str).collect();
     let mut input_value = spec["input"].clone();
     let mut secret_values: Vec<String> = Vec::new();
@@ -283,7 +294,19 @@ pub fn run(store_path: &Path, id: &str, eom_bin: &Path) -> Result<JobResult> {
             project_id: store.meta("project_id")?.unwrap_or_default(),
             data_dir: data_dir.clone(),
         }
-        .values(&declared)?;
+        .values(&declared);
+        let secrets = match secrets {
+            Ok(s) => s,
+            // A keyring that's locked, say: the job's failure, with why.
+            Err(e) => {
+                let res = JobResult::failure(id, format!("{label} didn't run: {e:#}"));
+                paths::write_atomic(
+                    &result_path(&data_dir, id),
+                    &serde_json::to_string(&res).expect("serializing a job result"),
+                )?;
+                return Ok(res);
+            }
+        };
         secret_values = secrets.values().cloned().collect();
         input_value["secrets"] = serde_json::json!(secrets);
     }
