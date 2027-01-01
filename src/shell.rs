@@ -16,8 +16,45 @@ use anyhow::Result;
 /// stdio are the caller's to set.
 pub fn command(script: &str) -> Result<Command> {
     let mut c = Command::new(sh()?);
-    c.arg("-c").arg(script);
+    c.arg("-c");
+    arg(&mut c, script);
     Ok(c)
+}
+
+/// Adds an argument for `sh`, which gets it as it is. `Command::arg` won't do
+/// on Windows, where a program takes its command line apart itself: Rust puts
+/// only an argument with a space or a tab in quotes, and in one without them
+/// Git's `sh` drops single quotes and expands `*`, `[`, `{` and `~` before
+/// the shell sees it.
+pub fn arg(c: &mut Command, arg: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(quoted(arg));
+    }
+    #[cfg(not(windows))]
+    c.arg(arg);
+}
+
+/// `arg` in double quotes, as Git's `sh` reads them: a backslash there stands
+/// for itself, unless another backslash or a double quote follows.
+#[cfg(windows)]
+fn quoted(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut chars = arg.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escape = match c {
+            '"' => true,
+            '\\' => out.ends_with('\\') || matches!(chars.peek(), None | Some('\\') | Some('"')),
+            _ => false,
+        };
+        if escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// The `sh` program.
@@ -84,4 +121,91 @@ pub fn which(name: &str) -> Option<PathBuf> {
             .map(|e| d.join(format!("{name}{e}")))
             .find(|p| p.is_file())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(c: &mut Command) -> String {
+        let out = c.output().unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    #[test]
+    fn sh_gets_every_argument_as_it_is() {
+        let args = [
+            "plain",
+            "a b",
+            "'quoted'",
+            "it's",
+            "\"double\"",
+            "a \"b c\" d",
+            "*.toml",
+            "Cargo.[t]oml",
+            "{a,b}",
+            "~",
+            "a\\b",
+            "a\\\\b",
+            "a \\\\ b",
+            "a\\\"b",
+            "a\\'b",
+            "a\\\\\\b",
+            "a\\\\\"b",
+            "ends\\",
+            "ends here\\",
+            "ends\\\\",
+            "'C:\\a\\b'",
+            "'\\\\server\\share'",
+            "\\\\server\\share",
+            "C:\\a\\b",
+            "C:/it's/b",
+            "C:/a \"b c\" d",
+            "two\nlines",
+            "a\ttab",
+            "",
+        ];
+        let mut wrong = Vec::new();
+        for a in args {
+            let mut c = command("printf %s \"$#:$1\"").unwrap();
+            c.arg("sh");
+            arg(&mut c, a);
+            let got = says(&mut c);
+            if got != format!("1:{a}") {
+                wrong.push(format!("{a:?} came as {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_command_line_means_the_same_with_and_without_spaces() {
+        let mut wrong = Vec::new();
+        for (script, want) in [
+            ("echo 'a  b'", "a  b\n"),
+            ("echo${IFS}'a;b'", "a;b\n"),
+            ("echo${IFS}\"a;b\"", "a;b\n"),
+            ("echo${IFS}'*.toml'", "*.toml\n"),
+            ("true\necho\necho", "\n\n"),
+            ("printf '%s' 'a\\\\b'", "a\\\\b"),
+        ] {
+            let got = says(&mut command(script).unwrap());
+            if got != want {
+                wrong.push(format!("{script:?} said {got:?}"));
+            }
+        }
+        if cfg!(windows) {
+            let script =
+                "C:/Windows/System32/whoami.exe > /dev/null && printf '%s' \"a  b\" 'a\\\\b'";
+            let got = says(&mut command(script).unwrap());
+            if got != "a  ba\\\\b" {
+                wrong.push(format!("{script:?} said {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

@@ -788,6 +788,51 @@ fn a_pre_commit_hook_runs_as_a_check() {
     assert!(payload.to_string().contains("BAD is staged"), "{payload}");
 }
 
+/// With the sandbox where there is one, and on Windows without it: there
+/// Git's `sh` once took the quotes off a hook's path that had no space.
+#[test]
+fn hooks_run_whatever_their_folder_is_called() {
+    for folder in ["hooks", "my hooks", "o'hara[1]", "o'hara [1]"] {
+        let repo = Repo::with(&[], |c| {
+            c.test_cmd = Some("true".into());
+            c.verify.hooks = vec!["pre-commit".into(), "commit-msg".into()];
+        });
+        let hooks = repo.dir.join(".git").join(folder);
+        std::fs::create_dir_all(&hooks).unwrap();
+        git(
+            &repo.dir,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        for (name, body) in [
+            ("pre-commit", "echo \"pre-commit has $# arguments\""),
+            ("commit-msg", "echo \"commit-msg read: $(cat \"$1\")\""),
+        ] {
+            let hook = hooks.join(name);
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\n{body}\n! git diff --cached --name-only | grep -q BAD\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let (step, kind, payload) = judge(&repo, "a.txt");
+        assert_eq!(step, "review", "in {folder:?}: {kind} {payload}");
+
+        let (step, kind, payload) = judge(&repo, "BAD");
+        assert_eq!(step, "implement", "in {folder:?}: {kind} {payload}");
+        assert_eq!(kind, "verify_failed", "in {folder:?}: {payload}");
+        let said = payload.to_string();
+        for want in ["pre-commit has 0 arguments", "commit-msg read: Add a file"] {
+            assert!(said.contains(want), "in {folder:?}: {payload}");
+        }
+    }
+}
+
 #[test]
 fn init_tries_the_tests_under_the_sandbox() {
     if !sandbox_available() {
