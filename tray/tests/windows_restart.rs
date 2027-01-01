@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
 
+/// How long the folder stays in use. The day's first web view can take ten
+/// seconds on a CI machine before it finds that out.
+const HELD: Duration = Duration::from_secs(20);
+
 /// Stopped when the test ends.
 struct Tray(Child);
 
@@ -69,7 +73,7 @@ fn a_tray_waits_for_the_web_view_of_the_last_one_to_end() {
             .unwrap(),
     );
     let begun = Instant::now();
-    while begun.elapsed() < Duration::from_secs(5) {
+    while begun.elapsed() < HELD {
         let ended = tray.0.try_wait().unwrap();
         assert!(ended.is_none(), "the tray gave up: {ended:?}");
         assert!(!tray.has_icon(), "nothing kept the web view from starting");
