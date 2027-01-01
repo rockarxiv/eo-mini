@@ -6,7 +6,6 @@
 
 mod common;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -39,26 +38,6 @@ for f in .npmrc "$HOME/.npmrc"; do
 done
 echo "all good"
 "#;
-
-fn save(repo: &Repo, name: &str, value: &str) {
-    let mut child = std::process::Command::new(eom_bin())
-        .args(["secret", "set", name])
-        .current_dir(&repo.dir)
-        .env("EOM_SECRET_STORE", "file")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{value}\n").as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-}
 
 /// The files under `dir` that hold the token, apart from the store: reading
 /// it while this process has it open would drop SQLite's locks on it.
@@ -102,7 +81,7 @@ fn setup_gets_the_secret_and_nothing_else_keeps_it() {
             c.test_cmd = Some("sh test.sh".into());
         },
     );
-    save(&repo, "ACME_TOKEN", TOKEN);
+    save_secret(&repo, "ACME_TOKEN", TOKEN);
     let engine = repo.engine();
     let driver = Driver::start(&engine);
     let only_the_secret_store = |when: &str| {
@@ -190,7 +169,7 @@ fn a_secret_that_isnt_saved_stops_setup_and_says_what_to_do() {
         "{payload}"
     );
 
-    save(&repo, "ACME_OTHER", "another-made-up-one");
+    save_secret(&repo, "ACME_OTHER", "another-made-up-one");
     let said = doctor();
     assert!(
         said.contains("Setup gets the saved secret(s) ACME_OTHER; the tests don't"),
@@ -225,7 +204,7 @@ fn init_tries_the_setup_with_its_secrets() {
             .contains("`eom secret set ACME_INIT`"),
         "{v}"
     );
-    save(&repo, "ACME_INIT", "a-made-up-one-for-init");
+    save_secret(&repo, "ACME_INIT", "a-made-up-one-for-init");
     let v = init();
     assert_eq!(v["dry_run"]["setup"][0], true, "{v}");
     assert_eq!(v["dry_run"]["tests"][0], true, "{v}");

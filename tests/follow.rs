@@ -60,7 +60,7 @@ fn go(repo: &Repo) {
 
 /// A hook for the run's last command. Its folder's name has a space: on
 /// Windows, Git's `sh` doesn't find a hook whose path has none.
-fn add_hook(repo: &Repo) {
+fn add_hook(repo: &Repo, says: &str) {
     let hooks = repo.dir.join(".git").join("my hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     git(
@@ -68,7 +68,7 @@ fn add_hook(repo: &Repo) {
         &["config", "core.hooksPath", hooks.to_str().unwrap()],
     );
     let hook = hooks.join("pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\necho from the hook\n").unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\necho \"{says}\"\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -175,7 +175,7 @@ fn shows(engine: &eom::engine::Engine, f: &Follow, text: &str) {
 #[test]
 fn the_tests_show_while_they_run_with_secrets_hidden() {
     let repo = project();
-    add_hook(&repo);
+    add_hook(&repo, "from the hook");
     let engine = repo.engine();
     let driver = Driver::start(&engine);
     let key = create(&engine, &driver, "Add a file");
@@ -214,6 +214,66 @@ fn the_tests_show_while_they_run_with_secrets_hidden() {
     ] {
         assert!(notes.contains(part), "{part} missing from:\n{notes}");
     }
+    wait_for_step(&engine, &key, "review");
+}
+
+/// Setup's saved secrets look like nothing the redaction rules know, so only
+/// the job can hide them, and it does before the follow reads anything.
+#[test]
+fn the_saved_secrets_setup_gets_never_show() {
+    const TOKEN: &str = "saved-made-up-5b8e20f7";
+    let setup = r#"echo "installing with ${ACME_TOKEN:-no token}"
+go="$(git rev-parse --git-common-dir)/go"
+n=0
+until [ -e "$go" ]; do
+  n=$((n + 1))
+  if [ "$n" -gt 600 ]; then echo "nobody said go"; exit 9; fi
+  sleep 0.1
+done
+echo installed
+"#;
+    let repo = Repo::with(
+        &[
+            ("setup.sh", setup),
+            (
+                "test.sh",
+                "echo \"the tests have ${ACME_TOKEN:-no token}\"\n",
+            ),
+        ],
+        |c| {
+            c.test_cmd = Some("sh test.sh".into());
+            c.setup_secrets = vec!["ACME_TOKEN".into()];
+            c.verify.setup = Some("sh setup.sh".into());
+            c.verify.hooks = vec!["pre-commit".into()];
+        },
+    );
+    add_hook(&repo, "the hook has ${ACME_TOKEN:-no token}");
+    save_secret(&repo, "ACME_TOKEN", TOKEN);
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = create(&engine, &driver, "Use the private package");
+    wait_for_step(&engine, &key, "implement");
+
+    let mut f = Follow::start(&repo, &key);
+    eventually("the follow to wait", || {
+        f.notes().contains("Waiting for the next run")
+    });
+    submit(&engine, &driver, &repo, &key, "a.txt");
+    // It shows while setup is still running.
+    shows(&engine, &f, "installing with [redacted]\n");
+    assert!(busy(&engine, &key));
+    assert_eq!(f.out(), "installing with [redacted]\n");
+
+    go(&repo);
+    let status = f.end();
+    let notes = f.notes();
+    assert!(status.success(), "{status}: {notes}");
+    assert_eq!(
+        f.out(),
+        "installing with [redacted]\ninstalled\nthe tests have no token\nthe hook has no token\n",
+        "{notes}"
+    );
+    assert!(!notes.contains(TOKEN), "{notes}");
     wait_for_step(&engine, &key, "review");
 }
 
