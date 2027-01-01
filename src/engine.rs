@@ -1904,6 +1904,7 @@ impl Engine {
             branch: item.branch.clone().unwrap_or_default(),
             base_commit: item.base_commit.clone(),
             setup_cmd: config.setup_cmd.clone(),
+            setup_secrets: config.setup_secrets.clone(),
             copy: config.verify.copy.clone(),
             remove,
             reason: reason.map(str::to_string),

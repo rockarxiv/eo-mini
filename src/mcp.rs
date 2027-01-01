@@ -812,6 +812,9 @@ pub struct RepoAddParams {
     /// For a repository without eom/: the command that prepares a fresh checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// For a repository without eom/: names of saved secrets setup_cmd gets as environment variables, so it can install private packages, as the person said, like ["NPM_TOKEN"]. The tests don't get them. Names only: the person saves each value in a terminal with `eom secret set NPM_TOKEN`; never ask for a value or pass one.
+    #[serde(default)]
+    pub setup_secrets: Option<Vec<String>>,
     /// For a repository without eom/: named test commands an item can pick in place of the whole suite, like {"core": "cargo test -p core", "web": ["npm test", "npm run lint"]}. all and none are built in.
     #[serde(default)]
     pub test_profiles: Option<crate::profiles::Profiles>,
@@ -868,6 +871,9 @@ pub struct RepoUpdateParams {
     /// An empty string clears it.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// Names of saved secrets setup_cmd gets, as in repo_add. Give the whole list, with the names that stay; [] clears it.
+    #[serde(default)]
+    pub setup_secrets: Option<Vec<String>>,
     /// Test profiles to add or change, by name: a command, or a list run in turn; "" removes that profile. Others stay as they are. all and none are built in.
     #[serde(default)]
     pub test_profiles: Option<std::collections::BTreeMap<String, crate::profiles::Commands>>,
@@ -2293,6 +2299,9 @@ impl Server {
                         default_pipeline: p.default_pipeline.filter(|v| !v.trim().is_empty()),
                         test_cmd: p.test_cmd.filter(|v| !v.trim().is_empty()),
                         setup_cmd: p.setup_cmd.filter(|v| !v.trim().is_empty()),
+                        setup_secrets: crate::setup_secrets::list(
+                            &p.setup_secrets.unwrap_or_default(),
+                        )?,
                         test_profiles: p.test_profiles.unwrap_or_default(),
                         pr_title: p.pr_title.filter(|v| !v.trim().is_empty()),
                         act_on_comments_from: p
@@ -2350,6 +2359,10 @@ impl Server {
                     default_pipeline: p.default_pipeline,
                     test_cmd: p.test_cmd,
                     setup_cmd: p.setup_cmd,
+                    setup_secrets: p
+                        .setup_secrets
+                        .map(|l| crate::setup_secrets::list(&l))
+                        .transpose()?,
                     test_profiles: p.test_profiles.map(|m| {
                         m.into_iter()
                             .map(|(k, v)| {

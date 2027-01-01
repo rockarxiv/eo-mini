@@ -402,6 +402,50 @@ fn a_repository_without_eom_keeps_its_pr_labels_in_the_registry() {
 }
 
 #[test]
+fn a_repository_without_eom_keeps_its_setup_secrets_in_the_registry() {
+    let parent = tempfile::tempdir().unwrap();
+    let host = Host::start();
+    let mut c = host.client(parent.path());
+    ok(
+        &mut c,
+        "project_create",
+        json!({ "name": "Private", "description": "Private packages", "key_prefix": "PRV", "quote": "yes" }),
+    );
+    let web = Repo::plain("web", &[("README.md", "web\n")]);
+    let add = |names: Value| {
+        json!({
+            "project": "Private", "path": web.dir.to_str().unwrap(), "description": "The web client",
+            "quote": "setup needs the npm token", "setup_cmd": "npm ci", "setup_secrets": names
+        })
+    };
+    let e = refused(&mut c, "repo_add", add(json!(["npm-made-up-value"])));
+    assert!(e.contains("eom secret set"), "{e}");
+    assert!(!e.contains("npm-made-up-value"), "{e}");
+    ok(&mut c, "repo_add", add(json!(["NPM_TOKEN"])));
+    ok(&mut c, "project_use", json!({ "project": "Private" }));
+    let mut shown = || ok(&mut c, "project_read", json!({}))["repos"][0]["setup_secrets"].clone();
+    assert_eq!(
+        shown(),
+        json!({ "value": ["NPM_TOKEN"], "from": "registry" })
+    );
+    // It's among the settings its items run on.
+    let eom::project::Found::Project(p) = eom::project::Project::find(&web.dir) else {
+        panic!("not a project");
+    };
+    assert_eq!(p.config.setup_secrets, ["NPM_TOKEN"]);
+
+    let change = |args: &[&str]| {
+        let out = eom(&web.dir, &[&["repo", "update", "web"], args].concat());
+        assert!(out.status.success(), "{}", text(&out));
+    };
+    change(&["--setup-secrets", "NPM_TOKEN, PIP_INDEX_URL"]);
+    change(&["--reviewers", "none"]);
+    assert_eq!(shown()["value"], json!(["NPM_TOKEN", "PIP_INDEX_URL"]));
+    change(&["--setup-secrets", ""]);
+    assert_eq!(shown()["value"], json!([]));
+}
+
+#[test]
 fn a_repository_without_eom_keeps_its_pr_assignees_in_the_registry() {
     let parent = tempfile::tempdir().unwrap();
     let host = Host::start();

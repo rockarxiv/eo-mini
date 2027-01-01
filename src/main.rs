@@ -366,7 +366,7 @@ enum Command {
         #[arg(long, value_name = "PROJECT")]
         project: Option<String>,
     },
-    /// Keep secrets for this project's scripts, in the OS keyring.
+    /// Keep secrets for this project's scripts and setup, in the OS keyring.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
@@ -644,6 +644,12 @@ enum RepoCommand {
         /// The setup command a fresh worktree runs, for a repository without eom/.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Secrets the setup command gets as environment variables, so it
+        /// can install private packages, for a repository without eom/:
+        /// names separated by commas, like NPM_TOKEN. Save each value with
+        /// `eom secret set NPM_TOKEN`. The tests don't get them.
+        #[arg(long, value_name = "NAMES")]
+        setup_secrets: Option<String>,
         /// A test profile an item can pick in place of the whole suite, as
         /// NAME=COMMAND, for a repository without eom/. Repeatable; a name
         /// given twice runs both commands in turn.
@@ -723,6 +729,12 @@ enum RepoCommand {
         /// "" clears it.
         #[arg(long)]
         setup_cmd: Option<String>,
+        /// Secrets the setup command gets as environment variables, so it
+        /// can install private packages: names separated by commas, like
+        /// NPM_TOKEN, each saved with `eom secret set NPM_TOKEN`. The tests
+        /// don't get them. Give the whole list; "" clears it.
+        #[arg(long, value_name = "NAMES")]
+        setup_secrets: Option<String>,
         /// Add or change a test profile, as NAME=COMMAND; NAME= removes it.
         /// Repeatable; a name given twice runs both commands in turn.
         #[arg(long = "test-profile", value_name = "NAME=COMMAND")]
@@ -2048,6 +2060,7 @@ fn run() -> ExitCode {
                     github_repo,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets,
                     test_profile,
                     pr_title,
                     act_on_comments_from,
@@ -2081,6 +2094,14 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let setup_secrets = match setup_secrets
+                .as_deref()
+                .map(eom::setup_secrets::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
                 Ok(l) => l,
                 Err(e) => return fail(e),
@@ -2107,6 +2128,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets: setup_secrets.unwrap_or_default(),
                     test_profiles,
                     pr_title: pr_title.filter(|f| !f.trim().is_empty()),
                     act_on_comments_from: act_on_comments_from.unwrap_or_default(),
@@ -2149,6 +2171,7 @@ fn run() -> ExitCode {
                     default_pipeline,
                     test_cmd,
                     setup_cmd,
+                    setup_secrets,
                     test_profile,
                     pr_title,
                     act_on_comments_from,
@@ -2184,6 +2207,14 @@ fn run() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            let setup_secrets = match setup_secrets
+                .as_deref()
+                .map(eom::setup_secrets::parse)
+                .transpose()
+            {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             let pr_labels = match pr_labels.as_deref().map(eom::pr_labels::parse).transpose() {
                 Ok(l) => l,
                 Err(e) => return fail(e),
@@ -2208,6 +2239,7 @@ fn run() -> ExitCode {
                 default_pipeline,
                 test_cmd,
                 setup_cmd,
+                setup_secrets,
                 test_profiles,
                 pr_title,
                 act_on_comments_from,

@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::{Input, Output, RestoreInput, check_pointer, find_admin_dir, tail};
 use crate::git::Safe;
+use crate::setup_secrets::SetupSecrets;
 
 pub fn run(input: &Input) -> Output {
     match create(input) {
@@ -121,8 +122,22 @@ fn create(input: &Input) -> Result<Output> {
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
+        let secrets = SetupSecrets::new(&input.setup_secrets, &input.secrets);
+        if let Some(why) = secrets.missing() {
+            return Ok(Output::failed(
+                format!("{why}; the worktree stays and is reused"),
+                json!({
+                    "worktree": path,
+                    "branch": input.branch,
+                    "reused": reused,
+                    "setup": { "command": cmd, "ok": false },
+                }),
+            ));
+        }
+        let started = std::time::SystemTime::now();
         let out = crate::shell::command(cmd)?
             .current_dir(path)
+            .envs(secrets.vars())
             .env("EOM_ITEM", &input.item.key)
             .env("EOM_WORKTREE", path)
             // Not a verify run, even when this eom was started inside one.
@@ -131,6 +146,11 @@ fn create(input: &Input) -> Result<Output> {
             .with_context(|| format!("can't run the setup command `{cmd}`"))?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
+        // Before it's cut: half a value wouldn't be recognised.
+        if !secrets.is_empty() {
+            text = secrets.redact(&text);
+        }
+        let taken_out = secrets.take_out(std::slice::from_ref(path), started)?;
         if !out.status.success() {
             let code = out
                 .status
@@ -151,6 +171,7 @@ fn create(input: &Input) -> Result<Output> {
             ));
         }
         setup = json!({ "command": cmd, "ok": true });
+        super::note_secrets(&mut setup, &secrets, &taken_out);
     }
 
     Ok(Output::ok(

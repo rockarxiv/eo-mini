@@ -38,6 +38,10 @@ pub struct ProjectConfig {
     /// Run in a new worktree and in the verify checkout.
     #[serde(default)]
     pub setup_cmd: Option<String>,
+    /// The saved secrets setup gets as environment variables, by name; the
+    /// tests never get them (`crate::setup_secrets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_secrets: Vec<String>,
     /// Named sets of test commands an item can pick in place of the whole
     /// suite (`crate::profiles`); `all` and `none` are built in.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
