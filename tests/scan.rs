@@ -270,6 +270,15 @@ fn test_output_is_redacted() {
     engine
         .cancel_item(&key, Some("not needed"), Some("cancel it"))
         .unwrap();
+    // Its cleanup would wait a few minutes for the worker, which has ended.
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE jobs SET not_before = 0 WHERE kind = 'cleanup' AND state = 'queued'",
+            [],
+        )
+        .unwrap();
     wait_for_jobs(&engine, &key);
     assert_eq!(std::fs::read_to_string(&run).unwrap(), SHOWN);
 }
