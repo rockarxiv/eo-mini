@@ -87,6 +87,8 @@ Workers can add files too, to show what they did or found: a screenshot of the p
 
 Move an item to your other computer, or hand it to a colleague, with `eom item export APP-12` and, in their clone, `eom item import <file>` (or ask the session to). Its history, files, branch and unfinished edits go along, and the copy left behind is paused, so it's worked in one place at a time. [`docs/hand-over.md`](docs/hand-over.md) says what moves and what doesn't.
 
+Find an older item by what it was about with `eom item list "session cookie"`, or ask the session. It looks in items' keys, titles, descriptions and approved plans, newest first, and shows the words around a match in a description or a plan. `--state`, `--outcome`, `--repo` and `--has-pr` narrow it down, and without a text it lists every item.
+
 `eom stats` says what EO Mini has done, from any folder: how many items it finished, what the reviewer and the tests caught before a pull request opened, and the tries and review rounds it took, in total and for each project and repository. `eom stats --project NAME` and `eom stats --repo NAME` add a line per item, `eom stats APP-1` shows one item, and `--json` gives everything. How it counts:
 
 - **Review changes:** each change a reviewer listed when it sent the work back.

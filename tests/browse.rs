@@ -103,6 +103,161 @@ fn item_list_pages_and_filters_newest_first() {
     );
 }
 
+/// Five items on the quiet `hold` pipeline, by title and description.
+fn described(engine: &eom::engine::Engine) {
+    let long = format!(
+        "{} The session cookie is dropped\nwhen the login page reloads. {}",
+        "Some words before it.".repeat(20),
+        "Some words after it.".repeat(20)
+    );
+    for (title, body) in [
+        ("Keep people signed in", long.as_str()),
+        ("Fix the login", "The login button does nothing."),
+        ("Tidy the docs", "100% of them, in_order."),
+        ("Ավելացնել ՈՂՋՈՒՅՆ", "Показать ПРИВЕТСТВИЕ на главной."),
+        ("Add a farewell", "After APP-2, on the LOGIN page too."),
+    ] {
+        engine
+            .create_item(&NewItem {
+                title: title.into(),
+                body: body.into(),
+                pipeline: Some("hold".into()),
+                ..NewItem::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn item_list_searches_descriptions_and_says_where_it_found_the_text() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    described(&engine);
+    let mut c = Client::start(&repo.dir);
+
+    // Newest first, whatever part of the item holds the text. The title
+    // comes before the description, and needs no excerpt.
+    let (v, err) = c.call("item_list", json!({ "query": "Login" }));
+    assert!(!err, "{v}");
+    assert_eq!(keys(&v), ["APP-5", "APP-2", "APP-1"]);
+    assert_eq!(v["items"][0]["found_in"], "description");
+    assert_eq!(
+        v["items"][0]["excerpt"],
+        "After APP-2, on the LOGIN page too."
+    );
+    assert_eq!(v["items"][1]["found_in"], "title");
+    assert!(v["items"][1].get("excerpt").is_none(), "{v}");
+    // A long description gives only the words around the match.
+    let words = v["items"][2]["excerpt"].as_str().unwrap();
+    assert!(
+        words.contains("dropped when the login page reloads."),
+        "{words}"
+    );
+    assert!(words.starts_with('…') && words.ends_with('…'), "{words}");
+    assert!(words.chars().count() <= eom::browse::EXCERPT_MAX + 2);
+
+    // Paging and the other filters work the same over what was found.
+    let (p1, _) = c.call("item_list", json!({ "query": "login", "limit": 2 }));
+    assert_eq!(keys(&p1), ["APP-5", "APP-2"]);
+    let (p2, _) = c.call(
+        "item_list",
+        json!({ "query": "login", "limit": 2, "cursor": p1["next_cursor"] }),
+    );
+    assert_eq!(keys(&p2), ["APP-1"]);
+    assert!(p2["next_cursor"].is_null(), "{p2}");
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE items SET state = 'done', outcome = 'success', step = NULL WHERE key = 'APP-1'",
+            [],
+        )
+        .unwrap();
+    let (v, _) = c.call("item_list", json!({ "query": "login", "state": "done" }));
+    assert_eq!(keys(&v), ["APP-1"]);
+
+    // An item is found by its key and by what mentions the key.
+    let (v, _) = c.call("item_list", json!({ "query": "app-2" }));
+    assert_eq!(keys(&v), ["APP-5", "APP-2"]);
+    assert_eq!(v["items"][1]["found_in"], "key");
+
+    // A line break in either text doesn't matter, nor does case in any
+    // script, and wildcards are only text.
+    for (text, found) in [
+        ("cookie is  dropped when", "APP-1"),
+        ("is dropped\nwhen", "APP-1"),
+        ("ողջույն", "APP-4"),
+        ("приветствие", "APP-4"),
+        ("100% OF", "APP-3"),
+        ("in_order", "APP-3"),
+    ] {
+        let (v, _) = c.call("item_list", json!({ "query": text }));
+        assert_eq!(keys(&v), [found], "{text}: {v}");
+    }
+    for text in ["inxorder", "1%them"] {
+        let (v, _) = c.call("item_list", json!({ "query": text }));
+        assert!(keys(&v).is_empty(), "{text}: {v}");
+    }
+
+    // Without text to look for, nothing says where it was found.
+    let (v, _) = c.call("item_list", json!({ "query": "  " }));
+    assert_eq!(keys(&v).len(), 5);
+    assert!(v["items"][0].get("found_in").is_none(), "{v}");
+}
+
+#[test]
+fn the_terminal_lists_and_searches_items_as_the_tool_does() {
+    let repo = Repo::new(&[]);
+    let engine = repo.engine();
+    described(&engine);
+    engine
+        .store
+        .conn()
+        .execute("UPDATE items SET state = 'done', outcome = 'success', step = NULL, pr_number = 7 WHERE key = 'APP-2'", [])
+        .unwrap();
+
+    let out = eom(&repo.dir, &["item", "list", "login", "--limit", "2"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let said = text(&out);
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines[0].starts_with("APP-5  Add a farewell  open"),
+        "{said}"
+    );
+    assert_eq!(
+        lines[1],
+        "      description: After APP-2, on the LOGIN page too."
+    );
+    assert_eq!(lines[2], "APP-2  Fix the login  done (success), PR 7");
+    assert_eq!(
+        lines[3],
+        "There are more: add --cursor c2 to the same command."
+    );
+    let more = text(&eom(
+        &repo.dir,
+        &["item", "list", "login", "--limit", "2", "--cursor", "c2"],
+    ));
+    assert!(more.starts_with("APP-1  "), "{more}");
+    assert!(!more.contains("There are more"), "{more}");
+
+    // The same filters, and the same answer as JSON.
+    let out = eom(
+        &repo.dir,
+        &[
+            "item", "list", "--state", "done", "--has-pr", "true", "--json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys(&v), ["APP-2"]);
+
+    let none = eom(&repo.dir, &["item", "list", "nothing like it"]);
+    assert!(none.status.success());
+    assert_eq!(text(&none).trim(), "No items match.");
+    let wrong = eom(&repo.dir, &["item", "list", "--state", "sleeping"]);
+    assert_eq!(wrong.status.code(), Some(1), "{}", text(&wrong));
+    assert!(text(&wrong).contains("isn't one of"), "{}", text(&wrong));
+}
+
 #[test]
 fn item_timeline_pages_newest_first_and_cuts_long_values() {
     let repo = Repo::new(&[]);
