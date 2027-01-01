@@ -10,15 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: How sh takes a quoted path
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Continue"
-          $p = "$env:RUNNER_TEMP\probe-hook"
-          [IO.File]::WriteAllText($p, "#!/bin/sh`necho ran`n")
-          & "C:\Program Files\Git\bin\sh.exe" -c "'$p'"
-          "exit $LASTEXITCODE"
-          & "C:\Program Files\Git\bin\sh.exe" -c "'$p' a"
-          "exit $LASTEXITCODE"
-          exit 0
-      - run: cargo test --locked --test follow
+      - run: cargo build --locked --examples
+      - name: Follow, five times over
+        shell: bash
+        run: for i in 1 2 3 4 5; do cargo test --locked --test follow || exit 1; done
