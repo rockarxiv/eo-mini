@@ -659,9 +659,8 @@ pub fn command(path: &Path) -> Result<Command> {
     #[cfg(windows)]
     {
         let mut c = Command::new(crate::shell::sh()?);
-        c.arg("-c")
-            .arg("exec \"$0\"")
-            .arg(path.to_string_lossy().replace('\\', "/"));
+        c.arg("-c").arg("exec \"$0\"");
+        crate::shell::arg(&mut c, &path.to_string_lossy().replace('\\', "/"));
         Ok(c)
     }
     #[cfg(not(windows))]
@@ -676,6 +675,25 @@ mod tests {
 
     fn m(src: &str) -> Manifest {
         Manifest::parse(src).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_runs_whatever_its_folder_is_called() {
+        for folder in ["plain", "two words", "o'hara[1]", "o'hara [1]"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(folder);
+            fs::create_dir(&dir).unwrap();
+            let program = dir.join("lint");
+            fs::write(&program, "#!/bin/sh\necho it ran\n").unwrap();
+            let out = command(&program).unwrap().output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "it ran\n",
+                "in {folder:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

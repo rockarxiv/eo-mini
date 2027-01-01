@@ -76,3 +76,4 @@ Tests never touch your real EO Mini data: set `EOM_DATA_DIR` and `EOM_CONFIG_DIR
 - Every store change goes through one `BEGIN IMMEDIATE` transaction (`Engine::tx`), so two eom processes never route the same item at once.
 - Exit codes: 0 fine, 1 problems found, 2 can't run here (not a project, no store), 3 contract outside the caller's range.
 - Messages to people are plain sentences that say what to do next.
+- Commands and paths reach `sh` through `shell::command` or `shell::arg`, never `Command::arg`: on Windows, Git's `sh` takes quotes off and expands `*` in an argument that Rust leaves unquoted.

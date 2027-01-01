@@ -58,15 +58,10 @@ fn go(repo: &Repo) {
     std::fs::write(repo.dir.join(".git/go"), "").unwrap();
 }
 
-/// A hook for the run's last command. Its folder's name has a space: on
-/// Windows, Git's `sh` doesn't find a hook whose path has none.
+/// A hook for the run's last command.
 fn add_hook(repo: &Repo, says: &str) {
-    let hooks = repo.dir.join(".git").join("my hooks");
+    let hooks = repo.dir.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
-    git(
-        &repo.dir,
-        &["config", "core.hooksPath", hooks.to_str().unwrap()],
-    );
     let hook = hooks.join("pre-commit");
     std::fs::write(&hook, format!("#!/bin/sh\necho \"{says}\"\n")).unwrap();
     #[cfg(unix)]
