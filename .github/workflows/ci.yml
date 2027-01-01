@@ -93,9 +93,9 @@ jobs:
         run: cargo clippy --locked -p eom-tray --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked -p eom-tray --no-fail-fast
-      - name: The panel on a real desktop
+      - name: The panel and a restart on a real desktop
         if: runner.os == 'Windows'
-        run: cargo test --locked -p eom-tray --test windows_panel -- --ignored
+        run: cargo test --locked -p eom-tray --test windows_panel --test windows_restart -- --ignored
       - name: The panel on an X11 desktop
         if: runner.os == 'Linux'
         run: xvfb-run -s "-screen 0 1280x800x24" dbus-run-session -- cargo test --locked -p eom-tray --test linux_panel -- --ignored

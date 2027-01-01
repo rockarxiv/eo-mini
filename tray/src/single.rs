@@ -26,6 +26,8 @@ const RETRY: Duration = Duration::from_millis(50);
 /// How long one that's asked to close has to do so by itself. Well below
 /// [`PATIENCE`], so that whoever asked sees it end.
 pub const GRACE: Duration = Duration::from_secs(2);
+/// How long what the last tray held may take to be free, once it ended.
+pub const FREED: Duration = Duration::from_secs(30);
 
 /// The two ways to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,23 @@ pub fn or_end(
                 std::thread::sleep(grace);
                 end();
             });
+        }
+    }
+}
+
+/// What `make` gives, tried again while it fails because something the last
+/// tray held isn't free yet, for as long as `patience`. The lock says that
+/// the last tray ended, not that the processes it started did.
+pub fn once_free<T, E>(
+    patience: Duration,
+    in_use: impl Fn(&E) -> bool,
+    mut make: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let begun = Instant::now();
+    loop {
+        match make() {
+            Err(e) if in_use(&e) && begun.elapsed() < patience => std::thread::sleep(RETRY),
+            made => return made,
         }
     }
 }
@@ -459,6 +478,32 @@ mod tests {
         assert_eq!(close(dir.path()).unwrap(), Some(Kind::Tray));
         closing.join().unwrap();
         assert_eq!(asks.recv_timeout(SOON), Ok(Ask::Close));
+    }
+
+    #[test]
+    fn what_the_last_one_still_holds_is_waited_for() {
+        let in_use = |e: &&str| *e == "in use";
+        let mut tries = 0;
+        let made = once_free(SOON, in_use, || {
+            tries += 1;
+            if tries < 4 { Err("in use") } else { Ok(tries) }
+        });
+        assert_eq!(made, Ok(4));
+
+        // Not for good, and not for anything else that's wrong.
+        let mut tries = 0;
+        let never = once_free(RETRY * 2, in_use, || {
+            tries += 1;
+            Err::<(), _>("in use")
+        });
+        assert_eq!(never, Err("in use"));
+        assert!(tries > 1);
+        let mut tries = 0;
+        let missing = once_free(SOON, in_use, || {
+            tries += 1;
+            Err::<(), _>("missing")
+        });
+        assert_eq!((missing, tries), (Err("missing"), 1));
     }
 
     #[test]
