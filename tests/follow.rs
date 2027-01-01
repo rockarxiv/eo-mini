@@ -6,6 +6,7 @@ mod common;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use common::work::*;
 use common::*;
@@ -74,6 +75,7 @@ struct Follow {
     child: Child,
     out: Arc<Mutex<Vec<u8>>>,
     notes: Arc<Mutex<Vec<u8>>>,
+    readers: Vec<JoinHandle<()>>,
 }
 
 impl Follow {
@@ -87,20 +89,25 @@ impl Follow {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        fn collect(mut from: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+        fn collect(mut from: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
             let all = Arc::new(Mutex::new(Vec::new()));
             let to = all.clone();
-            std::thread::spawn(move || {
+            let reader = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n @ 1..) = from.read(&mut buf) {
                     to.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
             });
-            all
+            (all, reader)
         }
-        let out = collect(child.stdout.take().unwrap());
-        let notes = collect(child.stderr.take().unwrap());
-        Follow { child, out, notes }
+        let (out, a) = collect(child.stdout.take().unwrap());
+        let (notes, b) = collect(child.stderr.take().unwrap());
+        Follow {
+            child,
+            out,
+            notes,
+            readers: vec![a, b],
+        }
     }
 
     fn out(&self) -> String {
@@ -111,13 +118,16 @@ impl Follow {
         String::from_utf8_lossy(&self.notes.lock().unwrap()).into_owned()
     }
 
-    /// Waits for it to end by itself.
+    /// Waits for it to end by itself, with all it printed read.
     fn end(&mut self) -> ExitStatus {
         let mut status = None;
         eventually("the follow to end", || {
             status = self.child.try_wait().unwrap();
             status.is_some()
         });
+        for r in self.readers.drain(..) {
+            r.join().unwrap();
+        }
         status.unwrap()
     }
 
@@ -183,16 +193,18 @@ fn the_tests_show_while_they_run_with_secrets_hidden() {
     go(&repo);
     let status = f.end();
     assert!(status.success(), "{status}: {}", f.notes());
-    eventually("the rest of the output", || {
-        f.out() == format!("installing\n{SHOWN}from the hook\n")
-            && f.notes().contains("the pre-commit hook passed")
-    });
     let notes = f.notes();
+    assert_eq!(
+        f.out(),
+        format!("installing\n{SHOWN}from the hook\n"),
+        "{notes}"
+    );
     for part in [
         "== setup: sh setup.sh\n",
         "== tests: sh test.sh\n",
         "== hook pre-commit\n",
-        "== tests: `sh test.sh` passed",
+        "== tests: `sh test.sh` passed\n",
+        "== hook pre-commit: the pre-commit hook passed\n",
     ] {
         assert!(notes.contains(part), "{part} missing from:\n{notes}");
     }
@@ -249,15 +261,13 @@ fn a_failed_run_says_so_and_the_next_run_shows_only_its_own_output() {
     submit(&engine, &driver, &repo, &key, "FAIL");
     shows(&engine, &f, "it broke\n");
     assert!(f.end().success());
-    eventually("how the run ended", || {
-        f.notes().contains("The whole output is kept in")
-    });
-    assert!(
-        f.notes()
-            .contains("tests: `sh test.sh` failed with exit status 1"),
-        "{}",
-        f.notes()
-    );
+    let notes = f.notes();
+    for part in [
+        "== tests: `sh test.sh` failed with exit status 1",
+        "== The whole output is kept in",
+    ] {
+        assert!(notes.contains(part), "{part} missing from:\n{notes}");
+    }
     wait_for_step(&engine, &key, "implement");
 
     // The failed run's files are still there; none of it shows again.
