@@ -259,8 +259,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Hand an item to another computer, carry on one that was handed to
-    /// this one, or open the files an item carries.
+    /// Find items by their text or state, open the files an item carries, hand
+    /// one to another computer, or carry on one that was handed to this one.
     Item {
         #[command(subcommand)]
         command: ItemCommand,
@@ -427,6 +427,33 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ItemCommand {
+    /// List the project's items, newest first, or only the ones that hold
+    /// some text in their key, title, description or plan.
+    List {
+        /// The text to look for, as one phrase; case and line breaks are
+        /// ignored.
+        text: Option<String>,
+        /// Only items in this repository, by its name in the project.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
+        /// open, blocked, done, active (open or blocked) or any.
+        #[arg(long)]
+        state: Option<String>,
+        /// Only ended items with this outcome: success or abandoned.
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Only items with a pull request (true) or without one (false).
+        #[arg(long, value_name = "true|false")]
+        has_pr: Option<bool>,
+        /// How many items to show, 100 at most.
+        #[arg(long, default_value_t = eom::browse::PAGE_DEFAULT)]
+        limit: usize,
+        /// Read on from where the page before ended, as it says.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Write an item to a file: its history, attached files, branch and the
     /// edits in its worktree. The item is paused here, so it isn't worked in
     /// two places. The file can be read by anyone who has it.
@@ -2358,6 +2385,43 @@ fn run() -> ExitCode {
 
         Command::Item {
             command:
+                ItemCommand::List {
+                    text,
+                    repo,
+                    state,
+                    outcome,
+                    has_pr,
+                    limit,
+                    cursor,
+                    json,
+                },
+        } => {
+            let out = current_exe()
+                .and_then(|bin| Engine::open_read_only(commands::require_project(&cwd)?, bin));
+            let engine = match out {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            let filter = eom::browse::ItemFilter {
+                repo,
+                state,
+                outcome,
+                has_pr,
+                text,
+            };
+            match engine.item_list(&filter, cursor.as_deref(), Some(limit)) {
+                Ok(v) if json => print_json(&v),
+                Ok(v) => print!("{}", eom::browse::describe(&v)),
+                Err(e) => {
+                    eprintln!("eom: {e:#}");
+                    return ExitCode::from(exit::PROBLEMS as u8);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+
+        Command::Item {
+            command:
                 ItemCommand::Files {
                     item,
                     file,
@@ -2439,7 +2503,9 @@ fn run() -> ExitCode {
                     },
                     json,
                 ),
-                ItemCommand::Files { .. } => unreachable!("handled above"),
+                ItemCommand::List { .. } | ItemCommand::Files { .. } => {
+                    unreachable!("handled above")
+                }
             };
             match out {
                 Ok(v) if json => print_json(&v),

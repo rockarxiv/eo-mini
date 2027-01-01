@@ -216,6 +216,28 @@ impl Gitlab {
         format!("i{id}.{d}")
     }
 
+    /// A reply in the discussion of the note EO Mini names `to`
+    /// (`i<note>.<discussion>`); its id, named the same way.
+    pub fn reply(&self, to: &str, user: &str, body: &str) -> String {
+        let (_, discussion) = to.split_once('.').unwrap();
+        self.change(|st| {
+            let id = st["next_note"].as_i64().unwrap_or(2000);
+            st["next_note"] = json!(id + 1);
+            let d = st["discussions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d["id"] == discussion)
+                .unwrap();
+            let mut note = d["notes"][0].clone();
+            note["id"] = json!(id);
+            note["body"] = json!(body);
+            note["author"] = json!({ "username": user });
+            d["notes"].as_array_mut().unwrap().push(note);
+            format!("i{id}.{discussion}")
+        })
+    }
+
     /// One of GitLab's own notes, as when someone approves
     /// ("approved this merge request") or requests changes
     /// ("requested changes").

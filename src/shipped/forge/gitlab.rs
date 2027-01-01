@@ -458,6 +458,8 @@ pub fn comments_of(discussions: &[Value], mr_url: &str) -> Vec<Comment> {
     let mut out = Vec::new();
     for d in discussions {
         let did = d["id"].as_str().unwrap_or_default();
+        // A note in the conversation can have replies too.
+        let thread = (!did.is_empty()).then(|| did.to_string());
         for n in d["notes"].as_array().into_iter().flatten() {
             let id = &n["id"];
             let author = n["author"]["username"]
@@ -483,6 +485,7 @@ pub fn comments_of(discussions: &[Value], mr_url: &str) -> Vec<Comment> {
                     review_state: Some(state.into()),
                     path: None,
                     line: None,
+                    thread: None,
                     url,
                 });
                 continue;
@@ -501,6 +504,7 @@ pub fn comments_of(discussions: &[Value], mr_url: &str) -> Vec<Comment> {
                     review_state: None,
                     path,
                     line: pos["new_line"].as_i64().or(pos["old_line"].as_i64()),
+                    thread: thread.clone(),
                     url,
                 });
                 continue;
@@ -513,6 +517,7 @@ pub fn comments_of(discussions: &[Value], mr_url: &str) -> Vec<Comment> {
                 review_state: None,
                 path: None,
                 line: None,
+                thread: thread.clone(),
                 url,
             });
         }
@@ -633,6 +638,27 @@ mod tests {
         );
         assert_eq!(c[3].review_state.as_deref(), Some("CHANGES_REQUESTED"));
         assert_eq!(c[0].url, "https://gitlab.com/a/b/-/merge_requests/7#note_1");
+    }
+
+    #[test]
+    fn every_note_names_its_discussion() {
+        let note = |id: i64, kind: Value| json!({ "id": id, "body": "x", "author": { "username": "ann" }, "system": false, "type": kind });
+        let d = vec![
+            json!({ "id": "aa11", "notes": [
+                note(1, json!("DiffNote")), note(2, json!("DiffNote")),
+            ]}),
+            json!({ "id": "bb22", "notes": [
+                note(3, json!("DiscussionNote")), note(4, json!("DiscussionNote")),
+            ]}),
+            json!({ "id": "cc33", "notes": [note(5, Value::Null)] }),
+        ];
+        let threads: Vec<Option<String>> =
+            comments_of(&d, "https://gitlab.com/a/b/-/merge_requests/7")
+                .into_iter()
+                .map(|c| c.thread)
+                .collect();
+        let threads: Vec<&str> = threads.iter().map(|t| t.as_deref().unwrap()).collect();
+        assert_eq!(threads, ["aa11", "aa11", "bb22", "bb22", "cc33"]);
     }
 
     #[test]
