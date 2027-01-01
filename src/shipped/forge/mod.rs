@@ -358,6 +358,9 @@ pub struct Comment {
     pub review_state: Option<String>,
     pub path: Option<String>,
     pub line: Option<i64>,
+    /// The thread it's in, the same for every message there. `None` where
+    /// the forge has none: a review, or GitHub's conversation.
+    pub thread: Option<String>,
     pub url: String,
 }
 
