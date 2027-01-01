@@ -214,7 +214,7 @@ fn test_output_is_redacted() {
     let repo = Repo::with(
         &[(
             "test.sh",
-            "echo \"calling with ghp_$(printf 'Zx81QmTr5Lk2Wv9Pn4Hs7Gd3Jb6Yc0Fa1Ue8Ri2Ko')\"\ntest -e PASS\n",
+            "t=\"ghp_$(printf 'Zx81QmTr5Lk2Wv9Pn4Hs7Gd3Jb6Yc0Fa1Ue8Ri2Ko')\"\necho \"calling with $t\"\necho \"$t\"\nprintf '\\033[31m%s\\033[0m\\n' \"$t\"\ntest -e PASS\n",
         )],
         |c| {
             c.test_cmd = Some("sh test.sh".into());
@@ -233,6 +233,54 @@ fn test_output_is_redacted() {
     let text = payload.to_string();
     assert!(!text.contains(&fake_token()), "{text}");
     assert!(text.contains("calling with [redacted]"), "{text}");
+
+    // Nor do the logs hold it: the failed run's kept one and its job's.
+    const SHOWN: &str = "calling with [redacted]\n[redacted]\n[redacted]\n";
+    let verify = engine.data_dir.join("verify");
+    let logs = common::text(&eom(&repo.dir, &["logs", &key, "--json"]));
+    let logs: Value = serde_json::from_str(&logs).unwrap();
+    let mut kinds = Vec::new();
+    for l in logs.as_array().unwrap() {
+        let body = std::fs::read_to_string(l["path"].as_str().unwrap()).unwrap();
+        assert!(!body.contains(&fake_token()), "{l}:\n{body}");
+        if l["kind"] == "verify" {
+            assert_eq!(body.replace("\r\n", "\n"), SHOWN, "{l}");
+        }
+        kinds.push(l["kind"].as_str().unwrap().to_string());
+    }
+    assert!(kinds.contains(&"verify".into()), "{kinds:?}");
+    assert!(kinds.contains(&"job".into()), "{kinds:?}");
+    let last = || common::text(&eom(&repo.dir, &["logs", &key, "--last"]));
+    let printed = last();
+    assert!(printed.contains("calling with [redacted]"), "{printed}");
+    assert!(!printed.contains(&fake_token()), "{printed}");
+
+    // One an older eom kept as it came doesn't show it when printed.
+    std::fs::write(
+        verify.join(format!("logs/{key}.tests.1.log")),
+        format!("older\n\u{1b}[31m{}\u{1b}[0m\n", fake_token()),
+    )
+    .unwrap();
+    assert_eq!(last(), "older\n[redacted]\n");
+
+    // The last run's own file is cleaned when the item ends.
+    let run = verify.join(format!("{key}.tests.log"));
+    let raw = std::fs::read_to_string(&run).unwrap();
+    assert!(raw.contains(&fake_token()), "{raw}");
+    engine
+        .cancel_item(&key, Some("not needed"), Some("cancel it"))
+        .unwrap();
+    // Its cleanup would wait a few minutes for the worker, which has ended.
+    engine
+        .store
+        .conn()
+        .execute(
+            "UPDATE jobs SET not_before = 0 WHERE kind = 'cleanup' AND state = 'queued'",
+            [],
+        )
+        .unwrap();
+    wait_for_jobs(&engine, &key);
+    assert_eq!(std::fs::read_to_string(&run).unwrap(), SHOWN);
 }
 
 #[test]

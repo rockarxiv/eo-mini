@@ -6,9 +6,11 @@
 //!
 //! What it shows goes through the redactor's rules first, a whole line at a
 //! time: a line that is still being written is held back, so a secret that
-//! arrives in two reads is never shown in two halves. The files themselves,
-//! and the kept copies of failed runs, hold the raw output, except that the
-//! saved secrets setup gets (`setup_secrets`) are never written to them.
+//! arrives in two reads is never shown in two halves. The files it reads hold
+//! the raw output, except that the saved secrets setup gets (`setup_secrets`)
+//! are never written to them. They're cleaned once the item has ended
+//! (`verify::clean_logs`), and not before, since following counts on each byte
+//! staying in its place; the kept copies of failed runs never hold it raw.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
