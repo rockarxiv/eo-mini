@@ -600,3 +600,64 @@ fn an_item_without_a_plan_has_none_to_update() {
     wait_for_step(&engine, &key, "implement");
     assert!(engine.detail(&key).unwrap().plan.is_none());
 }
+
+/// The items `item_list` finds for a text, each with where it was found.
+fn search(engine: &Engine, text: &str) -> Vec<(String, String, String)> {
+    let filter = eom::browse::ItemFilter {
+        text: Some(text.into()),
+        ..Default::default()
+    };
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    engine.item_list(&filter, None, None).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (s(&i["key"]), s(&i["found_in"]), s(&i["excerpt"])))
+        .collect()
+}
+
+#[test]
+fn item_list_finds_the_plan_an_item_is_built_to_and_no_other() {
+    let (repo, _gh) = project();
+    let engine = repo.engine();
+    let driver = Driver::start(&engine);
+    let key = new_item(&engine, &driver);
+
+    // A plan the person hasn't approved isn't the item's plan yet, and one
+    // they sent back never was.
+    let tok = driver_step(&engine, &driver, &key);
+    plan(&engine, &tok, "Keep it in marzipan.txt.", "A file.");
+    wait_for_step(&engine, &key, "approve-plan");
+    assert!(search(&engine, "marzipan").is_empty());
+    assert_eq!(
+        decide_with(&engine, &key, "revise", Some("Another file.")),
+        ""
+    );
+    let tok = driver_step(&engine, &driver, &key);
+    plan(&engine, &tok, "Keep it in nougat.txt.", "A file.");
+    wait_for_step(&engine, &key, "approve-plan");
+    assert!(search(&engine, "nougat").is_empty());
+
+    assert_eq!(decide_with(&engine, &key, "approved", None), "");
+    let hit = |text: &str| (key.clone(), "plan".to_string(), text.to_string());
+    assert_eq!(search(&engine, "NOUGAT"), [hit("Keep it in nougat.txt.")]);
+    assert!(search(&engine, "marzipan").is_empty());
+
+    // On rework the driver's update takes the approved plan's place.
+    exhaust_implement(&repo, &engine, &driver, &key);
+    assert_eq!(
+        decide_updating(
+            &engine,
+            &key,
+            "rework",
+            Some("Use a script."),
+            "Print it from praline.sh.",
+        ),
+        ""
+    );
+    assert_eq!(
+        search(&engine, "praline"),
+        [hit("Print it from praline.sh.")]
+    );
+    assert!(search(&engine, "nougat").is_empty());
+}
