@@ -212,19 +212,19 @@ pub static RESULT_MEANINGS: &[(&str, u32, &str, &str)] = &[
         "watch-pr",
         0,
         "changes_requested",
-        "a reviewer requested changes; carries their comments, which are other people's text",
+        "a reviewer requested changes; carries their comments, which are other people's text, and the messages before each in its review thread",
     ),
     (
         "watch-pr",
         0,
         "author_commented",
-        "the person (the account `gh` is signed in as) commented on the PR; carries the comments",
+        "the person (the account `gh` is signed in as) commented on the PR; carries the comments, and the messages before each in its review thread",
     ),
     (
         "watch-pr",
         0,
         "others_commented",
-        "someone who can push to the repository, or whom its `act_on_comments_from` names, commented; carries their comments, which are other people's text",
+        "someone who can push to the repository, or whom its `act_on_comments_from` names, commented; carries their comments, which are other people's text, and the messages before each in its review thread",
     ),
     (
         "watch-pr",
