@@ -1,11 +1,12 @@
 //! Driving items by hand in tests: a stand-in agent session, and helpers to
 //! lease, submit and wait.
 
-use std::process::{Child, Command};
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
 
 use serde_json::{Value, json};
 
-use super::{decision, eventually, job_states, step};
+use super::{Repo, decision, eom_bin, eventually, job_states, step, text};
 use eom::engine::{Engine, NewItem};
 use eom::orders::{Host, NextOpts};
 use eom::proc;
@@ -55,6 +56,27 @@ pub fn create(engine: &Engine, driver: &Driver, title: &str) -> String {
         })
         .unwrap()
         .key
+}
+
+/// Saves a secret with `eom secret set`, in the file store.
+pub fn save_secret(repo: &Repo, name: &str, value: &str) {
+    let mut child = Command::new(eom_bin())
+        .args(["secret", "set", name])
+        .current_dir(&repo.dir)
+        .env("EOM_SECRET_STORE", "file")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{value}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
 }
 
 /// Ticks until the item's jobs are over and it's on `want`.

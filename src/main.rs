@@ -208,6 +208,12 @@ enum Command {
         /// Print the newest log, without terminal color codes.
         #[arg(long)]
         last: bool,
+        /// Show the output of the item's tests while they run, until the run
+        /// ends: the setup, the tests and the hooks, a line at a time, with
+        /// what looks like a secret hidden. Waits for the next run when none
+        /// is under way. Ctrl-C stops watching, not the tests.
+        #[arg(long, conflicts_with_all = ["last", "json"])]
+        follow: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1740,7 +1746,29 @@ fn run() -> ExitCode {
             }
         }
 
-        Command::Logs { item, last, json } => {
+        Command::Logs {
+            item, follow: true, ..
+        } => {
+            // The tests' output goes to stdout and what EO Mini says about
+            // it to stderr, so the output can be piped on its own.
+            match commands::require_project(&cwd)
+                .and_then(|p| p.store_path())
+                .and_then(|path| {
+                    eom::follow::follow(
+                        &path,
+                        &item,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    )
+                }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            }
+        }
+
+        Command::Logs {
+            item, last, json, ..
+        } => {
             let found = commands::require_project(&cwd)
                 .and_then(|p| p.store_path())
                 .and_then(|path| {

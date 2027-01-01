@@ -284,6 +284,22 @@ pub fn redact(text: &str, values: &[String]) -> String {
     replace(&out, &found, |_, _| "[redacted]".to_string())
 }
 
+/// What `redact` makes of the part of `text` from `from` on, read with what
+/// comes before it: output shown in pieces is hidden as it would be whole.
+pub(crate) fn redact_from(text: &str, from: usize) -> String {
+    let none = Compiled::default();
+    let found: Vec<Match> = matches(text, &none)
+        .into_iter()
+        .filter(|m| m.end > from)
+        .map(|m| Match {
+            start: m.start.max(from) - from,
+            end: m.end - from,
+            ..m
+        })
+        .collect();
+    replace(&text[from..], &found, |_, _| "[redacted]".to_string())
+}
+
 /// Redacts every string in a JSON value.
 pub fn redact_json(v: &serde_json::Value, values: &[String]) -> serde_json::Value {
     use serde_json::Value;
