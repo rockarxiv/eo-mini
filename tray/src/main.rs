@@ -66,7 +66,24 @@ struct State {
     shown: Option<(usize, usize, [u8; 4])>,
 }
 
+/// PROBE ONLY.
+fn probe(what: &str) {
+    use std::io::Write;
+    let Some(p) = std::env::var_os("EOM_TRAY_PROBE") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(p)
+    {
+        let ms = eom::ids::now_ms() % 1_000_000;
+        let _ = f.write_all(format!("{ms:>6} pid {} {what}\n", std::process::id()).as_bytes());
+    }
+}
+
 fn main() {
+    std::panic::set_hook(Box::new(|i| probe(&format!("PANIC {i}"))));
     let mut windowed = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -90,6 +107,7 @@ fn main() {
         Ok(only) => only,
         Err(code) => std::process::exit(code),
     };
+    probe("claimed");
     let own_env = set_environment();
 
     #[allow(unused_mut)]
@@ -104,10 +122,14 @@ fn main() {
     if let Some(only) = &only {
         let p = proxy.clone();
         let ask = move |ask| {
+            probe(&format!("asked {ask:?}"));
             let _ = p.send_event(UserEvent::Asked(ask));
         };
         // Ending outright loses nothing: the tray only reads.
-        let listening = only.listen(single::or_end(ask, single::GRACE, || std::process::exit(0)));
+        let listening = only.listen(single::or_end(ask, single::GRACE, || {
+            probe("grace over, exits");
+            std::process::exit(0)
+        }));
         if let Err(e) = listening {
             eprintln!("Starting eom-tray again won't open this one's panel ({e}).");
         }
@@ -145,7 +167,10 @@ fn main() {
                     let _ = p.send_event(UserEvent::Page(m));
                 }
             });
-        build_webview(builder, &window)
+        probe("web view begins");
+        let w = build_webview(builder, &window);
+        probe("web view made");
+        w
     };
 
     #[cfg(windows)]
@@ -254,6 +279,7 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Asked(Ask::Close)) => {
+                probe("loop closes");
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Asked(Ask::Show)) => {
