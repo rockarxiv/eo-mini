@@ -166,6 +166,9 @@ pub struct RepoSettings {
     pub test_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
+    /// The saved secrets setup gets, by name (`crate::setup_secrets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_secrets: Vec<String>,
     /// Named sets of test commands an item can pick in place of the whole
     /// suite (`crate::profiles`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -833,6 +836,9 @@ pub struct RepoChanges {
     pub test_cmd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<String>,
+    /// The whole list; an empty one clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_secrets: Option<Vec<String>>,
     /// Test profiles to set, by name; `None` removes that profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_profiles:
@@ -882,6 +888,9 @@ impl RepoChanges {
         }
         if self.setup_cmd.is_some() {
             v.push("setup_cmd");
+        }
+        if self.setup_secrets.is_some() {
+            v.push("setup_secrets");
         }
         if self.test_profiles.is_some() {
             v.push("test_profiles");
@@ -1093,6 +1102,9 @@ impl Registry {
         }
         if let Some(v) = &c.setup_cmd {
             row.settings.setup_cmd = opt(v);
+        }
+        if let Some(v) = &c.setup_secrets {
+            row.settings.setup_secrets = v.clone();
         }
         if let Some(changes) = &c.test_profiles {
             let mut profiles = row.settings.test_profiles.clone();

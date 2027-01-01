@@ -59,6 +59,7 @@ pub mod scan;
 pub mod scripts;
 pub mod secret_patterns;
 pub mod secrets;
+pub mod setup_secrets;
 pub mod shell;
 pub mod shipped;
 pub mod snapshot;

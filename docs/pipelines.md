@@ -143,6 +143,26 @@ or on this computer alone, with `repo_add`/`repo_update` (`secret_patterns`), or
 
 A pattern that can't be read, can match nothing at all, matches ordinary text or holds a real secret is reported by `eom validate` and `eom doctor` as `secret-patterns`; `repo_add` and `repo_update` refuse it, and no item starts with it. Describe what a secret looks like; never write a real one out. A binary older than this setting refuses an `eom/` file that has it, and doesn't look for patterns kept on the computer, so update every computer first.
 
+#### Private packages: secrets for setup
+
+When setup installs packages from a private registry, it needs a token. `setup_secrets` names the saved secrets the setup command gets, as environment variables of the same names:
+
+```yaml
+setup_cmd: npm ci
+setup_secrets: [NPM_TOKEN]
+```
+
+Save each value once on every computer that runs the repository's items, in a terminal in the repository: `eom secret set NPM_TOKEN`. The settings hold names, never values. The tool's own config then reads the variable, like `//npm.pkg.github.com/:_authToken=${NPM_TOKEN}` in `.npmrc`. Without `eom/`, the list is `setup_secrets` in `repo_add`/`repo_update`, or `--setup-secrets NPM_TOKEN` on `eom repo add`/`update` (the whole list; `""` clears it). Secrets are saved per project, so its repositories share them.
+
+Setup gets them wherever it runs: in a new worktree, in the verify checkout and in `eom init`'s try-out, whoever started it, the timer included. A token that is only set in your shell doesn't reach those the timer starts.
+
+- **The tests don't get them,** nor do hooks or the workers: a worker that adds a private package can't install it in its worktree, and the checks' setup does. A variable of a listed name is taken out of the tests' environment even when the one EO Mini runs in has it. So a name can't also be in `verify.env`. Yarn 2 and later stops when its config names a variable that isn't set; write `${NPM_TOKEN:-}` there.
+- **Nothing keeps the value.** It isn't in the store, a brief or an entry, and it's taken out of setup's output before that reaches a log. Some package managers write the token to a config file themselves (`npm config set`, `poetry config`, `cargo login`). So when setup ends, EO Mini looks through the files it changed, in the worktree, or in the verify checkout with the sandbox's own home folder and caches, and puts `*` in place of each value it finds; the item's log lists those files under `secrets_taken_out_of`. It finds a value of at least 8 letters as it is, in files up to 8 MB, not one that was encoded or encrypted. Outside those folders it changes nothing: a worktree's setup runs as you, so `npm config set` there writes to your own `~/.npmrc`.
+- **Setup itself can read them, and it runs the item's code.** In the verify checkout, setup runs on the worker's commit before anyone has reviewed it, with the network on. An install script the worker changed, or a package it added, could send the token somewhere. The sandbox keeps your files and EO Mini's data out of its reach, not a secret it was given. So use a token that can only read packages, from that one registry, and that you can revoke. `npm ci --ignore-scripts`, where your packages allow it, runs no install scripts, though a changed `.npmrc` can still name another server.
+- **The tests could still look for one.** While one item's setup runs, another item's tests in the same project can read what it writes to the sandbox's home folder until it ends. On Linux the sandbox doesn't close off your desktop session's own socket, so code written for it could ask an unlocked keyring. On Windows, which has no sandbox yet, the tests can read whatever your account can, EO Mini's saved secrets included.
+
+A listed secret that isn't saved on the computer stops setup before it runs: the item goes the way of a failed setup, and the message names the `eom secret set` to run. `eom doctor` says so beforehand. `setup-secrets` in `eom validate` is for a list that can't work. Items keep the list they started with, like the other settings. A binary older than this setting refuses an `eom/` file that has it; for a repository without `eom/` it ignores the list, so setup runs without the token. Update every computer first.
+
 #### Test profiles
 
 A repository can name test commands that an item can run in place of its whole suite, under `test_profiles` in `eom/project.yaml` or `eom/repo.yaml` (or with `repo_add`/`repo_update`, or `--test-profile NAME=COMMAND` on `eom repo add`/`update`, for a repository without `eom/`). A profile is one command or a list run in order:
@@ -536,6 +556,7 @@ A project script (`eom/scripts/<name>.yaml` and its program) is described under 
 | `pr-title` | `pr_title`, when set, is one line of at most 100 characters with `{title}` in it once, no placeholder other than `{ticket}`, and no GitLab draft mark (`Draft:`) in front. |
 | `pr-labels` | Each label in `pr_labels` has a name, on one line, without a comma. |
 | `pr-assignees` | `pr_assignees` has at most 10 names, each a GitHub or GitLab username or `"@me"`; not a team, a group or an app. |
+| `setup-secrets` | Each name in `setup_secrets` is one `eom secret set` takes, isn't a variable the system or EO Mini sets for setup (`PATH`, `HOME`, `EOM_…`), and isn't in `verify.env` too. |
 | `secret-patterns` | Each name under `secret_patterns` is lowercase letters, digits, `-` and `_` (at most 40), and its pattern is a regular expression on one line, of at most 1,000 characters, that needs some text to match, doesn't match ordinary text, and doesn't hold a real token. |
 | `act-on-comments-from` | Each name in `act_on_comments_from` is a GitHub or GitLab username, or a GitHub app's as `name[bot]`; not a team or a group. |
 | `agent-extras` | (also for `skills` and `mcp_servers` in a role file) Each role under `agents` is lowercase letters, digits, `-` and `_`; each skill is letters, digits, `-`, `_` and `.` (or `plugin:skill`); each MCP server is letters, digits, `-` and `_` and isn't EO Mini's own; and nothing is named twice in one list. |

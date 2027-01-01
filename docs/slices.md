@@ -215,6 +215,8 @@ One slice, as in §16: the optional minimal UI. It was phase 6 until December 13
 
 **Effort per role (December 31, 2026).** `eom effort` and `agent_effort_set` choose how hard each role's worker thinks, beside its model and per host; the spawn order carries it, and the Codex agents no longer fix `medium` (registry schema 6, store schema 23; plan §6). `src/models.rs`; tests in `tests/effort.rs`. Not yet tried with real agents on either host.
 
+**Secrets for setup (January 1, 2027).** `setup_secrets` gives the setup command saved secrets as environment variables, for private packages, in the worktree and in the verify checkout, and keeps them from the tests (plan §4). `src/setup_secrets.rs`; tests in `tests/setup_secrets.rs`. Not yet tried with a real private registry.
+
 ## Backlog
 
 **Sealed reviewer runs (optional, was phase 4).** Moved out of the build order (§16's backlog), since the in-session reviewer already works. One slice if it is ever picked up.

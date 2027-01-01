@@ -621,6 +621,7 @@ fn project_checks(p: &Project, checks: &mut Vec<Check>) {
     validation_check(p, shipped, checks);
 
     script_checks(p, checks);
+    setup_secrets_check(p, checks);
     agent_extras_checks(p, checks);
 
     match p.store_path() {
@@ -1142,6 +1143,66 @@ fn quick_output(prog: &str, args: &[&str]) -> Option<String> {
     Some(out)
 }
 
+/// The names of the secrets saved on this computer for the project.
+fn stored_secrets(p: &Project) -> Vec<String> {
+    p.store_path()
+        .ok()
+        .filter(|s| s.exists())
+        .and_then(|s| Store::open_read_only(&s).ok())
+        .and_then(|s| {
+            let mut stmt = s.conn().prepare("SELECT name FROM secrets").ok()?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+            Some(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the secrets each repository's setup gets (`setup_secrets`) are
+/// saved on this computer. Names that can't be one are `eom validate`'s.
+fn setup_secrets_check(p: &Project, checks: &mut Vec<Check>) {
+    let mut wanted: Vec<(String, Vec<String>)> = p
+        .repo_rows()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| p.repo_ctx(Some(&r.name)).ok())
+        .map(|c| (c.name, c.config.setup_secrets))
+        .collect();
+    if wanted.is_empty() {
+        wanted.push((String::new(), p.config.setup_secrets.clone()));
+    }
+    let several = wanted.len() > 1;
+    wanted.retain(|(_, names)| !names.is_empty());
+    if wanted.is_empty() {
+        return;
+    }
+    let stored = stored_secrets(p);
+    for (repo, names) in wanted {
+        let whose = if several {
+            format!("The setup of {repo}")
+        } else {
+            "Setup".to_string()
+        };
+        let (saved, missing): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .filter(|n| crate::setup_secrets::problem(n).is_none())
+            .partition(|n| stored.contains(n));
+        if !saved.is_empty() {
+            checks.push(ok(format!(
+                "{whose} gets the saved secret(s) {}; the tests don't",
+                saved.join(", ")
+            )));
+        }
+        for n in missing {
+            checks.push(warn(
+                format!(
+                    "{whose} needs the secret {n} (`setup_secrets`), which isn't saved on this computer, so no item's setup runs here"
+                ),
+                format!("Run `eom secret set {n}` in a terminal in this repository."),
+            ));
+        }
+    }
+}
+
 /// "2.1.300 (Claude Code)" → (2, 1, 300).
 /// The project's own scripts (phase 5): each reads, what it needs is on
 /// `PATH`, its secrets are set, and items can run the committed copy.
@@ -1155,17 +1216,7 @@ fn script_checks(p: &Project, checks: &mut Vec<Check>) {
     if listed.is_empty() {
         return;
     }
-    let stored: Vec<String> = p
-        .store_path()
-        .ok()
-        .filter(|s| s.exists())
-        .and_then(|s| Store::open_read_only(&s).ok())
-        .and_then(|s| {
-            let mut stmt = s.conn().prepare("SELECT name FROM secrets").ok()?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
-            Some(rows.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
+    let stored = stored_secrets(p);
     let base = &p.config.base_branch;
     for l in &listed {
         let name = &l.name;

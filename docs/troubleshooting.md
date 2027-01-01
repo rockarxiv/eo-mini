@@ -32,6 +32,8 @@ EO Mini runs scripts (making a worktree, committing and verifying a worker's cha
 
 The item goes to `needs-attention` and the worktree stays. `eom log <KEY>` shows the end of the command's output. Fix the command (`setup_cmd` in `eom/project.yaml`, committed on the base branch for new items) or what it needs, then answer the decision with `retry`: the worktree is reused as it is and the setup runs again.
 
+"The setup command needs the secret …" means that `setup_secrets` lists a secret this computer doesn't have. Run the `eom secret set` it names in a terminal in the repository, then `retry`. When the setup ran and the registry refused it, the saved token may have expired: `eom secret set` with the same name replaces it.
+
 ## The checks failed on the worker's commit
 
 When a worker submits, EO Mini commits the worktree with the worker's message, then runs the step's checks on that commit (`verify:` in the pipeline). If one fails, the item goes back to the implementer with the failing output, and the commit stays in the worktree for it to build on. After the step's `max_attempts` it waits for you at `needs-attention`. `eom log <KEY>` shows each check and the end of the test output; the full output is in `<data folder>/projects/<project>/verify/<KEY>.tests.log`.
@@ -48,9 +50,9 @@ A finding named `own:…` comes from a pattern you added (`secret_patterns`), in
 
 `staged-files` refuses new or changed files over `verify.size_limit_mb` (5 MB unless set; lockfiles are exempt). Large data belongs outside the repository or in Git LFS; raise the limit in `eom/project.yaml` if this project really needs bigger files.
 
-## Secrets for scripts
+## Secrets for scripts and setup
 
-`eom secret set NAME` reads a value from the terminal (or standard input) and keeps it in the macOS keychain, the Secret Service on Linux, or, when neither is there, a file only you can read in the project's data folder (`EOM_SECRET_STORE=file` chooses the file). EO Mini's store keeps only the name. `eom secret list` shows the names and where each is kept, and `eom secret remove NAME` deletes one. A script gets only the secrets its manifest declares, and every job's output is redacted of those values and of anything shaped like a token.
+`eom secret set NAME` reads a value from the terminal (or standard input) and keeps it in the macOS keychain, the Secret Service on Linux, or, when neither is there, a file only you can read in the project's data folder (`EOM_SECRET_STORE=file` chooses the file). EO Mini's store keeps only the name. `eom secret list` shows the names and where each is kept, and `eom secret remove NAME` deletes one. A script gets only the secrets its manifest declares, the setup command only those in `setup_secrets`, and every job's output is redacted of those values and of anything shaped like a token.
 
 ## The item's branch moved back at `done`
 
