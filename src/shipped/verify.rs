@@ -59,6 +59,17 @@ fn log_tail(path: &Path, max: u64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The file the setup command's output goes to, started anew by each run
+/// that needs the setup. `eom logs --follow` reads it while it's written.
+pub(crate) fn setup_log(setup_state: &Path) -> PathBuf {
+    setup_state.with_extension("log")
+}
+
+/// The same for the tests (`tests`) and each hook (its name).
+pub(crate) fn command_log(setup_state: &Path, key: &str, what: &str) -> PathBuf {
+    setup_state.with_file_name(format!("{key}.{what}.log"))
+}
+
 /// How many failed logs are kept for each log name (`APP-1.tests`, ...).
 const KEEP_FAILED: usize = 10;
 /// The most of a failed log that is kept: its last 4 MiB.
@@ -1245,7 +1256,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         let last = fs::read_to_string(&v.setup_state).ok();
         let needed = new || last.as_deref().map(str::trim) != Some(print.as_str());
         if needed {
-            let log = v.setup_state.with_extension("log");
+            let log = setup_log(&v.setup_state);
             let (ok, code, output, kept) = runner.run(cmd, &log, true)?;
             if !ok {
                 let _ = fs::remove_file(&v.setup_state);
@@ -1326,9 +1337,7 @@ fn run_tests(input: &Input, v: &VerifyInput, commit: &str, previous: &str) -> Re
         ),
         None => String::new(),
     };
-    let log = v
-        .setup_state
-        .with_file_name(format!("{}.tests.log", input.item.key));
+    let log = command_log(&v.setup_state, &input.item.key, "tests");
     let network = v.sandbox.network;
     let (ok, code, output, kept) = runner.run(test, &log, network)?;
     if !ok && let Some(why) = runner.blocked(&output, network) {
@@ -1420,9 +1429,7 @@ fn run_hooks(input: &Input, v: &VerifyInput, commit: &str) -> Result<Vec<Check>>
         };
         // Stage the item's change against its base, as a commit would see it.
         vc.run(&["reset", "--quiet", "--soft", &base])?;
-        let log = v
-            .setup_state
-            .with_file_name(format!("{}.{hook}.log", input.item.key));
+        let log = command_log(&v.setup_state, &input.item.key, hook);
         let script = format!("{}{args}", shell_quote(&file.to_string_lossy()));
         let ran = runner.run(&script, &log, false);
         vc.run(&["reset", "--quiet", "--soft", commit])?;

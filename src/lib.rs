@@ -20,6 +20,7 @@ pub mod custom;
 pub mod doctor;
 pub mod edit;
 pub mod engine;
+pub mod follow;
 pub mod gc;
 pub mod git;
 pub mod github;

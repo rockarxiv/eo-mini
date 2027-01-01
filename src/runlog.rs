@@ -119,7 +119,7 @@ pub struct LogFile {
     pub path: PathBuf,
 }
 
-fn modified_ms(m: &fs::Metadata) -> i64 {
+pub(crate) fn modified_ms(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
